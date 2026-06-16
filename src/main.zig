@@ -91,6 +91,7 @@ comptime {
     _ = &api.zir_builder_pop_body_inst;
     _ = &api.zir_builder_emit_try;
     _ = &api.zir_builder_emit_catch;
+    _ = &api.zir_builder_emit_catch_with_body;
     _ = &api.zir_builder_emit_is_non_err;
     _ = &api.zir_builder_emit_err_union_payload_unsafe;
     _ = &api.zir_builder_set_generic_return_type;

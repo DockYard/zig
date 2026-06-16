@@ -4505,6 +4505,40 @@ pub export fn zir_builder_emit_catch(
     return @intFromEnum(ref);
 }
 
+/// Emit `operand catch <else-body>` — unwrap an error union, running the
+/// captured `else_insts` instruction body on the error branch only.
+///
+/// Unlike `zir_builder_emit_catch` (which takes a single precomputed value
+/// the caller emitted into the straight-line stream — correct only for a
+/// side-effect-free value), this places the catch-expression's instructions
+/// inside the condbr's else branch so a side-effecting or `noreturn` catch
+/// expression (e.g. an unhandled-raise abort) runs ONLY on a genuine error,
+/// never on the success path. `else_insts` are captured by the caller via
+/// `zir_builder_begin_capture`/`zir_builder_end_capture`. When
+/// `else_is_noreturn` is non-zero the else body self-terminates and gets no
+/// synthesized trailing break; `else_result` is then ignored.
+/// Returns `@intFromEnum(Ref)` or `0xFFFFFFFF` on error.
+pub export fn zir_builder_emit_catch_with_body(
+    handle: ?*ZirBuilderHandle,
+    operand: u32,
+    else_insts_ptr: [*]const u32,
+    else_insts_len: u32,
+    else_result: u32,
+    else_is_noreturn: u32,
+) callconv(.c) u32 {
+    const b = getBuilder(handle) orelse return 0xFFFFFFFF;
+    const body = b.active_body orelse return 0xFFFFFFFF;
+    const operand_ref: Zir.Inst.Ref = @enumFromInt(operand);
+    const else_result_ref: Zir.Inst.Ref = @enumFromInt(else_result);
+    const ref = body.addCatchWithBody(
+        operand_ref,
+        else_insts_ptr[0..else_insts_len],
+        else_result_ref,
+        else_is_noreturn != 0,
+    ) catch return 0xFFFFFFFF;
+    return @intFromEnum(ref);
+}
+
 /// Emit `is_non_err(operand)` — check if an error union is not an error.
 /// Returns a bool Ref (true if operand is a success value).
 pub export fn zir_builder_emit_is_non_err(

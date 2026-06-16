@@ -4103,6 +4103,97 @@ pub const FuncBody = struct {
         return Builder.instRef(block_inst);
     }
 
+    /// Emit `operand catch <else-body>` — unwrap an error union, running a
+    /// full instruction BODY on the error branch (not a precomputed value).
+    ///
+    /// `addCatch` takes a single precomputed `catch_value` ref that the
+    /// CALLER must have emitted into the straight-line instruction stream
+    /// before the catch. That is correct only for a side-effect-free value
+    /// (an empty list / null / zeroed struct): a side-effecting or `noreturn`
+    /// catch expression — e.g. the unhandled-raise `Kernel.abort_recoverable_raise()`
+    /// terminus — would then execute UNCONDITIONALLY on every path, including
+    /// the success path (Zap GAP-P3-01 / FU-33: the abort fired on success and
+    /// read the empty raise side-channel, aborting "attempt to use null value").
+    ///
+    /// This variant places the catch expression's instructions (`else_insts`,
+    /// captured by the caller via `begin_capture`/`end_capture`) INSIDE the
+    /// condbr's else branch, so they run ONLY when the operand is an error —
+    /// exactly how canonical AstGen lowers `x catch <rhs>`. When the else body
+    /// already self-terminates (a `noreturn` body whose last instruction is a
+    /// `ret`/`unreachable` or a call to a `noreturn` function, like the abort
+    /// re-raise), it gets NO synthesized trailing `break`: the body IS the
+    /// branch's terminator and an appended `break` would dangle (mirrors
+    /// `addIfElseWithBodies`'s noreturn handling).
+    ///
+    /// Encodes: block { is_non_err check, condbr(then: unwrap+break,
+    ///                                            else: else_insts [+ break(else_result)]) }
+    pub fn addCatchWithBody(
+        self: *FuncBody,
+        operand: Zir.Inst.Ref,
+        else_insts: []const u32,
+        else_result: Zir.Inst.Ref,
+        else_is_noreturn: bool,
+    ) !Zir.Inst.Ref {
+        const b = self.builder;
+        const gpa = b.gpa;
+
+        // Step 1: Reserve the block instruction index (needed for breaks).
+        const block_inst_idx: u32 = @intCast(b.tags.items.len);
+        const block_inst = try b.addInst(.block, .{ .pl_node = .{ .src_node = .zero, .payload_index = 0 } });
+
+        // Step 2: is_non_err check (body instruction of the block).
+        const is_non_err_inst = try b.addInst(.is_non_err, Builder.encodeUnNode(.zero, operand));
+
+        // Step 3: "then" branch — unwrap payload + break to block with it.
+        const payload_inst = try b.addInst(.err_union_payload_unsafe, Builder.encodeUnNode(.zero, operand));
+        const then_break_payload_idx: u32 = @intCast(b.extra.items.len);
+        try b.extra.append(gpa, @as(u32, @bitCast(@intFromEnum(Ast.Node.OptionalOffset.none))));
+        try b.extra.append(gpa, block_inst_idx);
+        const then_break = try b.addInst(.@"break", Builder.encodeBreak(Builder.instRef(payload_inst), then_break_payload_idx));
+
+        // Step 4: "else" branch — the captured catch-expression body, then a
+        // break carrying its result (omitted when the body is noreturn).
+        const else_break_count: u32 = @intFromBool(!else_is_noreturn);
+        var else_break: u32 = undefined;
+        if (!else_is_noreturn) {
+            const else_break_payload_idx: u32 = @intCast(b.extra.items.len);
+            try b.extra.append(gpa, @as(u32, @bitCast(@intFromEnum(Ast.Node.OptionalOffset.none))));
+            try b.extra.append(gpa, block_inst_idx);
+            else_break = try b.addInst(.@"break", Builder.encodeBreak(else_result, else_break_payload_idx));
+        }
+
+        // Step 5: condbr with full branch bodies.
+        const then_body_len: u32 = 2; // payload + then_break
+        const else_body_len: u32 = @as(u32, @intCast(else_insts.len)) + else_break_count;
+        const condbr_payload_idx: u32 = @intCast(b.extra.items.len);
+        try b.extra.append(gpa, @intFromEnum(Builder.instRef(is_non_err_inst)));
+        try b.extra.append(gpa, then_body_len);
+        try b.extra.append(gpa, else_body_len);
+        // then body
+        try b.extra.append(gpa, payload_inst);
+        try b.extra.append(gpa, then_break);
+        // else body: captured catch-expression instructions [+ break]
+        for (else_insts) |idx| try b.extra.append(gpa, idx);
+        if (!else_is_noreturn) try b.extra.append(gpa, else_break);
+        const condbr_inst = try b.addInst(.condbr, Builder.encodePlNode(.zero, condbr_payload_idx));
+
+        // Step 6: Fix up the block payload (body = is_non_err + condbr).
+        const block_payload_idx: u32 = @intCast(b.extra.items.len);
+        try b.extra.append(gpa, 2);
+        try b.extra.append(gpa, is_non_err_inst);
+        try b.extra.append(gpa, condbr_inst);
+        b.data.items[block_inst_idx] = .{ .pl_node = .{ .src_node = .zero, .payload_index = block_payload_idx } };
+
+        // Add block to body/capture instructions.
+        if (self.body_tracking) {
+            try self.body_inst_indices.append(gpa, block_inst);
+        } else if (self.non_body_capture) |capture| {
+            try capture.append(gpa, block_inst);
+        }
+
+        return Builder.instRef(block_inst);
+    }
+
     /// Emit `error.name` — an error value from an inferred error set.
     ///
     /// Emits a ZIR `.error_value` instruction with the given error name.
