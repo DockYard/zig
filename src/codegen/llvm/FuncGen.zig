@@ -7342,6 +7342,15 @@ fn constraintAllowsRegister(constraint: []const u8) bool {
 }
 
 /// Appends zero or more LLVM constraints to `llvm_constraints`, returning how many were added.
+///
+/// LLVM resolves inline-asm clobber names against its own (TableGen) register
+/// names and *silently discards* any name it does not recognize. Wherever a
+/// Zig clobber register name (a field of `std.builtin.assembly.Clobbers`)
+/// differs from LLVM's name for the same register, it must be translated here
+/// — exactly like Clang translates GCC register aliases — or the clobber is
+/// dropped and LLVM may keep live values in the clobbered register across the
+/// assembly (e.g. the return address in `x30` on aarch64, miscompiling
+/// context-switch primitives in optimized builds).
 fn appendConstraints(
     gpa: Allocator,
     llvm_constraints: *std.ArrayList(u8),
@@ -7349,20 +7358,48 @@ fn appendConstraints(
     target: *const std.Target,
 ) error{OutOfMemory}!usize {
     switch (target.cpu.arch) {
+        .aarch64, .aarch64_be => if (aarch64_clobber_overrides.get(zig_name)) |llvm_tag| {
+            return appendClobberConstraint(gpa, llvm_constraints, @tagName(llvm_tag));
+        },
+        .arm, .armeb, .thumb, .thumbeb => if (arm_clobber_overrides.get(zig_name)) |llvm_tag| {
+            return appendClobberConstraint(gpa, llvm_constraints, @tagName(llvm_tag));
+        },
+        .avr => if (avr_clobber_overrides.get(zig_name)) |llvm_tag| {
+            return appendClobberConstraint(gpa, llvm_constraints, @tagName(llvm_tag));
+        },
+        .msp430 => if (msp430_clobber_overrides.get(zig_name)) |llvm_tag| {
+            return appendClobberConstraint(gpa, llvm_constraints, @tagName(llvm_tag));
+        },
+        .riscv32, .riscv32be, .riscv64, .riscv64be => if (std.mem.eql(u8, zig_name, "vcsr")) {
+            // LLVM does not model `vcsr` as a register; it models the two
+            // CSRs that `vcsr` architecturally aggregates. Clobber both.
+            return try appendClobberConstraint(gpa, llvm_constraints, "vxrm") +
+                try appendClobberConstraint(gpa, llvm_constraints, "vxsat");
+        },
+        .sparc, .sparc64 => if (sparc_clobber_overrides.get(zig_name)) |llvm_tag| {
+            return appendClobberConstraint(gpa, llvm_constraints, @tagName(llvm_tag));
+        },
+        .ve => if (ve_clobber_overrides.get(zig_name)) |llvm_tag| {
+            return appendClobberConstraint(gpa, llvm_constraints, @tagName(llvm_tag));
+        },
         .mips, .mipsel, .mips64, .mips64el => if (mips_clobber_overrides.get(zig_name)) |llvm_tag| {
-            const llvm_name = @tagName(llvm_tag);
-            try llvm_constraints.ensureUnusedCapacity(gpa, llvm_name.len + 4);
-            llvm_constraints.appendSliceAssumeCapacity("~{");
-            llvm_constraints.appendSliceAssumeCapacity(llvm_name);
-            llvm_constraints.appendSliceAssumeCapacity("},");
-            return 1;
+            return appendClobberConstraint(gpa, llvm_constraints, @tagName(llvm_tag));
         },
         else => {},
     }
 
-    try llvm_constraints.ensureUnusedCapacity(gpa, zig_name.len + 4);
+    return appendClobberConstraint(gpa, llvm_constraints, zig_name);
+}
+
+/// Appends a single `~{name},` clobber constraint to `llvm_constraints`.
+fn appendClobberConstraint(
+    gpa: Allocator,
+    llvm_constraints: *std.ArrayList(u8),
+    llvm_name: []const u8,
+) error{OutOfMemory}!usize {
+    try llvm_constraints.ensureUnusedCapacity(gpa, llvm_name.len + 4);
     llvm_constraints.appendSliceAssumeCapacity("~{");
-    llvm_constraints.appendSliceAssumeCapacity(zig_name);
+    llvm_constraints.appendSliceAssumeCapacity(llvm_name);
     llvm_constraints.appendSliceAssumeCapacity("},");
     return 1;
 }
@@ -7459,6 +7496,259 @@ fn llvmAllocaAddressSpace(target: *const std.Target) Builder.AddrSpace {
         else => .default,
     };
 }
+
+/// Zig clobber register names (fields of `std.builtin.assembly.Clobbers`)
+/// whose LLVM register names differ on aarch64: LLVM calls `x29`/`x30`
+/// `fp`/`lr`, and spells the SME array tiles with the element size before
+/// the tile number (`zaq0`, not `za0q`). The `w29`/`w30` forms, `v0`-`v31`,
+/// `za`, and `zt0` are already understood by LLVM and need no translation.
+const aarch64_clobber_overrides = std.StaticStringMap(enum {
+    fp,
+    lr,
+    zaq0,
+    zaq1,
+    zaq2,
+    zaq3,
+    zaq4,
+    zaq5,
+    zaq6,
+    zaq7,
+    zaq8,
+    zaq9,
+    zaq10,
+    zaq11,
+    zaq12,
+    zaq13,
+    zaq14,
+    zaq15,
+    zad0,
+    zad1,
+    zad2,
+    zad3,
+    zad4,
+    zad5,
+    zad6,
+    zad7,
+    zas0,
+    zas1,
+    zas2,
+    zas3,
+    zah0,
+    zah1,
+    zab0,
+}).initComptime(.{
+    .{ "x29", .fp },
+    .{ "x30", .lr },
+    .{ "za0q", .zaq0 },
+    .{ "za1q", .zaq1 },
+    .{ "za2q", .zaq2 },
+    .{ "za3q", .zaq3 },
+    .{ "za4q", .zaq4 },
+    .{ "za5q", .zaq5 },
+    .{ "za6q", .zaq6 },
+    .{ "za7q", .zaq7 },
+    .{ "za8q", .zaq8 },
+    .{ "za9q", .zaq9 },
+    .{ "za10q", .zaq10 },
+    .{ "za11q", .zaq11 },
+    .{ "za12q", .zaq12 },
+    .{ "za13q", .zaq13 },
+    .{ "za14q", .zaq14 },
+    .{ "za15q", .zaq15 },
+    .{ "za0d", .zad0 },
+    .{ "za1d", .zad1 },
+    .{ "za2d", .zad2 },
+    .{ "za3d", .zad3 },
+    .{ "za4d", .zad4 },
+    .{ "za5d", .zad5 },
+    .{ "za6d", .zad6 },
+    .{ "za7d", .zad7 },
+    .{ "za0s", .zas0 },
+    .{ "za1s", .zas1 },
+    .{ "za2s", .zas2 },
+    .{ "za3s", .zas3 },
+    .{ "za0h", .zah0 },
+    .{ "za1h", .zah1 },
+    .{ "za0b", .zab0 },
+});
+
+/// LLVM's ARM registers `r0`-`r12` keep their architectural names, but
+/// `r13`/`r14` are only known to LLVM as `sp`/`lr`.
+const arm_clobber_overrides = std.StaticStringMap(enum {
+    sp,
+    lr,
+}).initComptime(.{
+    .{ "r13", .sp },
+    .{ "r14", .lr },
+});
+
+/// LLVM models the AVR status register under its architectural name `sreg`.
+const avr_clobber_overrides = std.StaticStringMap(enum {
+    sreg,
+}).initComptime(.{
+    .{ "flags", .sreg },
+});
+
+/// LLVM names the four special MSP430 registers by role, not number:
+/// `r0` is `pc`, `r1` is `sp`, and `r2` is `sr` (there is no `r3` clobber;
+/// LLVM calls it `cg`, the constant generator).
+const msp430_clobber_overrides = std.StaticStringMap(enum {
+    pc,
+    sp,
+    sr,
+}).initComptime(.{
+    .{ "r0", .pc },
+    .{ "r1", .sp },
+    .{ "r2", .sr },
+});
+
+/// LLVM models the SPARCv9 integer condition codes (both the `icc` and
+/// `xcc` halves of `ccr`) as the single register `icc`. `gsr` and `fprs`
+/// have no LLVM model at all, so no translation can exist for them; LLVM
+/// never keeps values in unmodeled registers, so dropping those clobbers
+/// is harmless.
+const sparc_clobber_overrides = std.StaticStringMap(enum {
+    icc,
+}).initComptime(.{
+    .{ "ccr", .icc },
+    .{ "xcc", .icc },
+});
+
+/// LLVM names the VE scalar registers `sx0`-`sx63` (Zig uses the assembly
+/// names `s0`-`s63`) and the vector index register `vix` (Zig uses `vixr`).
+const ve_clobber_overrides = std.StaticStringMap(enum {
+    sx0,
+    sx1,
+    sx2,
+    sx3,
+    sx4,
+    sx5,
+    sx6,
+    sx7,
+    sx8,
+    sx9,
+    sx10,
+    sx11,
+    sx12,
+    sx13,
+    sx14,
+    sx15,
+    sx16,
+    sx17,
+    sx18,
+    sx19,
+    sx20,
+    sx21,
+    sx22,
+    sx23,
+    sx24,
+    sx25,
+    sx26,
+    sx27,
+    sx28,
+    sx29,
+    sx30,
+    sx31,
+    sx32,
+    sx33,
+    sx34,
+    sx35,
+    sx36,
+    sx37,
+    sx38,
+    sx39,
+    sx40,
+    sx41,
+    sx42,
+    sx43,
+    sx44,
+    sx45,
+    sx46,
+    sx47,
+    sx48,
+    sx49,
+    sx50,
+    sx51,
+    sx52,
+    sx53,
+    sx54,
+    sx55,
+    sx56,
+    sx57,
+    sx58,
+    sx59,
+    sx60,
+    sx61,
+    sx62,
+    sx63,
+    vix,
+}).initComptime(.{
+    .{ "s0", .sx0 },
+    .{ "s1", .sx1 },
+    .{ "s2", .sx2 },
+    .{ "s3", .sx3 },
+    .{ "s4", .sx4 },
+    .{ "s5", .sx5 },
+    .{ "s6", .sx6 },
+    .{ "s7", .sx7 },
+    .{ "s8", .sx8 },
+    .{ "s9", .sx9 },
+    .{ "s10", .sx10 },
+    .{ "s11", .sx11 },
+    .{ "s12", .sx12 },
+    .{ "s13", .sx13 },
+    .{ "s14", .sx14 },
+    .{ "s15", .sx15 },
+    .{ "s16", .sx16 },
+    .{ "s17", .sx17 },
+    .{ "s18", .sx18 },
+    .{ "s19", .sx19 },
+    .{ "s20", .sx20 },
+    .{ "s21", .sx21 },
+    .{ "s22", .sx22 },
+    .{ "s23", .sx23 },
+    .{ "s24", .sx24 },
+    .{ "s25", .sx25 },
+    .{ "s26", .sx26 },
+    .{ "s27", .sx27 },
+    .{ "s28", .sx28 },
+    .{ "s29", .sx29 },
+    .{ "s30", .sx30 },
+    .{ "s31", .sx31 },
+    .{ "s32", .sx32 },
+    .{ "s33", .sx33 },
+    .{ "s34", .sx34 },
+    .{ "s35", .sx35 },
+    .{ "s36", .sx36 },
+    .{ "s37", .sx37 },
+    .{ "s38", .sx38 },
+    .{ "s39", .sx39 },
+    .{ "s40", .sx40 },
+    .{ "s41", .sx41 },
+    .{ "s42", .sx42 },
+    .{ "s43", .sx43 },
+    .{ "s44", .sx44 },
+    .{ "s45", .sx45 },
+    .{ "s46", .sx46 },
+    .{ "s47", .sx47 },
+    .{ "s48", .sx48 },
+    .{ "s49", .sx49 },
+    .{ "s50", .sx50 },
+    .{ "s51", .sx51 },
+    .{ "s52", .sx52 },
+    .{ "s53", .sx53 },
+    .{ "s54", .sx54 },
+    .{ "s55", .sx55 },
+    .{ "s56", .sx56 },
+    .{ "s57", .sx57 },
+    .{ "s58", .sx58 },
+    .{ "s59", .sx59 },
+    .{ "s60", .sx60 },
+    .{ "s61", .sx61 },
+    .{ "s62", .sx62 },
+    .{ "s63", .sx63 },
+    .{ "vixr", .vix },
+});
 
 const mips_clobber_overrides = std.StaticStringMap(enum {
     @"$msair",
@@ -7718,3 +8008,92 @@ const compilerRtFloatAbbrev = target_util.compilerRtFloatAbbrev;
 const llvm = @import("../llvm.zig");
 const Object = llvm.Object;
 const optional_layout_version = llvm.optional_layout_version;
+
+fn testClobberTarget(arch: std.Target.Cpu.Arch) std.Target {
+    const os: std.Target.Os = .{
+        .tag = .freestanding,
+        .version_range = .default(arch, .freestanding, .none),
+    };
+    return .{
+        .cpu = .baseline(arch, os),
+        .os = os,
+        .abi = .none,
+        .ofmt = .default(.freestanding, arch),
+    };
+}
+
+fn expectClobberConstraints(
+    arch: std.Target.Cpu.Arch,
+    zig_name: []const u8,
+    expected_constraints: []const u8,
+    expected_count: usize,
+) !void {
+    const gpa = std.testing.allocator;
+    var llvm_constraints: std.ArrayList(u8) = .empty;
+    defer llvm_constraints.deinit(gpa);
+    const target = testClobberTarget(arch);
+    const count = try appendConstraints(gpa, &llvm_constraints, zig_name, &target);
+    try std.testing.expectEqualStrings(expected_constraints, llvm_constraints.items);
+    try std.testing.expectEqual(expected_count, count);
+}
+
+test "asm clobber register names are translated to LLVM register names" {
+    // LLVM silently ignores clobber names it does not recognize, so any Zig
+    // clobber register name that differs from LLVM's must be translated.
+    // aarch64: LLVM calls x29/x30 fp/lr; a dropped ~{x30} lets LLVM keep
+    // live values in the link register across fiber context switches.
+    try expectClobberConstraints(.aarch64, "x30", "~{lr},", 1);
+    try expectClobberConstraints(.aarch64, "x29", "~{fp},", 1);
+    try expectClobberConstraints(.aarch64_be, "x30", "~{lr},", 1);
+    // The w forms and x0-x28 match LLVM's names and pass through.
+    try expectClobberConstraints(.aarch64, "w29", "~{w29},", 1);
+    try expectClobberConstraints(.aarch64, "w30", "~{w30},", 1);
+    try expectClobberConstraints(.aarch64, "x28", "~{x28},", 1);
+    try expectClobberConstraints(.aarch64, "lr", "~{lr},", 1);
+    // SME array tiles: LLVM spells the element size before the tile number.
+    try expectClobberConstraints(.aarch64, "za0q", "~{zaq0},", 1);
+    try expectClobberConstraints(.aarch64, "za15q", "~{zaq15},", 1);
+    try expectClobberConstraints(.aarch64, "za7d", "~{zad7},", 1);
+    try expectClobberConstraints(.aarch64, "za0b", "~{zab0},", 1);
+
+    // arm: LLVM only knows r13/r14 as sp/lr.
+    try expectClobberConstraints(.arm, "r13", "~{sp},", 1);
+    try expectClobberConstraints(.arm, "r14", "~{lr},", 1);
+    try expectClobberConstraints(.thumb, "r14", "~{lr},", 1);
+    try expectClobberConstraints(.arm, "r12", "~{r12},", 1);
+
+    // avr: LLVM models the status register as sreg.
+    try expectClobberConstraints(.avr, "flags", "~{sreg},", 1);
+
+    // msp430: LLVM names r0/r1/r2 by role.
+    try expectClobberConstraints(.msp430, "r0", "~{pc},", 1);
+    try expectClobberConstraints(.msp430, "r1", "~{sp},", 1);
+    try expectClobberConstraints(.msp430, "r2", "~{sr},", 1);
+    try expectClobberConstraints(.msp430, "r4", "~{r4},", 1);
+
+    // riscv: LLVM models vcsr only via its two component CSRs.
+    try expectClobberConstraints(.riscv64, "vcsr", "~{vxrm},~{vxsat},", 2);
+    try expectClobberConstraints(.riscv32, "vcsr", "~{vxrm},~{vxsat},", 2);
+    try expectClobberConstraints(.riscv64, "x1", "~{x1},", 1);
+    try expectClobberConstraints(.riscv64, "ra", "~{ra},", 1);
+
+    // sparc: LLVM models both halves of ccr as the single register icc.
+    try expectClobberConstraints(.sparc64, "ccr", "~{icc},", 1);
+    try expectClobberConstraints(.sparc64, "xcc", "~{icc},", 1);
+    try expectClobberConstraints(.sparc64, "icc", "~{icc},", 1);
+
+    // ve: LLVM names the scalar registers sx0-sx63 and the vector index
+    // register vix.
+    try expectClobberConstraints(.ve, "s0", "~{sx0},", 1);
+    try expectClobberConstraints(.ve, "s63", "~{sx63},", 1);
+    try expectClobberConstraints(.ve, "vixr", "~{vix},", 1);
+    try expectClobberConstraints(.ve, "v0", "~{v0},", 1);
+
+    // mips: pre-existing overrides keep working through the shared helper.
+    try expectClobberConstraints(.mips, "r3", "~{$3},", 1);
+    try expectClobberConstraints(.mips, "f0", "~{$f0},", 1);
+
+    // Architectures without overrides pass names through unchanged.
+    try expectClobberConstraints(.x86_64, "rax", "~{rax},", 1);
+    try expectClobberConstraints(.x86_64, "memory", "~{memory},", 1);
+}

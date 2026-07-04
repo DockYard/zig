@@ -850,10 +850,16 @@ fn addCompilerMod(b: *std.Build, options: AddCompilerModOptions) *std.Build.Modu
 fn addCompilerStep(b: *std.Build, options: AddCompilerModOptions) *std.Build.Step.Compile {
     const exe = b.addExecutable(.{
         .name = "zig",
-        // This number should never be raised. If the value is exceeded, then
-        // it is considered a bug in the Zig project that building the
-        // compiler takes more than 8G of memory.
-        .max_rss = 8_000_000_000,
+        // Upstream declares 8GB here and considers exceeding it a bug, but
+        // upstream's bound predates this compile including the LLVM C++
+        // shim. Under the fork's `-Dstatic-llvm` configuration (no
+        // `cmake_cfg`), `addStaticLlvmOptionsToModule` folds the LLVM /
+        // Clang C++ translation units (`zig_llvm.cpp`, `zig_clang_*.cpp`)
+        // into this same `build-exe` invocation, and that C++ compile alone
+        // peaks well above 8GB (observed 8.74GB). Match the `test-unit` and
+        // std-test targets' 9.3GB cap (same LLVM C++ compile, same
+        // headroom) — see the identical fix on the `unit_tests` target.
+        .max_rss = 9_300_000_000,
         .root_module = addCompilerMod(b, options),
     });
     exe.stack_size = stack_size;
