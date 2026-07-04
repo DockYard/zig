@@ -18,3 +18,12 @@ tmp_*/
 /build/
 /build-*/
 /docgen_tmp/
+
+# Zap fork: stale ZIR-builder build outputs that were once accidentally
+# committed at the repo root. Ignore these exact paths so they cannot
+# recur; deliberately not broad *.o/*.a patterns, which could mask
+# future mistakes elsewhere in the tree.
+/libzir_builder.a
+/zir_api.o
+/zir_builder.o
+/zir_ref_dump
