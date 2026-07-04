@@ -116,6 +116,55 @@ pub fn addCases(cases: *tests.LlvmIrContext) void {
         "null_pointer_is_valid",
         "store i16 42, ptr",
     }, .{});
+
+    // LLVM silently drops inline-asm clobber names it cannot resolve, so
+    // these tests pin the exact constraint strings that reach LLVM. The
+    // trailing `~{dirflag},~{fpsr},~{flags}` on x86 is the unconditional
+    // Clang-compatibility clobber set; the leading `~{flags}` is the
+    // translated clobber under test.
+    cases.addMatches("x86_64 rflags clobber translates to LLVM flags register",
+        \\export fn entry() void {
+        \\    asm volatile ("nop" ::: .{ .rflags = true });
+        \\}
+    , &.{
+        \\"~{flags},~{dirflag},~{fpsr},~{flags}"
+    }, .{ .target = .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu } });
+
+    cases.addMatches("x86_64 cc clobber translates to LLVM flags register",
+        \\export fn entry() void {
+        \\    asm volatile ("nop" ::: .{ .cc = true });
+        \\}
+    , &.{
+        \\"~{flags},~{dirflag},~{fpsr},~{flags}"
+    }, .{ .target = .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu } });
+
+    // The std.Io.fiber context switch declares an `.rflags = true` clobber;
+    // a dropped flags clobber would let LLVM keep a live comparison result
+    // in EFLAGS across a fiber suspension point in optimized builds.
+    cases.addMatches("x86_64 fiber context switch flags clobber reaches LLVM",
+        \\const fiber = @import("std").Io.fiber;
+        \\export fn entry(s: *const fiber.Switch) *const fiber.Switch {
+        \\    return fiber.contextSwitch(s);
+        \\}
+    , &.{
+        "~{memory},~{dirflag},~{fpcr},~{fpsr},~{mxcsr},~{flags},~{rax},",
+    }, .{ .target = .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu } });
+
+    cases.addMatches("aarch64 x29/x30 clobbers translate to LLVM fp/lr",
+        \\export fn entry() void {
+        \\    asm volatile ("nop" ::: .{ .x29 = true, .x30 = true });
+        \\}
+    , &.{
+        \\"~{fp},~{lr}"
+    }, .{ .target = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu } });
+
+    cases.addMatches("aarch64 SME tile clobber widens to the za array",
+        \\export fn entry() void {
+        \\    asm volatile ("nop" ::: .{ .za0d = true });
+        \\}
+    , &.{
+        \\"~{za}"
+    }, .{ .target = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu } });
 }
 
 const std = @import("std");

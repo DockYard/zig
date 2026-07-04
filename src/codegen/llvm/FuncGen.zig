@@ -7343,14 +7343,24 @@ fn constraintAllowsRegister(constraint: []const u8) bool {
 
 /// Appends zero or more LLVM constraints to `llvm_constraints`, returning how many were added.
 ///
-/// LLVM resolves inline-asm clobber names against its own (TableGen) register
-/// names and *silently discards* any name it does not recognize. Wherever a
-/// Zig clobber register name (a field of `std.builtin.assembly.Clobbers`)
-/// differs from LLVM's name for the same register, it must be translated here
-/// — exactly like Clang translates GCC register aliases — or the clobber is
+/// LLVM resolves an inline-asm `~{name}` clobber in
+/// `TargetLowering::getRegForInlineAsmConstraint` by matching the braces name
+/// case-insensitively against the TableGen *def* name (`getRegAsmName`, which
+/// defaults to `getName`) of every register that is a member of at least one
+/// register class whose value types are legal for the target, plus whatever
+/// spellings the target's `getRegForInlineAsmConstraint` override recognizes.
+/// Any name that resolves through neither path is *silently discarded*.
+/// Wherever a Zig clobber register name (a field of
+/// `std.builtin.assembly.Clobbers`) resolves to nothing but a different
+/// spelling of the same register does resolve, it must be translated here —
+/// exactly like Clang translates GCC register aliases — or the clobber is
 /// dropped and LLVM may keep live values in the clobbered register across the
 /// assembly (e.g. the return address in `x30` on aarch64, miscompiling
 /// context-switch primitives in optimized builds).
+///
+/// Names for which *no* resolvable spelling exists are deliberately passed
+/// through verbatim; see the "Audit rationale" comment block next to the
+/// override maps below for why each such drop is acceptable.
 fn appendConstraints(
     gpa: Allocator,
     llvm_constraints: *std.ArrayList(u8),
@@ -7367,22 +7377,19 @@ fn appendConstraints(
         .avr => if (avr_clobber_overrides.get(zig_name)) |llvm_tag| {
             return appendClobberConstraint(gpa, llvm_constraints, @tagName(llvm_tag));
         },
-        .msp430 => if (msp430_clobber_overrides.get(zig_name)) |llvm_tag| {
+        .lanai => if (lanai_clobber_overrides.get(zig_name)) |llvm_tag| {
             return appendClobberConstraint(gpa, llvm_constraints, @tagName(llvm_tag));
         },
-        .riscv32, .riscv32be, .riscv64, .riscv64be => if (std.mem.eql(u8, zig_name, "vcsr")) {
-            // LLVM does not model `vcsr` as a register; it models the two
-            // CSRs that `vcsr` architecturally aggregates. Clobber both.
-            return try appendClobberConstraint(gpa, llvm_constraints, "vxrm") +
-                try appendClobberConstraint(gpa, llvm_constraints, "vxsat");
-        },
-        .sparc, .sparc64 => if (sparc_clobber_overrides.get(zig_name)) |llvm_tag| {
+        .msp430 => if (msp430_clobber_overrides.get(zig_name)) |llvm_tag| {
             return appendClobberConstraint(gpa, llvm_constraints, @tagName(llvm_tag));
         },
         .ve => if (ve_clobber_overrides.get(zig_name)) |llvm_tag| {
             return appendClobberConstraint(gpa, llvm_constraints, @tagName(llvm_tag));
         },
         .mips, .mipsel, .mips64, .mips64el => if (mips_clobber_overrides.get(zig_name)) |llvm_tag| {
+            return appendClobberConstraint(gpa, llvm_constraints, @tagName(llvm_tag));
+        },
+        .x86_16, .x86, .x86_64 => if (x86_clobber_overrides.get(zig_name)) |llvm_tag| {
             return appendClobberConstraint(gpa, llvm_constraints, @tagName(llvm_tag));
         },
         else => {},
@@ -7498,78 +7505,61 @@ fn llvmAllocaAddressSpace(target: *const std.Target) Builder.AddrSpace {
 }
 
 /// Zig clobber register names (fields of `std.builtin.assembly.Clobbers`)
-/// whose LLVM register names differ on aarch64: LLVM calls `x29`/`x30`
-/// `fp`/`lr`, and spells the SME array tiles with the element size before
-/// the tile number (`zaq0`, not `za0q`). The `w29`/`w30` forms, `v0`-`v31`,
-/// `za`, and `zt0` are already understood by LLVM and need no translation.
+/// that need translation on aarch64:
+///
+/// - LLVM's def names for `x29`/`x30` are `FP`/`LR` (members of the legal
+///   GPR64 classes), and AArch64's `getRegForInlineAsmConstraint` override
+///   does not recognize the architectural spellings, so `x29`/`x30` resolve
+///   to nothing without translation. The `w29`/`w30` forms, `x0`-`x28`, and
+///   `v0`-`v31` already resolve (the `v` forms via the override).
+///
+/// - The SME array tiles (`za0q`..`za15q`, `za0d`..`za7d`, `za0s`..`za3s`,
+///   `za0h`/`za1h`, `za0b`) have per-tile defs (`ZAQ0`, ...), but those defs
+///   only belong to the untyped `MPR*` register classes, which the generic
+///   resolution in `TargetLowering::getRegForInlineAsmConstraint` skips
+///   (`isLegalRC` fails for untyped classes), and the override only
+///   recognizes `{za}` and `{zt0}`. No per-tile spelling resolves, so each
+///   tile clobber is widened to the whole `za` array: `ZA` aliases every
+///   tile through its sub-register tree, making this a conservative,
+///   sound over-approximation rather than a silent drop.
 const aarch64_clobber_overrides = std.StaticStringMap(enum {
     fp,
     lr,
-    zaq0,
-    zaq1,
-    zaq2,
-    zaq3,
-    zaq4,
-    zaq5,
-    zaq6,
-    zaq7,
-    zaq8,
-    zaq9,
-    zaq10,
-    zaq11,
-    zaq12,
-    zaq13,
-    zaq14,
-    zaq15,
-    zad0,
-    zad1,
-    zad2,
-    zad3,
-    zad4,
-    zad5,
-    zad6,
-    zad7,
-    zas0,
-    zas1,
-    zas2,
-    zas3,
-    zah0,
-    zah1,
-    zab0,
+    za,
 }).initComptime(.{
     .{ "x29", .fp },
     .{ "x30", .lr },
-    .{ "za0q", .zaq0 },
-    .{ "za1q", .zaq1 },
-    .{ "za2q", .zaq2 },
-    .{ "za3q", .zaq3 },
-    .{ "za4q", .zaq4 },
-    .{ "za5q", .zaq5 },
-    .{ "za6q", .zaq6 },
-    .{ "za7q", .zaq7 },
-    .{ "za8q", .zaq8 },
-    .{ "za9q", .zaq9 },
-    .{ "za10q", .zaq10 },
-    .{ "za11q", .zaq11 },
-    .{ "za12q", .zaq12 },
-    .{ "za13q", .zaq13 },
-    .{ "za14q", .zaq14 },
-    .{ "za15q", .zaq15 },
-    .{ "za0d", .zad0 },
-    .{ "za1d", .zad1 },
-    .{ "za2d", .zad2 },
-    .{ "za3d", .zad3 },
-    .{ "za4d", .zad4 },
-    .{ "za5d", .zad5 },
-    .{ "za6d", .zad6 },
-    .{ "za7d", .zad7 },
-    .{ "za0s", .zas0 },
-    .{ "za1s", .zas1 },
-    .{ "za2s", .zas2 },
-    .{ "za3s", .zas3 },
-    .{ "za0h", .zah0 },
-    .{ "za1h", .zah1 },
-    .{ "za0b", .zab0 },
+    .{ "za0q", .za },
+    .{ "za1q", .za },
+    .{ "za2q", .za },
+    .{ "za3q", .za },
+    .{ "za4q", .za },
+    .{ "za5q", .za },
+    .{ "za6q", .za },
+    .{ "za7q", .za },
+    .{ "za8q", .za },
+    .{ "za9q", .za },
+    .{ "za10q", .za },
+    .{ "za11q", .za },
+    .{ "za12q", .za },
+    .{ "za13q", .za },
+    .{ "za14q", .za },
+    .{ "za15q", .za },
+    .{ "za0d", .za },
+    .{ "za1d", .za },
+    .{ "za2d", .za },
+    .{ "za3d", .za },
+    .{ "za4d", .za },
+    .{ "za5d", .za },
+    .{ "za6d", .za },
+    .{ "za7d", .za },
+    .{ "za0s", .za },
+    .{ "za1s", .za },
+    .{ "za2s", .za },
+    .{ "za3s", .za },
+    .{ "za0h", .za },
+    .{ "za1h", .za },
+    .{ "za0b", .za },
 });
 
 /// LLVM's ARM registers `r0`-`r12` keep their architectural names, but
@@ -7582,11 +7572,22 @@ const arm_clobber_overrides = std.StaticStringMap(enum {
     .{ "r14", .lr },
 });
 
-/// LLVM models the AVR status register under its architectural name `sreg`.
+/// LLVM's def name for the AVR status register is `SREG` (a member of the
+/// legal `CCR` class); the architectural spelling `flags` resolves to nothing.
 const avr_clobber_overrides = std.StaticStringMap(enum {
     sreg,
 }).initComptime(.{
     .{ "flags", .sreg },
+});
+
+/// LLVM's def name for the Lanai status word is `SR` (a member of the legal
+/// `CCR` class); the architectural spelling `sw` resolves to nothing. The
+/// status word is where Lanai codegen keeps live comparison results, so a
+/// dropped clobber would be a real miscompilation hazard.
+const lanai_clobber_overrides = std.StaticStringMap(enum {
+    sr,
+}).initComptime(.{
+    .{ "sw", .sr },
 });
 
 /// LLVM names the four special MSP430 registers by role, not number:
@@ -7602,17 +7603,58 @@ const msp430_clobber_overrides = std.StaticStringMap(enum {
     .{ "r2", .sr },
 });
 
-/// LLVM models the SPARCv9 integer condition codes (both the `icc` and
-/// `xcc` halves of `ccr`) as the single register `icc`. `gsr` and `fprs`
-/// have no LLVM model at all, so no translation can exist for them; LLVM
-/// never keeps values in unmodeled registers, so dropping those clobbers
-/// is harmless.
-const sparc_clobber_overrides = std.StaticStringMap(enum {
-    icc,
+/// The x86 condition codes and flags register are modeled as the single
+/// `EFLAGS` register (a member of the legal `CCR` class). X86's
+/// `getRegForInlineAsmConstraint` override additionally resolves the
+/// spelling `flags` (and, clobber-only, `dirflag` and `fpsr`), and `eflags`
+/// matches the `EFLAGS` def name directly — but `cc` and `rflags` resolve to
+/// nothing and would be silently dropped without translation. Both denote
+/// (a subset of) the same architectural flags state, so both translate to
+/// `flags`.
+const x86_clobber_overrides = std.StaticStringMap(enum {
+    flags,
 }).initComptime(.{
-    .{ "ccr", .icc },
-    .{ "xcc", .icc },
+    .{ "cc", .flags },
+    .{ "rflags", .flags },
 });
+
+// Audit rationale for clobber names that are deliberately passed through
+// verbatim even though LLVM resolves no spelling of them and therefore
+// silently drops the clobber. Two distinct cases make the drop acceptable:
+//
+// Case 1 — genuinely unmodeled: LLVM has no TableGen def for the register
+// at all, so its state is invisible to codegen and dropping the clobber
+// cannot change generated code:
+// - sparc `psr`, `gsr`
+// - s390x `ps`
+// - xcore `sr`
+// - powerpc `fpscr`, `vscr` (rounding-mode effects are modeled via the
+//   name-less `RM` pseudo-register, which no clobber spelling can reach)
+//
+// Case 2 — modeled, but no resolvable spelling exists: the register has a
+// def, but it belongs to no register class with target-legal value types
+// (the generic resolution in `TargetLowering::getRegForInlineAsmConstraint`
+// only scans members of legal classes) and the target's override recognizes
+// no spelling of it either. No translation can help; Clang-compiled C with
+// the equivalent GCC clobber hits the identical drop, so this is an
+// upstream LLVM modeling limitation:
+// - riscv `vxrm`, `vxsat`, and the aggregating `vcsr` (round 1 translated
+//   `vcsr` -> `vxrm`+`vxsat`; that was a no-op — neither component def is
+//   in any register class — and has been removed)
+// - sparc `icc`, `xcc`, `ccr`: the integer condition codes ARE modeled
+//   (SPARC ISel keeps live comparison results in the class-less `ICC`
+//   def), so round 1's claim that dropping them is harmless-by-unmodeling
+//   was wrong, and its `ccr`/`xcc` -> `icc` translation was a no-op (also
+//   removed); the drop is simply forced. Likewise sparc `fsr` (class-less
+//   `FSR` def). Sparc `fprs` resolves as `asr6` in principle, but LLVM
+//   never allocates values into the non-allocatable ASR registers, so the
+//   translated clobber would be behaviorally inert and is not worth the
+//   false signal of an "effective" mapping.
+// - x86 `fpcr` (LLVM def `FPCW`) and `mxcsr` (def `MXCSR`), neither in any
+//   register class: both are FP *control* state that LLVM only writes via
+//   explicit, paired save/modify/restore instruction sequences and never
+//   register-allocates, so the dropped clobber does not endanger values
+//   LLVM keeps live across the assembly.
 
 /// LLVM names the VE scalar registers `sx0`-`sx63` (Zig uses the assembly
 /// names `s0`-`s63`) and the vector index register `vix` (Zig uses `vixr`).
@@ -8050,11 +8092,17 @@ test "asm clobber register names are translated to LLVM register names" {
     try expectClobberConstraints(.aarch64, "w30", "~{w30},", 1);
     try expectClobberConstraints(.aarch64, "x28", "~{x28},", 1);
     try expectClobberConstraints(.aarch64, "lr", "~{lr},", 1);
-    // SME array tiles: LLVM spells the element size before the tile number.
-    try expectClobberConstraints(.aarch64, "za0q", "~{zaq0},", 1);
-    try expectClobberConstraints(.aarch64, "za15q", "~{zaq15},", 1);
-    try expectClobberConstraints(.aarch64, "za7d", "~{zad7},", 1);
-    try expectClobberConstraints(.aarch64, "za0b", "~{zab0},", 1);
+    // SME array tiles: no per-tile spelling resolves (the tile registers only
+    // belong to the untyped MPR* classes, which TargetLowering's generic
+    // resolution skips), so each tile clobber is widened to the whole `za`
+    // array, which AArch64's getRegForInlineAsmConstraint override resolves
+    // and which aliases every tile.
+    try expectClobberConstraints(.aarch64, "za0q", "~{za},", 1);
+    try expectClobberConstraints(.aarch64, "za15q", "~{za},", 1);
+    try expectClobberConstraints(.aarch64, "za7d", "~{za},", 1);
+    try expectClobberConstraints(.aarch64, "za0b", "~{za},", 1);
+    try expectClobberConstraints(.aarch64, "za", "~{za},", 1);
+    try expectClobberConstraints(.aarch64, "zt0", "~{zt0},", 1);
 
     // arm: LLVM only knows r13/r14 as sp/lr.
     try expectClobberConstraints(.arm, "r13", "~{sp},", 1);
@@ -8071,16 +8119,27 @@ test "asm clobber register names are translated to LLVM register names" {
     try expectClobberConstraints(.msp430, "r2", "~{sr},", 1);
     try expectClobberConstraints(.msp430, "r4", "~{r4},", 1);
 
-    // riscv: LLVM models vcsr only via its two component CSRs.
-    try expectClobberConstraints(.riscv64, "vcsr", "~{vxrm},~{vxsat},", 2);
-    try expectClobberConstraints(.riscv32, "vcsr", "~{vxrm},~{vxsat},", 2);
+    // riscv: vxrm/vxsat (and the aggregating vcsr) have register defs but
+    // belong to no register class and no override resolves any spelling of
+    // them, so no translation can be effective; they pass through verbatim.
+    try expectClobberConstraints(.riscv64, "vcsr", "~{vcsr},", 1);
+    try expectClobberConstraints(.riscv32, "vcsr", "~{vcsr},", 1);
+    try expectClobberConstraints(.riscv64, "vxrm", "~{vxrm},", 1);
+    try expectClobberConstraints(.riscv64, "vxsat", "~{vxsat},", 1);
     try expectClobberConstraints(.riscv64, "x1", "~{x1},", 1);
     try expectClobberConstraints(.riscv64, "ra", "~{ra},", 1);
 
-    // sparc: LLVM models both halves of ccr as the single register icc.
-    try expectClobberConstraints(.sparc64, "ccr", "~{icc},", 1);
-    try expectClobberConstraints(.sparc64, "xcc", "~{icc},", 1);
+    // sparc: the integer condition codes are modeled (the class-less ICC
+    // def), but no spelling of them resolves, so no translation can be
+    // effective; they pass through verbatim.
+    try expectClobberConstraints(.sparc64, "ccr", "~{ccr},", 1);
+    try expectClobberConstraints(.sparc64, "xcc", "~{xcc},", 1);
     try expectClobberConstraints(.sparc64, "icc", "~{icc},", 1);
+    try expectClobberConstraints(.sparc64, "y", "~{y},", 1);
+
+    // lanai: LLVM models the status word under its TableGen def name sr.
+    try expectClobberConstraints(.lanai, "sw", "~{sr},", 1);
+    try expectClobberConstraints(.lanai, "r3", "~{r3},", 1);
 
     // ve: LLVM names the scalar registers sx0-sx63 and the vector index
     // register vix.
@@ -8092,6 +8151,25 @@ test "asm clobber register names are translated to LLVM register names" {
     // mips: pre-existing overrides keep working through the shared helper.
     try expectClobberConstraints(.mips, "r3", "~{$3},", 1);
     try expectClobberConstraints(.mips, "f0", "~{$f0},", 1);
+
+    // x86: the condition codes and the flags register are modeled as the
+    // single EFLAGS register (member of the CCR class). X86's
+    // getRegForInlineAsmConstraint override resolves the spelling `flags`;
+    // `cc` and `rflags` resolve nowhere and must be translated.
+    try expectClobberConstraints(.x86_64, "cc", "~{flags},", 1);
+    try expectClobberConstraints(.x86_64, "rflags", "~{flags},", 1);
+    try expectClobberConstraints(.x86, "cc", "~{flags},", 1);
+    try expectClobberConstraints(.x86, "rflags", "~{flags},", 1);
+    // `flags`, `dirflag`, and `fpsr` hit X86's override; `eflags` matches the
+    // EFLAGS def name directly. All pass through verbatim.
+    try expectClobberConstraints(.x86_64, "flags", "~{flags},", 1);
+    try expectClobberConstraints(.x86_64, "dirflag", "~{dirflag},", 1);
+    try expectClobberConstraints(.x86_64, "fpsr", "~{fpsr},", 1);
+    try expectClobberConstraints(.x86_64, "eflags", "~{eflags},", 1);
+    // `fpcr` (LLVM def FPCW) and `mxcsr` are modeled but resolve nowhere;
+    // no translation can be effective, so they pass through verbatim.
+    try expectClobberConstraints(.x86_64, "fpcr", "~{fpcr},", 1);
+    try expectClobberConstraints(.x86_64, "mxcsr", "~{mxcsr},", 1);
 
     // Architectures without overrides pass names through unchanged.
     try expectClobberConstraints(.x86_64, "rax", "~{rax},", 1);
