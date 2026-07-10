@@ -92,6 +92,26 @@ pub const ZirContext = struct {
     builder_entry_mangled: ?[]const u8 = null,
     /// True when this context was created with Zig's incremental cache mode.
     is_incremental: bool = false,
+    /// Per-context scope token (hex) for the `zap_structs` source
+    /// directory. Struct sources registered through
+    /// `addStructSourceImpl` are written to
+    /// `<local_cache>/zap_structs/<scope>/<name>.zig`.
+    ///
+    /// Two compilation contexts routinely share one local cache while
+    /// registering the SAME module name with DIFFERENT content — most
+    /// notably the rewritten `zap_runtime`, whose concurrency /
+    /// multi-manager gate markers differ per build (a gate-ON and a
+    /// gate-OFF manifest target both run from the project root). With
+    /// a single shared `zap_structs/<name>.zig` path, the later
+    /// context clobbers the earlier one's backing file, and a
+    /// persistent incremental daemon then re-runs AstGen on the
+    /// foreign content at its next update — observed as a whole-suite
+    /// spurious gate-OFF failure ("Process operations require the
+    /// concurrency runtime" at every `Process.*` site). Scoping the
+    /// directory per context keeps every context's files private while
+    /// preserving the in-place overwrite semantics incremental rebuilds
+    /// rely on for updated synthetic sources within ONE context.
+    struct_sources_scope: [16]u8 = undefined,
 
     pub fn arena(self: *ZirContext) Allocator {
         return self.arena_state.allocator();
@@ -2552,8 +2572,12 @@ fn addStructSourceImpl(ctx: *ZirContext, name: []const u8, source: []const u8) !
     const ar = ctx.arena();
 
     // Build a path within the local cache directory for the source file.
+    // The directory is scoped per context (`struct_sources_scope`) so
+    // sibling compilation contexts sharing this local cache can never
+    // clobber each other's same-name sources — see the field doc on
+    // `ZirContext.struct_sources_scope` for the failure this prevents.
     const cache_path = ctx.dirs.local_cache.path orelse return error.OutOfMemory;
-    const sub_dir = try std.fmt.allocPrint(ar, "{s}/zap_structs", .{cache_path});
+    const sub_dir = try std.fmt.allocPrint(ar, "{s}/zap_structs/{s}", .{ cache_path, ctx.struct_sources_scope });
     const file_name = try std.fmt.allocPrint(ar, "{s}.zig", .{name});
     const full_path = try std.fmt.allocPrint(ar, "{s}/{s}", .{ sub_dir, file_name });
 
@@ -2854,6 +2878,16 @@ fn createImpl(
     const limit: Io.Limit = .limited(thread_limit - 1);
     ctx.io_impl.setAsyncLimit(limit);
     ctx.io_impl.concurrent_limit = limit;
+
+    // Per-context `zap_structs` scope (see the field doc): random so two
+    // contexts never share a struct-source directory, regardless of how
+    // their creation parameters compare — including two daemons for
+    // sibling manifest targets in separate processes.
+    {
+        var scope_entropy: [8]u8 = undefined;
+        ctx.io().random(&scope_entropy);
+        ctx.struct_sources_scope = std.fmt.bytesToHex(scope_entropy, .lower);
+    }
     // Allocate per-thread IDs for the Zig compiler's concurrent work.
     // Reset first — sibling compiles (e.g. the manager-object compile
     // in `compileToObjectImpl`) may have populated the global pool with
@@ -3275,8 +3309,8 @@ fn addZirImpl(ctx: *ZirContext, name: []const u8, data: *const ZirData) !void {
 /// objects and creates a `Zcu.File` with `.source = null,
 /// .status = .never_loaded`; the stub-source / tree / ZIR are filled in
 /// below), so reusing it with the canonical synthetic pure-stub path
-/// (`<local_cache>/zap_structs/<name>.zig`, the same convention
-/// `addStructSourceImpl` uses) is exactly correct for a struct that exists
+/// (`<local_cache>/zap_structs/<scope>/<name>.zig`, the same per-context
+/// convention `addStructSourceImpl` uses) is exactly correct for a struct that exists
 /// only as injected ZIR. This generalizes to N-struct `anytype` chains:
 /// each injected struct self-registers on first injection.
 fn addZirToStructImpl(ctx: *ZirContext, name: []const u8, data: *const ZirData) !void {
@@ -3298,8 +3332,8 @@ fn addZirToStructImpl(ctx: *ZirContext, name: []const u8, data: *const ZirData) 
         const cache_path = ctx.dirs.local_cache.path orelse return error.OutOfMemory;
         const synthetic_path = try std.fmt.allocPrintSentinel(
             ar,
-            "{s}/zap_structs/{s}.zig",
-            .{ cache_path, name },
+            "{s}/zap_structs/{s}/{s}.zig",
+            .{ cache_path, ctx.struct_sources_scope, name },
             0,
         );
         try addStructImpl(ctx, name, synthetic_path);
@@ -6599,6 +6633,111 @@ test "zir_api: add_struct_source reuses existing module registration" {
 
     try std.testing.expect(first_mod == second_mod);
     try std.testing.expect(first_file == second_file);
+}
+
+test "zir_api: sibling contexts sharing a local cache keep private same-name struct sources" {
+    // Regression pin for the warm-suite spurious gate-OFF failure
+    // (Zap concurrency plan item 6.2 follow-on): two compilation
+    // contexts sharing one local cache register the SAME module name
+    // with DIFFERENT content — the rewritten `zap_runtime` gate
+    // markers differ between a gate-ON and a gate-OFF manifest
+    // target. With a single shared `zap_structs/<name>.zig` path the
+    // later context overwrote the earlier one's backing file, and a
+    // persistent incremental daemon re-ran AstGen on the foreign
+    // (gate-OFF) content at its next update. Each context must keep
+    // its struct sources under its own scope directory.
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Dir.cwd();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "local-cache");
+    try tmp.dir.createDirPath(io, "global-cache");
+
+    const zig_lib_dir = try testRepoLibDir(allocator, io);
+    defer allocator.free(zig_lib_dir);
+
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(tmp_path);
+
+    const tmp_dir = try cwd.openDir(io, tmp_path, .{});
+    const orig_dir = try cwd.openDir(io, ".", .{});
+    try std.process.setCurrentDir(io, tmp_dir);
+    defer std.process.setCurrentDir(io, orig_dir) catch {};
+
+    const local_cache_dir = try std.fs.path.join(allocator, &.{ tmp_path, "local-cache" });
+    defer allocator.free(local_cache_dir);
+    const global_cache_dir = try std.fs.path.join(allocator, &.{ tmp_path, "global-cache" });
+    defer allocator.free(global_cache_dir);
+    const first_output_path = try std.fs.path.join(allocator, &.{ tmp_path, "scoped-sources-first" });
+    defer allocator.free(first_output_path);
+    const second_output_path = try std.fs.path.join(allocator, &.{ tmp_path, "scoped-sources-second" });
+    defer allocator.free(second_output_path);
+
+    const first_ctx = try createImpl(
+        zig_lib_dir,
+        local_cache_dir,
+        global_cache_dir,
+        first_output_path,
+        "zir_api_scoped_sources_first",
+        0,
+        1,
+        false,
+        true,
+        null,
+        null,
+        true,
+        .default,
+        .default,
+    );
+    defer zir_compilation_destroy(first_ctx);
+
+    const gate_on_source = "pub const runtime_concurrency_active: bool = true;\n";
+    try addStructSourceImpl(first_ctx, "zap_runtime", gate_on_source);
+
+    const second_ctx = try createImpl(
+        zig_lib_dir,
+        local_cache_dir,
+        global_cache_dir,
+        second_output_path,
+        "zir_api_scoped_sources_second",
+        0,
+        1,
+        false,
+        true,
+        null,
+        null,
+        true,
+        .default,
+        .default,
+    );
+    defer zir_compilation_destroy(second_ctx);
+
+    const gate_off_source = "pub const runtime_concurrency_active: bool = false;\n";
+    try addStructSourceImpl(second_ctx, "zap_runtime", gate_off_source);
+
+    // The two contexts must not share a backing file path.
+    const first_scoped_path = try std.fs.path.join(allocator, &.{
+        local_cache_dir, "zap_structs", &first_ctx.struct_sources_scope, "zap_runtime.zig",
+    });
+    defer allocator.free(first_scoped_path);
+    const second_scoped_path = try std.fs.path.join(allocator, &.{
+        local_cache_dir, "zap_structs", &second_ctx.struct_sources_scope, "zap_runtime.zig",
+    });
+    defer allocator.free(second_scoped_path);
+    try std.testing.expect(!std.mem.eql(u8, first_scoped_path, second_scoped_path));
+
+    // The first context's registered content must survive the second
+    // context's registration byte-for-byte.
+    const first_content = try cwd.readFileAlloc(io, first_scoped_path, allocator, .limited(4096));
+    defer allocator.free(first_content);
+    try std.testing.expectEqualStrings(gate_on_source, first_content);
+
+    const second_content = try cwd.readFileAlloc(io, second_scoped_path, allocator, .limited(4096));
+    defer allocator.free(second_content);
+    try std.testing.expectEqualStrings(gate_off_source, second_content);
 }
 
 test "zir_api: incremental update consumes injected prev_zir through updateZirRefs" {

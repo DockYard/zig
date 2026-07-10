@@ -1179,6 +1179,49 @@ pub const Builder = struct {
             struct_payload_idx,
         );
 
+        // Publish the ZIR imports table (`Zir.ExtraIndex.imports`).
+        //
+        // `Zcu.PerThread.computeAliveFiles` walks each alive file's
+        // imports table to discover which files the compilation can
+        // actually reach; a file that fails AstGen only counts as a
+        // fatal error — and only has its errors REPORTED — when it is
+        // alive. AstGen populates this table for source files; injected
+        // ZIR must do the same, otherwise every Zap module is invisible
+        // to the crawl and an AstGen failure in a reachable synthetic
+        // source (e.g. a parametric-union specialization file) is
+        // silently dropped: analysis proceeds, `anyErrors()` stays
+        // false, and flush ICEs in `Builder.toBitcode` on the failed
+        // decl's unpopulated placeholder global.
+        //
+        // Every `.import` instruction shares one payload layout —
+        // `{ res_ty, path }` with `pl_tok` data — so a single scan over
+        // the finalized instructions recovers all import paths. Names
+        // are deduplicated by content (`internString` does not dedup),
+        // matching AstGen's by-name imports map. Synthetic ZIR carries
+        // no source tokens, so items record token 0 (the stub tree's
+        // first token, only consulted on import-failure diagnostics).
+        {
+            var import_names: std.StringArrayHashMapUnmanaged(u32) = .empty;
+            defer import_names.deinit(self.gpa);
+            for (self.tags.items, 0..) |tag_byte, inst_index| {
+                if (tag_byte != @intFromEnum(Zir.Inst.Tag.import)) continue;
+                const payload_index = self.data.items[inst_index].pl_tok.payload_index;
+                const path_string_index = self.extra.items[payload_index + 1];
+                const name = std.mem.sliceTo(self.string_bytes.items[path_string_index..], 0);
+                const gop = try import_names.getOrPut(self.gpa, name);
+                if (!gop.found_existing) gop.value_ptr.* = path_string_index;
+            }
+            if (import_names.count() != 0) {
+                const imports_payload_index: u32 = @intCast(self.extra.items.len);
+                try self.extra.append(self.gpa, @intCast(import_names.count()));
+                for (import_names.values()) |name_string_index| {
+                    try self.extra.append(self.gpa, name_string_index); // Imports.Item.name
+                    try self.extra.append(self.gpa, 0); // Imports.Item.token
+                }
+                self.extra.items[@intFromEnum(Zir.ExtraIndex.imports)] = imports_payload_index;
+            }
+        }
+
         const inst_count: u32 = @intCast(self.tags.items.len);
 
         return FinalizedZir{
@@ -5509,6 +5552,60 @@ test "Builder: addImport" {
     // extra[3] = Import.path = string index of "std"
     const path_idx = result.extra[3];
     try std.testing.expectEqualStrings("std", result.string_bytes[path_idx .. path_idx + 3]);
+}
+
+test "Builder: finalize populates the ZIR imports table from emitted import instructions" {
+    // `Zcu.PerThread.computeAliveFiles` discovers which files are
+    // alive by walking each alive file's `Zir.ExtraIndex.imports`
+    // table. Injected ZIR that leaves the table empty makes every
+    // Zap module invisible to the crawl, so AstGen failures in
+    // reachable synthetic sources are silently dropped from error
+    // reporting and the compile proceeds to LLVM emission with
+    // unanalyzed decls (surfacing as a `Builder.toBitcode`
+    // "attempt to use null value" ICE). The builder must therefore
+    // publish every distinct `.import` instruction path in the
+    // finalized imports table.
+    var builder = try Builder.init(std.testing.allocator);
+    defer builder.deinit();
+
+    const body = try builder.beginFunction("test_imports_table", .void);
+    _ = try body.addImport("IO");
+    _ = try body.addImport("String");
+    // Duplicate import of the same module must collapse to one
+    // table entry (AstGen dedups by name; the crawl expects that).
+    _ = try body.addImport("IO");
+    try builder.endFunction(body);
+
+    const result = try builder.finalize();
+
+    const imports_index = result.extra[@intFromEnum(Zir.ExtraIndex.imports)];
+    try std.testing.expect(imports_index != 0);
+
+    // Imports payload: { imports_len }, then per-item { name, token }.
+    try std.testing.expectEqual(@as(u32, 2), result.extra[imports_index]);
+
+    const first_name_index = result.extra[imports_index + 1];
+    const first_name = std.mem.sliceTo(result.string_bytes[first_name_index..result.string_bytes_len], 0);
+    try std.testing.expectEqualStrings("IO", first_name);
+    // Synthetic ZIR has no source tokens; the table records token 0.
+    try std.testing.expectEqual(@as(u32, 0), result.extra[imports_index + 2]);
+
+    const second_name_index = result.extra[imports_index + 3];
+    const second_name = std.mem.sliceTo(result.string_bytes[second_name_index..result.string_bytes_len], 0);
+    try std.testing.expectEqualStrings("String", second_name);
+    try std.testing.expectEqual(@as(u32, 0), result.extra[imports_index + 4]);
+}
+
+test "Builder: finalize leaves the imports table empty when no imports are emitted" {
+    var builder = try Builder.init(std.testing.allocator);
+    defer builder.deinit();
+
+    const body = try builder.beginFunction("no_imports", .void);
+    _ = try body.addInt(1);
+    try builder.endFunction(body);
+
+    const result = try builder.finalize();
+    try std.testing.expectEqual(@as(u32, 0), result.extra[@intFromEnum(Zir.ExtraIndex.imports)]);
 }
 
 test "Builder: addFieldPtrLoad" {
