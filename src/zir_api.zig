@@ -1355,6 +1355,71 @@ pub const ZapForkOptimize = enum(c_int) {
     ReleaseSmall = 3,
 };
 
+/// Caller's libc decision for `zap_fork_compile_zig_to_object`.
+///
+/// The object produced by this primitive is a partial input to the
+/// caller's FINAL link, and `link_libc` must agree between the object
+/// compile and that final link: a translation unit compiled with
+/// `link_libc = false` cannot resolve `std.c` externs
+/// (`Sema.handleExternLibName` rejects libc-named externs), while one
+/// compiled with `link_libc = true` assumes the final binary provides a
+/// C runtime. Only the caller knows its final link's libc posture, so
+/// the caller decides — `default` preserves the primitive's historical
+/// internal heuristic for callers with no opinion.
+pub const ZapForkLinkLibc = enum(c_int) {
+    /// The primitive decides: targets where the platform stdlib
+    /// requires libc (`std.Target.requiresLibC`) and all Windows
+    /// targets compile with libc; everything else compiles without.
+    /// This is exactly the pre-parameter behavior, so existing callers
+    /// that have no libc opinion pass this and observe no change.
+    default = 0,
+    /// Compile the object with `link_libc = false`. On targets whose
+    /// stdlib requires libc (macOS, Windows, …) any source that touches
+    /// `std` OS facilities will fail to compile — the caller owns that
+    /// contract, exactly as it owns the final link.
+    off = 1,
+    /// Compile the object with `link_libc = true`. Use this when the
+    /// final binary links libc and the object deliberately uses `std.c`
+    /// bindings (e.g. `std.c.getenv`) so both sides of the link agree.
+    on = 2,
+};
+
+/// Resolve the effective `link_libc` for an object compile from the
+/// caller's `ZapForkLinkLibc` decision and the resolved target.
+///
+/// Explicit decisions are honored exactly — the primitive is
+/// general-purpose and must not second-guess a caller that knows its
+/// final link. `default` keeps the internal heuristic:
+///
+///   * `std.Target.requiresLibC` targets (macOS, iOS, Solaris, …):
+///     `std.os` cannot resolve syscall-layer primitives without libc
+///     bindings, and even purely `std.mem` / `std.atomic` translation
+///     units fail because `std.posix.system` resolves to an empty
+///     fallback struct that lacks members like `getrandom` and
+///     `IOV_MAX`. Forcing `link_libc = false` there breaks compilation
+///     of any non-trivial source before codegen.
+///   * Windows carve-out: `std.Target.requiresLibC` returns `false`
+///     for `.windows` because a freestanding Windows program *can*
+///     link with only kernel32/ntdll. But Zig's `std` for Windows
+///     declares its C-runtime externs (`std/c.zig`) against libc-named
+///     import libraries (`msvcrt`/`mingwex`/`mingw32` for `-gnu`, the
+///     UCRT/MSVC libs for `-msvc`). `Sema.handleExternLibName` rejects
+///     any libc-named extern when `link_libc == false`, so compiling a
+///     source that pulls in `std` (`std.mem`, `std.atomic`,
+///     `std.Thread`) fails before codegen with "dependency on libc
+///     must be explicitly specified" the moment it touches a
+///     `std/c.zig` extern. The final Windows binary always links a C
+///     runtime (Zig bundles mingw for `-gnu`), so libc is the correct
+///     default for the object compile on every Windows target
+///     regardless of `requiresLibC()`.
+fn objectLinkLibcDecision(link_libc: ZapForkLinkLibc, target: *const std.Target) bool {
+    return switch (link_libc) {
+        .on => true,
+        .off => false,
+        .default => target.requiresLibC() or target.os.tag == .windows,
+    };
+}
+
 /// Result codes for `zap_fork_compile_zig_to_object`.
 pub const ZapForkResult = enum(c_int) {
     Ok = 0,
@@ -1663,6 +1728,14 @@ pub export fn zap_fork_compile_zig_to_object(
     /// the manager `.o` is built for the SAME CPU as the user binary so
     /// every object in the final link agrees on the target machine.
     cpu_features_opt: ?[*:0]const u8,
+    /// The caller's libc decision for this object. Pass
+    /// `ZapForkLinkLibc.default` to keep the primitive's internal
+    /// heuristic (`requiresLibC()` targets and Windows link libc,
+    /// everything else does not — the historical behavior). Pass `.on`
+    /// or `.off` to pin the object's `link_libc` to the caller's FINAL
+    /// link posture; see `ZapForkLinkLibc` and
+    /// `objectLinkLibcDecision` for the full contract.
+    link_libc: ZapForkLinkLibc,
 ) callconv(.c) ZapForkResult {
     const diag = ZapForkDiag{
         .buf = out_diagnostic_buffer,
@@ -1801,6 +1874,7 @@ pub export fn zap_fork_compile_zig_to_object(
         out_object_path_slice,
         cpu_query,
         optimize,
+        link_libc,
         zig_lib_dir_slice,
         local_cache_dir_slice,
         global_cache_dir_slice,
@@ -2031,6 +2105,7 @@ fn compileToObjectImpl(
     out_object_path: []const u8,
     target_query: std.Target.Query,
     optimize: ZapForkOptimize,
+    link_libc: ZapForkLinkLibc,
     zig_lib_dir_opt: ?[]const u8,
     local_cache_dir_opt: ?[]const u8,
     global_cache_dir_opt: ?[]const u8,
@@ -2232,39 +2307,17 @@ fn compileToObjectImpl(
     // — that is the responsibility of the final link performed by Zap's
     // build orchestrator.
     //
-    // `link_libc` selection: on targets where the platform stdlib only
-    // works under libc (macOS, iOS, Solaris, etc. — see
-    // `std.Target.requiresLibC`), `std.os` cannot resolve syscall-layer
-    // primitives without libc bindings, and even purely `std.mem` /
-    // `std.atomic` translation units fail because `std.posix.system`
-    // resolves to an empty fallback struct that lacks members like
-    // `getrandom` and `IOV_MAX`. Forcing `link_libc = false` on those
-    // platforms breaks compilation of any non-trivial manager source
-    // before codegen. Honour `requiresLibC()` here; manager objects are
-    // still linked into the host binary by Zap's final link, which adds
-    // libc once across all objects (the manager's symbol contributions
-    // are unchanged either way — `linksection`, `zap_memory_section`,
-    // and the vtable function pointers are all opaque to the libc
-    // toggle).
-    //
-    // Windows carve-out: `std.Target.requiresLibC` returns `false` for
-    // `.windows` because a freestanding Windows program *can* link with
-    // only kernel32/ntdll. But Zig's `std` for Windows declares its
-    // C-runtime externs (`std/c.zig`) against libc-named import libraries
-    // (`msvcrt`/`mingwex`/`mingw32` for `-gnu`, the UCRT/MSVC libs for
-    // `-msvc`). `Sema.handleExternLibName` rejects any libc-named extern
-    // when `link_libc == false`, so compiling a manager source that pulls
-    // in `std` (every backend does — `std.mem`, `std.atomic`, `std.Thread`)
-    // fails before codegen with "dependency on libc must be explicitly
-    // specified" the moment it touches a `std/c.zig` extern. The manager
-    // `.o` must also agree with the final binary's libc state, and the
-    // final Windows binary always links a C runtime (Zig bundles mingw for
-    // `-gnu`); so libc is required for the object compile on every Windows
-    // target regardless of `requiresLibC()`. This is the real capability
-    // boundary, not a workaround: a Windows manager object with
-    // `link_libc = false` is not a valid input to a Windows link.
-    const target_requires_libc = resolved_target.result.requiresLibC() or
-        resolved_target.result.os.tag == .windows;
+    // `link_libc` selection: the CALLER decides, because only the
+    // caller knows its final link's libc posture and the object must
+    // agree with that final link (e.g. Zap's concurrency kernel
+    // deliberately reads `std.c.getenv`/`std.c.clock_gettime` and its
+    // final binary always links libc, so the kernel object must compile
+    // with `link_libc = true` even on Linux where the default heuristic
+    // would say `false`). Callers with no opinion pass `.default`,
+    // which preserves the historical internal heuristic — including the
+    // Windows always-libc carve-out. See `objectLinkLibcDecision` for
+    // the full rationale.
+    const effective_link_libc = objectLinkLibcDecision(link_libc, &resolved_target.result);
     // LTO note: ThinLTO would let the host-binary link step inline through
     // the manager's vtable across the `.o` boundary, recovering the per-
     // allocation overhead that retain/release/allocate pay today on every
@@ -2277,7 +2330,7 @@ fn compileToObjectImpl(
     const config = try resolveObjectCompilationConfig(
         resolved_target,
         optimize_mode_enum,
-        target_requires_libc,
+        effective_link_libc,
         diag,
     );
 
@@ -6480,6 +6533,59 @@ test "zir_api: object compilation config is LLVM backed" {
         const message = mem.sliceTo(diag_buf[0..].ptr, 0);
         try std.testing.expect(mem.indexOf(u8, message, "requires an LLVM-enabled Zig fork") != null);
     }
+}
+
+test "zir_api: object link_libc decision honors explicit caller choice and default preserves the internal heuristic" {
+    const io = std.testing.io;
+    const linux_gnu = try std.zig.system.resolveTargetQuery(io, .{
+        .cpu_arch = .x86_64,
+        .os_tag = .linux,
+        .abi = .gnu,
+    });
+    const windows_gnu = try std.zig.system.resolveTargetQuery(io, .{
+        .cpu_arch = .x86_64,
+        .os_tag = .windows,
+        .abi = .gnu,
+    });
+    const windows_msvc = try std.zig.system.resolveTargetQuery(io, .{
+        .cpu_arch = .x86_64,
+        .os_tag = .windows,
+        .abi = .msvc,
+    });
+    const macos_none = try std.zig.system.resolveTargetQuery(io, .{
+        .cpu_arch = .aarch64,
+        .os_tag = .macos,
+        .abi = .none,
+    });
+    const wasi_musl = try std.zig.system.resolveTargetQuery(io, .{
+        .cpu_arch = .wasm32,
+        .os_tag = .wasi,
+        .abi = .musl,
+    });
+
+    // `.default` preserves the pre-parameter internal decision exactly:
+    // requiresLibC() targets link libc, Windows always links libc (the
+    // carve-out — requiresLibC() is false there but Zig's std resolves
+    // C-runtime externs against libc-named import libraries), and
+    // everything else does not.
+    try std.testing.expect(!objectLinkLibcDecision(.default, &linux_gnu));
+    try std.testing.expect(objectLinkLibcDecision(.default, &windows_gnu));
+    try std.testing.expect(objectLinkLibcDecision(.default, &windows_msvc));
+    try std.testing.expect(objectLinkLibcDecision(.default, &macos_none));
+    try std.testing.expect(!objectLinkLibcDecision(.default, &wasi_musl));
+    try std.testing.expectEqual(macos_none.requiresLibC(), objectLinkLibcDecision(.default, &macos_none));
+
+    // Explicit decisions are honored exactly on every target — the
+    // caller owns its final link's libc posture. Gate-ON Zap kernel
+    // objects pass `.on` so a Linux kernel object may use `std.c`
+    // seams (`getenv`, `clock_gettime`) and agree with the final
+    // binary's `link_libc = true`.
+    try std.testing.expect(objectLinkLibcDecision(.on, &linux_gnu));
+    try std.testing.expect(!objectLinkLibcDecision(.off, &linux_gnu));
+    try std.testing.expect(objectLinkLibcDecision(.on, &windows_gnu));
+    try std.testing.expect(!objectLinkLibcDecision(.off, &windows_gnu));
+    try std.testing.expect(objectLinkLibcDecision(.on, &macos_none));
+    try std.testing.expect(!objectLinkLibcDecision(.off, &macos_none));
 }
 
 test "zir_api: incremental create uses cache artifact output contract" {
