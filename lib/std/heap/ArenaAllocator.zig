@@ -83,6 +83,131 @@ fn countListCapacity(first_node: ?*Node) usize {
     return capacity;
 }
 
+/// Whether `addr` addresses a byte inside one of this arena's backing
+/// buffers — used OR free. Mirrors `FixedBufferAllocator.ownsPtr` for the
+/// multi-buffer arena: it answers "would `deinit`/`reset` invalidate the
+/// memory at `addr`", so a caller still holding a pointer into arena-owned
+/// memory can gate a bulk reset on it (reset with `.retain_capacity` reuses
+/// the retained buffer and frees the rest, so ANY live pointer into ANY
+/// backing buffer is unsafe to reset under). The buffer of a node spans
+/// `[node + @sizeOf(Node), node + node.size)` — the whole reserved capacity,
+/// not merely the `end_index` high-water mark, because that whole span is
+/// reused/freed. Walks both node lists; O(number of backing buffers). NOT
+/// threadsafe — call only with exclusive access to the arena (the caller
+/// that owns the pointer being tested inherently has it).
+pub fn ownsPtr(arena: *const ArenaAllocator, addr: usize) bool {
+    for ([_]?*Node{ arena.state.used_list, arena.state.free_list }) |first_node| {
+        var it = first_node;
+        while (it) |node| : (it = node.next) {
+            const buffer = node.allocatedSliceUnsafe();
+            const base = @intFromPtr(buffer.ptr) + @sizeOf(Node);
+            const end = @intFromPtr(buffer.ptr) + buffer.len;
+            if (addr >= base and addr < end) return true;
+        }
+    }
+    return false;
+}
+
+/// Whether the byte range `[start, start + len)` overlaps — wholly OR
+/// partially — any of this arena's backing buffers. The companion of
+/// `ownsPtr` for a slice: a reset frees/reuses the whole buffer, so even a
+/// partial overlap makes the reset unsafe. A zero-length range tests only
+/// its base address (`ownsPtr(start)`). Walks both node lists; O(number of
+/// backing buffers). NOT threadsafe — see `ownsPtr`.
+pub fn ownsSlice(arena: *const ArenaAllocator, start: usize, len: usize) bool {
+    if (len == 0) return arena.ownsPtr(start);
+    const slice_end = start +| len;
+    for ([_]?*Node{ arena.state.used_list, arena.state.free_list }) |first_node| {
+        var it = first_node;
+        while (it) |node| : (it = node.next) {
+            const buffer = node.allocatedSliceUnsafe();
+            const base = @intFromPtr(buffer.ptr) + @sizeOf(Node);
+            const end = @intFromPtr(buffer.ptr) + buffer.len;
+            if (start < end and slice_end > base) return true;
+        }
+    }
+    return false;
+}
+
+/// A high-water watermark capturing the arena's `used_list` head node and that
+/// node's `end_index` at a point in time. A subsequent `resetToMark` recycles
+/// every node allocated ABOVE this mark (prepended to `used_list` after the mark
+/// was taken) onto the free list and restores the mark node's `end_index`,
+/// leaving the mark node and every node BELOW it byte-stable — no backing buffer
+/// is reallocated or moved, so a pointer into memory at or below the mark stays
+/// valid across the reset.
+///
+/// This is the distinguishing property from `reset(.retain_capacity)`, which
+/// keeps the OLDEST node and reallocates it to the arena's total capacity: that
+/// realloc MOVES the buffer, stranding any live pointer into it. `resetToMark`
+/// never touches the mark node's buffer, so a caller holding a pointer into
+/// at-or-below-mark memory across a bulk reclamation is safe.
+///
+/// A `null` node means the arena was empty when the mark was taken;
+/// `resetToMark` then recycles the entire `used_list`, degenerating to a
+/// reset-to-empty that retains all capacity on the free list.
+///
+/// NOT threadsafe — capture and apply a mark only with exclusive access to the
+/// arena (e.g. on the owning thread at a loop back-edge, mirroring `reset`).
+pub const Mark = struct {
+    node: ?*Node,
+    end_index: usize,
+};
+
+/// Capture the current high-water `Mark` (see `Mark`). O(1): reads the
+/// `used_list` head and its `end_index`. NOT threadsafe — call only with
+/// exclusive access to the arena.
+pub fn mark(arena: *const ArenaAllocator) Mark {
+    const head = arena.state.used_list;
+    return .{
+        .node = head,
+        .end_index = if (head) |node| node.end_index else 0,
+    };
+}
+
+/// Reconstruct a `Mark` from its type-erased parts — the head node pointer as
+/// `?*anyopaque` (the form a caller that cannot name the private `Node` type
+/// stores it in) plus the captured `end_index`. The inverse of reading
+/// `Mark.node` back out as `?*anyopaque`. Pure; NOT threadsafe by association
+/// (the reconstructed `Mark` is only meaningful with exclusive arena access).
+pub fn markFromParts(node_opaque: ?*anyopaque, end_index: usize) Mark {
+    return .{
+        .node = @ptrCast(@alignCast(node_opaque)),
+        .end_index = end_index,
+    };
+}
+
+/// Whether `addr` addresses a byte allocated ABOVE `m` — the region a subsequent
+/// `resetToMark(m)` would recycle/invalidate. A byte in a node prepended after
+/// the mark was taken (strictly above the mark node in `used_list`), or in the
+/// mark node at offset `>= m.end_index` (memory bump-allocated from the mark node
+/// AFTER the mark), is owned-above-mark. A byte at or below the mark (mark node
+/// offset `< m.end_index`, or any node below the mark node) is NOT — `resetToMark`
+/// keeps it byte-stable, so a caller holding such a pointer need not suppress the
+/// reset on its account. `m.node == null` (mark taken when empty) degenerates to
+/// `ownsPtr`: an empty-at-mark reset recycles everything, so all live memory is
+/// above the mark. Walks `used_list` only (the free list holds no live
+/// allocations to protect); O(number of nodes above the mark). NOT threadsafe —
+/// see `ownsPtr`.
+pub fn ownsPtrAboveMark(arena: *const ArenaAllocator, m: Mark, addr: usize) bool {
+    if (m.node == null) return arena.ownsPtr(addr);
+    var it = arena.state.used_list;
+    while (it) |node| : (it = node.next) {
+        const buffer = node.allocatedSliceUnsafe();
+        const base = @intFromPtr(buffer.ptr) + @sizeOf(Node);
+        const end = @intFromPtr(buffer.ptr) + buffer.len;
+        if (node == m.node) {
+            // Reached the mark node: only its tail (bump-allocated after the
+            // mark, i.e. offset >= mark end_index) is above the mark. Nothing
+            // below the mark node can be above the mark, so stop here.
+            const above_base = base + m.end_index;
+            return addr >= above_base and addr < end;
+        }
+        if (addr >= base and addr < end) return true;
+    }
+    return false;
+}
+
 pub const ResetMode = union(enum) {
     /// Releases all allocated memory in the arena.
     free_all,
@@ -203,6 +328,38 @@ pub fn reset(arena: *ArenaAllocator, mode: ResetMode) bool {
     }
 
     return ok;
+}
+
+/// Reset the arena back to `m` (a `Mark` previously captured via `mark`),
+/// recycling every node allocated ABOVE the mark onto the free list and
+/// restoring the mark node's high-water `end_index`. The mark node and every
+/// node below it are left BYTE-STABLE — unlike `reset(.retain_capacity)`, which
+/// keeps the OLDEST node and reallocates it to the arena's total capacity (a
+/// buffer move that would strand any live pointer into it). Recycled nodes go to
+/// the free list, so a subsequent `alloc` reuses them (via `from_free_list`) and
+/// resident memory stays flat — the same steady state `retain_capacity`
+/// achieves, but without moving the retained memory.
+///
+/// `m.node == null` (mark taken when the arena was empty) recycles the entire
+/// `used_list`, leaving `used_list` null — a reset-to-empty that retains all
+/// capacity on the free list, equivalent for resident-memory purposes to
+/// `reset(.retain_capacity)`.
+///
+/// The child allocator is never invoked, so this cannot fail. NOT threadsafe —
+/// call only with exclusive access to the arena, e.g. on the owning thread at a
+/// loop back-edge (mirrors `reset`).
+pub fn resetToMark(arena: *ArenaAllocator, m: Mark) void {
+    var it = arena.state.used_list;
+    while (it) |node| {
+        if (node == m.node) break; // stop AT the mark node — never touch it or below
+        const next = node.next;
+        node.end_index = 0;
+        node.next = arena.state.free_list;
+        arena.state.free_list = node;
+        it = next;
+    }
+    arena.state.used_list = m.node; // may be null (mark taken when empty)
+    if (m.node) |node| node.end_index = m.end_index; // restore the mark node's high-water
 }
 
 /// Concurrent accesses to node pointers generally have to have acquire/release
@@ -664,6 +821,45 @@ test "reset with preheating" {
     }
 }
 
+test "ownsPtr / ownsSlice recognize arena-backed memory across multiple buffers" {
+    var arena_allocator = ArenaAllocator.init(std.testing.allocator);
+    defer arena_allocator.deinit();
+    const a = arena_allocator.allocator();
+
+    // Force two internal buffers.
+    const first = try a.alloc(u8, 32);
+    const second = try a.alloc(u8, 4096);
+    try std.testing.expect(arena_allocator.state.used_list.?.next != null);
+
+    // Every byte of a live allocation is owned, in either buffer.
+    try std.testing.expect(arena_allocator.ownsPtr(@intFromPtr(first.ptr)));
+    try std.testing.expect(arena_allocator.ownsPtr(@intFromPtr(first.ptr) + first.len - 1));
+    try std.testing.expect(arena_allocator.ownsPtr(@intFromPtr(second.ptr)));
+    try std.testing.expect(arena_allocator.ownsPtr(@intFromPtr(second.ptr) + second.len - 1));
+    try std.testing.expect(arena_allocator.ownsSlice(@intFromPtr(first.ptr), first.len));
+    try std.testing.expect(arena_allocator.ownsSlice(@intFromPtr(second.ptr), second.len));
+
+    // A zero-length range still tests its base address.
+    try std.testing.expect(arena_allocator.ownsSlice(@intFromPtr(second.ptr), 0));
+
+    // Stack and unrelated heap addresses are NOT owned.
+    var on_stack: u64 = 0;
+    on_stack += 1;
+    try std.testing.expect(!arena_allocator.ownsPtr(@intFromPtr(&on_stack)));
+    const foreign = try std.testing.allocator.alloc(u8, 16);
+    defer std.testing.allocator.free(foreign);
+    try std.testing.expect(!arena_allocator.ownsPtr(@intFromPtr(foreign.ptr)));
+    try std.testing.expect(!arena_allocator.ownsSlice(@intFromPtr(foreign.ptr), foreign.len));
+
+    // After a retain_capacity reset the arena still owns a live buffer, so a
+    // freshly-served allocation reads back as owned — the steady-state the
+    // recv-arena gate resets into each iteration.
+    try std.testing.expect(arena_allocator.reset(.retain_capacity));
+    const after = try a.alloc(u8, 64);
+    try std.testing.expect(arena_allocator.ownsPtr(@intFromPtr(after.ptr)));
+    try std.testing.expect(arena_allocator.ownsSlice(@intFromPtr(after.ptr), after.len));
+}
+
 test "reset while retaining a buffer" {
     var arena_allocator = ArenaAllocator.init(std.testing.allocator);
     defer arena_allocator.deinit();
@@ -682,6 +878,93 @@ test "reset while retaining a buffer" {
     try std.testing.expect(arena_allocator.reset(.{ .retain_with_limit = 2 }));
     try std.testing.expect(arena_allocator.state.used_list.?.next == null);
     try std.testing.expectEqual(2, arena_allocator.queryCapacity());
+}
+
+test "mark / resetToMark keep at-or-below-mark bytes byte-stable and recycle above-mark capacity" {
+    var arena_allocator = ArenaAllocator.init(std.testing.allocator);
+    defer arena_allocator.deinit();
+    const a = arena_allocator.allocator();
+
+    // A below-mark chunk, filled with a marker; it must survive resetToMark
+    // byte-exact (the buffer must never be reallocated/moved).
+    const below = try a.alloc(u8, 64);
+    @memset(below, 0xAB);
+
+    // Capture the mark AFTER `below` — `below` is at-or-below the mark.
+    const m = arena_allocator.mark();
+    try std.testing.expect(m.node != null);
+
+    // Force two NEW nodes above the mark (each far larger than the mark node's
+    // remaining capacity, so alloc prepends fresh nodes rather than growing the
+    // mark node in place — same shape the "reset while retaining a buffer" test
+    // relies on).
+    const above1 = try a.alloc(u8, 8192);
+    const above2 = try a.alloc(u8, 8192);
+    @memset(above1, 0x11);
+    @memset(above2, 0x22);
+    try std.testing.expect(arena_allocator.state.used_list.?.next != null);
+
+    // Above-mark memory is reported owned-above-mark; below-mark memory is not.
+    try std.testing.expect(arena_allocator.ownsPtrAboveMark(m, @intFromPtr(above1.ptr)));
+    try std.testing.expect(arena_allocator.ownsPtrAboveMark(m, @intFromPtr(above2.ptr)));
+    try std.testing.expect(!arena_allocator.ownsPtrAboveMark(m, @intFromPtr(below.ptr)));
+    // ...but the whole-arena ownsPtr still owns the below-mark chunk.
+    try std.testing.expect(arena_allocator.ownsPtr(@intFromPtr(below.ptr)));
+
+    const free_before = countListCapacity(arena_allocator.state.free_list);
+
+    arena_allocator.resetToMark(m);
+
+    // The mark node's buffer was never touched: `below` is byte-exact.
+    for (below) |byte| try std.testing.expectEqual(@as(u8, 0xAB), byte);
+
+    // The mark node is now the sole live node and its high-water was restored.
+    try std.testing.expect(arena_allocator.state.used_list == m.node);
+    try std.testing.expectEqual(m.end_index, arena_allocator.state.used_list.?.end_index);
+
+    // The above-mark nodes were recycled onto the free list (capacity retained,
+    // resident memory flat — not returned to the child allocator).
+    const free_after = countListCapacity(arena_allocator.state.free_list);
+    try std.testing.expect(free_after > free_before);
+
+    // Nothing above the (now applied) mark is owned-above-mark anymore.
+    try std.testing.expect(!arena_allocator.ownsPtrAboveMark(m, @intFromPtr(above1.ptr)));
+
+    // A fresh allocation reuses the recycled capacity from the free list rather
+    // than growing resident memory, and `below` is STILL intact afterward.
+    const reused = try a.alloc(u8, 4096);
+    @memset(reused, 0x33);
+    for (below) |byte| try std.testing.expectEqual(@as(u8, 0xAB), byte);
+}
+
+test "resetToMark with an empty mark degenerates to reset-to-empty retaining capacity" {
+    var arena_allocator = ArenaAllocator.init(std.testing.allocator);
+    defer arena_allocator.deinit();
+    const a = arena_allocator.allocator();
+
+    // Mark an empty arena.
+    const m = arena_allocator.mark();
+    try std.testing.expect(m.node == null);
+
+    // Allocate several nodes above the empty mark.
+    _ = try a.alloc(u8, 1);
+    _ = try a.alloc(u8, 8192);
+    _ = try a.alloc(u8, 8192);
+    try std.testing.expect(arena_allocator.state.used_list != null);
+    const capacity_before = arena_allocator.queryCapacity();
+
+    arena_allocator.resetToMark(m);
+
+    // Empty-mark reset empties the used list but retains all capacity on the
+    // free list (resident memory flat) — the DoS-bounding steady state.
+    try std.testing.expect(arena_allocator.state.used_list == null);
+    try std.testing.expect(arena_allocator.state.free_list != null);
+    try std.testing.expectEqual(capacity_before, arena_allocator.queryCapacity());
+
+    // Empty-mark ownsPtrAboveMark degenerates to whole-arena ownsPtr.
+    const after = try a.alloc(u8, 64);
+    try std.testing.expect(arena_allocator.ownsPtrAboveMark(m, @intFromPtr(after.ptr)));
+    try std.testing.expect(arena_allocator.ownsPtr(@intFromPtr(after.ptr)));
 }
 
 test "fuzz multi threaded" {
