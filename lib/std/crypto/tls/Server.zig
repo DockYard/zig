@@ -448,7 +448,13 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server 
                 si.bytes("TLS 1.3, server CertificateVerify\x00");
                 si.bytes(&th);
                 var sig_buf: [PrivateKey.max_signature_len]u8 = undefined;
-                const sig = options.private_key.sign(si.buf[0..si.len], &sig_buf, cert_scheme, .{ .random = options.random }) catch
+                // Sign from a local working copy of the private key and scrub it
+                // on block exit (after the signature is emitted below), so no
+                // private-key material lingers in this handshake stack frame —
+                // defense in depth independent of how the caller manages the key.
+                var signing_key = options.private_key;
+                defer crypto.secureZero(u8, mem.asBytes(&signing_key));
+                const sig = signing_key.sign(si.buf[0..si.len], &sig_buf, cert_scheme, .{ .random = options.random }) catch
                     return error.TlsSignatureFailed;
 
                 const start = flight.len;
