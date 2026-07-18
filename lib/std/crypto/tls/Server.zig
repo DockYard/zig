@@ -60,6 +60,21 @@ received_close_notify: bool,
 allow_truncation_attacks: bool = false,
 application_cipher: tls.ApplicationCipher,
 
+/// The negotiated cipher suite (read via `cipherSuite`).
+cipher_suite: tls.CipherSuite,
+/// The negotiated key-exchange group (read via `namedGroup`).
+named_group: tls.NamedGroup,
+/// Length of the client's server_name (SNI) host stored in
+/// `server_name_buffer`; read via `serverName`.
+server_name_len: u8,
+/// Storage for the client's server_name (SNI) host.
+server_name_buffer: [255]u8,
+/// Length of the selected ALPN protocol stored in `alpn_buffer`; read via
+/// `selectedAlpn`.
+alpn_len: u8,
+/// Storage for the ALPN protocol selected during the handshake.
+alpn_buffer: [255]u8,
+
 /// The `Reader`/`Writer` supplied to `init` require a buffer capacity at least
 /// this amount.
 pub const min_buffer_len = tls.max_ciphertext_record_len;
@@ -82,8 +97,9 @@ pub const Options = struct {
     cert_chain: []const Certificate,
     /// The private key corresponding to the leaf certificate.
     private_key: PrivateKey,
-    /// Application protocols offered by the server, in preference order. Parsed
-    /// but selection is minimal in this phase.
+    /// Application protocols offered by the server, in preference order. The
+    /// server selects the first entry that also appears in the client's ALPN
+    /// list and echoes it in EncryptedExtensions (RFC 7301).
     alpn_protocols: []const []const u8 = &.{},
     write_buffer: []u8,
     read_buffer: []u8,
@@ -319,18 +335,35 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server 
             // updated as each message is appended. The buffer is sized to hold
             // realistic certificate chains; `sendEncryptedFlight` splits the
             // result across as many records as necessary.
+            // Negotiate ALPN using server preference over the client's list.
+            const selected_alpn: ?[]const u8 = selectAlpn(hello1.alpn, options.alpn_protocols);
+
             var flight_buf: [64 * 1024]u8 = undefined;
             if (certChainByteLen(options.cert_chain)) |total| {
                 if (total + 512 > flight_buf.len) return error.TlsConfigInvalid;
             } else return error.TlsConfigInvalid;
             var flight: Appender = .{ .buf = &flight_buf };
 
-            // EncryptedExtensions (empty).
+            // EncryptedExtensions. Carries the negotiated ALPN protocol when
+            // one was selected; otherwise an empty extensions block.
             {
                 const start = flight.len;
                 flight.u8v(@intFromEnum(tls.HandshakeType.encrypted_extensions));
-                flight.u24v(2);
-                flight.u16v(0);
+                const len_at = flight.len;
+                flight.u24v(0); // handshake body length placeholder
+                const body_start = flight.len;
+                const ext_len_at = flight.len;
+                flight.u16v(0); // extensions length placeholder
+                const ext_start = flight.len;
+                if (selected_alpn) |proto| {
+                    flight.u16v(@intFromEnum(tls.ExtensionType.application_layer_protocol_negotiation));
+                    flight.u16v(@intCast(2 + 1 + proto.len)); // extension_data length
+                    flight.u16v(@intCast(1 + proto.len)); // ProtocolNameList length
+                    flight.u8v(@intCast(proto.len));
+                    flight.bytes(proto);
+                }
+                writeU16At(flight.buf, ext_len_at, @intCast(flight.len - ext_start));
+                writeU24At(flight.buf, len_at, @intCast(flight.len - body_start));
                 p.transcript_hash.update(flight.buf[start..flight.len]);
             }
 
@@ -426,6 +459,20 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server 
                 return err;
             };
 
+            // Capture the negotiated SNI and ALPN into the returned value so
+            // callers can read them back after `init` (the ClientHello buffers
+            // are freed when `init` returns).
+            var sni_store: [255]u8 = undefined;
+            const sni_src = hello1.server_name;
+            const sni_n: u8 = @intCast(@min(sni_src.len, sni_store.len));
+            if (sni_n > 0) @memcpy(sni_store[0..sni_n], sni_src[0..sni_n]);
+            var alpn_store: [255]u8 = undefined;
+            var alpn_n: u8 = 0;
+            if (selected_alpn) |proto| {
+                alpn_n = @intCast(@min(proto.len, alpn_store.len));
+                @memcpy(alpn_store[0..alpn_n], proto[0..alpn_n]);
+            }
+
             return .{
                 .input = input,
                 .reader = .{
@@ -445,6 +492,12 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server 
                 .received_close_notify = false,
                 .allow_truncation_attacks = false,
                 .application_cipher = application_cipher,
+                .cipher_suite = selected_cipher,
+                .named_group = selected_group,
+                .server_name_len = sni_n,
+                .server_name_buffer = sni_store,
+                .alpn_len = alpn_n,
+                .alpn_buffer = alpn_store,
             };
         },
         else => unreachable,
@@ -494,6 +547,27 @@ fn selectGroupWithKeyShare(hello: ClientHello) ?GroupAndKey {
 fn selectGroupForRetry(hello: ClientHello) ?tls.NamedGroup {
     for (group_preference) |group| {
         if (hello.supportsGroup(group)) return group;
+    }
+    return null;
+}
+
+/// Selects an ALPN protocol using server preference: the first entry of
+/// `server_protocols` that also appears in the client's offered list.
+/// `client_alpn` is the raw ProtocolNameList body (each entry: a u8 length
+/// followed by that many name bytes). Returns null when either side offered
+/// nothing or there is no overlap.
+fn selectAlpn(client_alpn: []const u8, server_protocols: []const []const u8) ?[]const u8 {
+    if (server_protocols.len == 0 or client_alpn.len == 0) return null;
+    for (server_protocols) |candidate| {
+        var i: usize = 0;
+        while (i < client_alpn.len) {
+            const name_len = client_alpn[i];
+            i += 1;
+            if (i + name_len > client_alpn.len) return null; // malformed list
+            const name = client_alpn[i..][0..name_len];
+            i += name_len;
+            if (mem.eql(u8, name, candidate)) return candidate;
+        }
     }
     return null;
 }
@@ -1162,6 +1236,33 @@ fn prepareCiphertextRecord(
 
 pub fn eof(c: Server) bool {
     return c.received_close_notify;
+}
+
+/// The negotiated TLS protocol version (always `.tls_1_3` for this server).
+pub fn protocolVersion(server: *const Server) tls.ProtocolVersion {
+    return server.tls_version;
+}
+
+/// The cipher suite negotiated during the handshake.
+pub fn cipherSuite(server: *const Server) tls.CipherSuite {
+    return server.cipher_suite;
+}
+
+/// The key-exchange group negotiated during the handshake.
+pub fn namedGroup(server: *const Server) tls.NamedGroup {
+    return server.named_group;
+}
+
+/// The server_name (SNI) host sent by the client, or an empty slice when the
+/// client sent no SNI. The bytes are backed by the `Server` value.
+pub fn serverName(server: *const Server) []const u8 {
+    return server.server_name_buffer[0..server.server_name_len];
+}
+
+/// The ALPN protocol selected during the handshake, or an empty slice when no
+/// protocol was negotiated. The bytes are backed by the `Server` value.
+pub fn selectedAlpn(server: *const Server) []const u8 {
+    return server.alpn_buffer[0..server.alpn_len];
 }
 
 fn stream(r: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {

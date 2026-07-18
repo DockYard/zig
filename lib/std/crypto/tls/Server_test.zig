@@ -602,8 +602,11 @@ const InitOnlyCtx = struct {
     s2c: *MemPipe,
     cert_der: []const u8,
     key_pem: []const u8,
+    server_alpn: []const []const u8 = &.{},
     init_err: ?anyerror = null,
     init_ok: bool = false,
+    selected_alpn_buf: [64]u8 = undefined,
+    selected_alpn_len: usize = 0,
 };
 
 fn serverInitOnly(ctx: *InitOnlyCtx) void {
@@ -621,11 +624,15 @@ fn serverInitOnly(ctx: *InitOnlyCtx) void {
         .read_buffer = &rbuf,
         .entropy = &test_entropy,
         .realtime_now = realtime,
+        .alpn_protocols = ctx.server_alpn,
     };
-    _ = Server.init(&ctx.c2s.reader_iface, &ctx.s2c.writer_iface, opts) catch |e| {
+    const server = Server.init(&ctx.c2s.reader_iface, &ctx.s2c.writer_iface, opts) catch |e| {
         ctx.init_err = e;
         return;
     };
+    const sel = server.selectedAlpn();
+    ctx.selected_alpn_len = sel.len;
+    if (sel.len > 0) @memcpy(ctx.selected_alpn_buf[0..sel.len], sel);
     ctx.init_ok = true;
 }
 
@@ -674,7 +681,37 @@ fn tcNextHandshake(buf: []const u8, off: *usize) []const u8 {
     return buf[start..off.*];
 }
 
-fn buildRealClientHello(buf: []u8, x_pub: [32]u8, session_id: [32]u8, include_key_share: bool) []u8 {
+/// Decode the ALPN protocol the server selected from an EncryptedExtensions
+/// handshake message, validating the RFC 7301 wire encoding field by field.
+/// Returns null if the message carries no ALPN extension.
+fn tcExtractAlpn(ee: []const u8) ?[]const u8 {
+    var d = tls.Decoder.fromTheirSlice(@constCast(ee));
+    d.ensure(4) catch return null;
+    _ = d.decode(tls.HandshakeType);
+    const body_len = d.decode(u24);
+    var body = d.sub(body_len) catch return null;
+    body.ensure(2) catch return null;
+    const exts_len = body.decode(u16);
+    var exts = body.sub(exts_len) catch return null;
+    while (!exts.eof()) {
+        exts.ensure(4) catch return null;
+        const et = exts.decode(u16);
+        const el = exts.decode(u16);
+        var ext = exts.sub(el) catch return null;
+        if (et == @intFromEnum(tls.ExtensionType.application_layer_protocol_negotiation)) {
+            ext.ensure(2) catch return null;
+            const list_len = ext.decode(u16);
+            var list = ext.sub(list_len) catch return null;
+            list.ensure(1) catch return null;
+            const name_len = list.decode(u8);
+            list.ensure(name_len) catch return null;
+            return list.slice(name_len);
+        }
+    }
+    return null;
+}
+
+fn buildRealClientHello(buf: []u8, x_pub: [32]u8, session_id: [32]u8, include_key_share: bool, alpn: bool) []u8 {
     var a: usize = 0;
     const put = struct {
         fn b(dst: []u8, i: *usize, bytes: []const u8) void {
@@ -710,6 +747,14 @@ fn buildRealClientHello(buf: []u8, x_pub: [32]u8, session_id: [32]u8, include_ke
     } else {
         // Empty client_shares list -> forces a HelloRetryRequest.
         put.b(buf, &a, &.{ 0x00, 0x33, 0x00, 0x02, 0x00, 0x00 });
+    }
+    if (alpn) {
+        // ALPN offering "h2" then "http/1.1" (client preference order).
+        put.b(buf, &a, &.{
+            0x00, 0x10, 0x00, 0x0e, 0x00, 0x0c, // ext type + ext_len + list_len
+            0x02, 'h',  '2', // "h2"
+            0x08, 'h',  't', 't', 'p', '/', '1', '.', '1', // "http/1.1"
+        });
     }
     wr16(buf[ext_len_at .. ext_len_at + 2], @intCast(a - ext_start));
 
@@ -815,13 +860,24 @@ fn assertHelloRetryRequest(sh: []const u8, group: tls.NamedGroup) !void {
     try testing.expect(found_key_share);
 }
 
-fn runTestClient(cert_der: []const u8, key_pem: []const u8, expect_scheme: tls.SignatureScheme, corrupt: bool, hrr: bool) !void {
+// Server ALPN preference for the ALPN negotiation test: the server prefers
+// "http/1.1" over "h2", while the client offers "h2" first — so a correct
+// server-preference selection yields "http/1.1", not the client's first choice.
+const test_server_alpn = [_][]const u8{ "http/1.1", "h2" };
+
+fn runTestClient(cert_der: []const u8, key_pem: []const u8, expect_scheme: tls.SignatureScheme, corrupt: bool, hrr: bool, alpn: bool) !void {
     const gpa = testing.allocator;
     const c2s = try MemPipe.create(gpa);
     defer destroyPipe(gpa, c2s);
     const s2c = try MemPipe.create(gpa);
     defer destroyPipe(gpa, s2c);
-    var ctx: InitOnlyCtx = .{ .c2s = c2s, .s2c = s2c, .cert_der = cert_der, .key_pem = key_pem };
+    var ctx: InitOnlyCtx = .{
+        .c2s = c2s,
+        .s2c = s2c,
+        .cert_der = cert_der,
+        .key_pem = key_pem,
+        .server_alpn = if (alpn) &test_server_alpn else &.{},
+    };
     const thread = try std.Thread.spawn(.{}, serverInitOnly, .{&ctx});
 
     const w = &c2s.writer_iface;
@@ -836,7 +892,7 @@ fn runTestClient(cert_der: []const u8, key_pem: []const u8, expect_scheme: tls.S
     if (hrr) {
         // First ClientHello offers no usable key_share -> HelloRetryRequest.
         var ch1_buf: [1024]u8 = undefined;
-        const ch1 = buildRealClientHello(&ch1_buf, x_kp.public_key, session_id, false);
+        const ch1 = buildRealClientHello(&ch1_buf, x_kp.public_key, session_id, false, alpn);
         try tcWriteRecord(w, .handshake, ch1);
         try w.flush();
 
@@ -857,13 +913,13 @@ fn runTestClient(cert_der: []const u8, key_pem: []const u8, expect_scheme: tls.S
 
         // Second ClientHello with a real key_share.
         var ch2_buf: [1024]u8 = undefined;
-        const ch2 = buildRealClientHello(&ch2_buf, x_kp.public_key, session_id, true);
+        const ch2 = buildRealClientHello(&ch2_buf, x_kp.public_key, session_id, true, alpn);
         try tcWriteRecord(w, .handshake, ch2);
         try w.flush();
         transcript.update(ch2);
     } else {
         var ch_buf: [1024]u8 = undefined;
-        const ch_msg = buildRealClientHello(&ch_buf, x_kp.public_key, session_id, true);
+        const ch_msg = buildRealClientHello(&ch_buf, x_kp.public_key, session_id, true, alpn);
         try tcWriteRecord(w, .handshake, ch_msg);
         try w.flush();
         transcript.update(ch_msg);
@@ -924,6 +980,12 @@ fn runTestClient(cert_der: []const u8, key_pem: []const u8, expect_scheme: tls.S
     var off: usize = 0;
     const ee = tcNextHandshake(flight, &off);
     try testing.expectEqual(@as(u8, @intFromEnum(tls.HandshakeType.encrypted_extensions)), ee[0]);
+    if (alpn) {
+        // The server prefers "http/1.1"; validate it echoed exactly that in a
+        // well-formed ALPN extension (this decodes the bytes actually emitted).
+        const selected = tcExtractAlpn(ee) orelse return error.MissingAlpnInEncryptedExtensions;
+        try testing.expectEqualSlices(u8, "http/1.1", selected);
+    }
     transcript.update(ee);
     const cert_msg = tcNextHandshake(flight, &off);
     try testing.expectEqual(@as(u8, @intFromEnum(tls.HandshakeType.certificate)), cert_msg[0]);
@@ -973,21 +1035,29 @@ fn runTestClient(cert_der: []const u8, key_pem: []const u8, expect_scheme: tls.S
     } else {
         if (ctx.init_err) |e| return e;
         try testing.expect(ctx.init_ok);
+        if (alpn) {
+            // The server's read-back accessor must agree with the wire.
+            try testing.expectEqualSlices(u8, "http/1.1", ctx.selected_alpn_buf[0..ctx.selected_alpn_len]);
+        }
     }
 }
 
 test "test-client: server handshake completes and CertificateVerify verifies (ECDSA P-256)" {
-    try runTestClient(&fx.p256_cert_der, fx.p256_key_pkcs8_pem, .ecdsa_secp256r1_sha256, false, false);
+    try runTestClient(&fx.p256_cert_der, fx.p256_key_pkcs8_pem, .ecdsa_secp256r1_sha256, false, false, false);
 }
 
 test "test-client: server handshake completes and CertificateVerify verifies (Ed25519)" {
-    try runTestClient(&fx.ed25519_cert_der, fx.ed25519_key_pkcs8_pem, .ed25519, false, false);
+    try runTestClient(&fx.ed25519_cert_der, fx.ed25519_key_pkcs8_pem, .ed25519, false, false, false);
 }
 
 test "bad-path: tampered client Finished -> server decrypt_error, no crash" {
-    try runTestClient(&fx.p256_cert_der, fx.p256_key_pkcs8_pem, .ecdsa_secp256r1_sha256, true, false);
+    try runTestClient(&fx.p256_cert_der, fx.p256_key_pkcs8_pem, .ecdsa_secp256r1_sha256, true, false, false);
 }
 
 test "HRR: server sends HelloRetryRequest then completes on the second ClientHello" {
-    try runTestClient(&fx.p256_cert_der, fx.p256_key_pkcs8_pem, .ecdsa_secp256r1_sha256, false, true);
+    try runTestClient(&fx.p256_cert_der, fx.p256_key_pkcs8_pem, .ecdsa_secp256r1_sha256, false, true, false);
+}
+
+test "ALPN: server selects by server preference and echoes it in EncryptedExtensions" {
+    try runTestClient(&fx.p256_cert_der, fx.p256_key_pkcs8_pem, .ecdsa_secp256r1_sha256, false, false, true);
 }
