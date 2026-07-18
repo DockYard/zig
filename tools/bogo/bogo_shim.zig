@@ -48,6 +48,7 @@ const Options = struct {
     trust_cert: ?[]const u8 = null,
     host_name: []const u8 = "",
     read_size: usize = 512,
+    max_send_fragment: ?usize = null,
     shim_writes_first: bool = false,
     shim_shuts_down: bool = false,
     check_close_notify: bool = false,
@@ -127,8 +128,7 @@ const ignored_with_arg = [_][]const u8{
     "-on-initial-expect-cipher", "-on-resume-expect-cipher",
     "-on-retry-expect-cipher",  "-expect-ticket-age-skew",
     "-handshaker-path",         "-application-settings",
-    "-expect-msg-callback",     "-max-send-fragment",
-    "-cipher",
+    "-expect-msg-callback",     "-cipher",
 };
 
 /// Flags that take no argument and are safe no-ops for a TLS 1.3-only peer.
@@ -195,6 +195,9 @@ fn parseArgs(args: []const [:0]const u8) Options {
         } else if (std.mem.eql(u8, arg, "-read-size")) {
             o.read_size = parseInt(usize, takeArg(&i, args, arg));
             if (o.read_size == 0) o.read_size = 1;
+        } else if (std.mem.eql(u8, arg, "-max-send-fragment")) {
+            const v = parseInt(usize, takeArg(&i, args, arg));
+            o.max_send_fragment = if (v == 0) 1 else v;
         } else if (std.mem.eql(u8, arg, "-curves")) {
             _ = takeArg(&i, args, arg); // recorded implicitly; server pref is fixed
         } else if (std.mem.eql(u8, arg, "-signing-prefs")) {
@@ -393,6 +396,8 @@ fn runServer(
         .random = rng,
         // Honor the runner's configured signature-scheme preference, if any.
         .signature_scheme_prefs = opts.sigPrefsSlice(),
+        // Honor -max-send-fragment (send-side record fragmentation limit).
+        .max_send_fragment = opts.max_send_fragment orelse tls.max_ciphertext_inner_record_len,
     };
 
     var server = Server.init(input, output, server_opts) catch |err| failInit(err);
@@ -427,6 +432,7 @@ fn failInit(err: Server.InitError) noreturn {
         error.TlsHandshakeFailure => quit(":HANDSHAKE_FAILURE:"),
         error.TlsIllegalParameter => quit(":ILLEGAL_PARAMETER:"),
         error.TlsDecodeError => quit(":DECODE_ERROR:"),
+        error.TlsMissingExtension => quit(":MISSING_EXTENSION:"),
         error.TlsUnexpectedMessage => quit(":UNEXPECTED_MESSAGE:"),
         error.TlsRecordOverflow => quit(":RECORD_OVERFLOW:"),
         error.TlsBadRecordMac => quit(":DECRYPTION_FAILED_OR_BAD_RECORD_MAC:"),

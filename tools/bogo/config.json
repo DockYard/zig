@@ -15,7 +15,25 @@
     "NoEd25519-TLS11-ServerAuth-Sign": "TLS 1.1 server-auth handshake: TLS 1.3-only server.",
     "Basic-Server-ECDHE-*": "TLS 1.2 ECDHE cipher-suite handshakes (ECDHE-named suites are TLS 1.2): TLS 1.3-only server.",
     "ServerCipherFilter-*": "TLS 1.2 cipher-suite filtering: TLS 1.3-only server.",
-    "ServerAuth-SHA1-Fallback-*": "TLS 1.2 SHA-1 signature fallback: TLS 1.3-only server."
+    "ServerAuth-SHA1-Fallback-*": "TLS 1.2 SHA-1 signature fallback: TLS 1.3-only server.",
+
+    "VersionNegotiation-Server*-TLS13-TLS1-TLS": "The runner caps its own MaxVersion at TLS 1.0 while leaving the shim at TLS 1.3, then expects a successful sub-1.3 handshake. A TLS 1.3-only server cannot negotiate TLS 1.0 and correctly refuses with protocol_version; the successful downgrade the test wants is out of scope. (Named '...-TLS13-...' so it lands in the TLS13 run scope.)",
+    "VersionNegotiation-Server*-TLS13-TLS11-TLS": "As above, runner MaxVersion capped at TLS 1.1; a TLS 1.3-only server correctly refuses.",
+    "VersionNegotiation-Server*-TLS13-TLS12-TLS": "As above, runner MaxVersion capped at TLS 1.2; a TLS 1.3-only server correctly refuses with protocol_version.",
+
+    "SkipEarlyData-TLS13": "0-RTT / early-data skipping is unimplemented: the server never negotiates a PSK, so it cannot install early-traffic keys and cannot trial-decrypt-and-skip rejected 0-RTT records. It securely aborts (records fail to authenticate) instead of skipping. Out of the S5 hardening scope.",
+    "SkipEarlyData-OmitEarlyDataExtension-TLS13": "0-RTT / early-data skipping unimplemented (see SkipEarlyData-TLS13).",
+    "SkipEarlyData-TooMuchData-TLS13": "0-RTT / early-data skipping unimplemented; the bounded-skip byte limit this exercises presupposes the skip mechanism (see SkipEarlyData-TLS13).",
+    "SkipEarlyData-Interleaved-TLS13": "0-RTT / early-data skipping unimplemented (see SkipEarlyData-TLS13).",
+    "SkipEarlyData-HRR-TooMuchData-TLS13": "0-RTT / early-data skipping unimplemented, HRR variant (see SkipEarlyData-TLS13).",
+    "SkipEarlyData-HRR-FatalAlert-TLS13": "0-RTT / early-data skipping unimplemented, HRR variant (see SkipEarlyData-TLS13).",
+    "SkipEarlyData-SecondClientHelloEarlyData-TLS13": "0-RTT / early-data skipping unimplemented (see SkipEarlyData-TLS13).",
+
+    "CurveTest-Server-Kyber-TLS13": "X25519Kyber768Draft00 (the pre-standard Kyber hybrid, group 0x6399) is not a key-exchange group this server implements; it supports X25519MLKEM768 (0x11ec) instead. The server correctly refuses the Kyber-only ClientHello with handshake_failure. Adding a new KEM group is a feature, not server hardening.",
+    "CurveTest-Server-MLKEM1024-TLS13": "Standalone ML-KEM-1024 (group 0x11ed) is not a key-exchange group this server implements; it supports X25519MLKEM768. The server correctly refuses with handshake_failure. Feature, not hardening.",
+    "CurveTest-Invalid-*-Server-Kyber-TLS13": "Adversarial key-share cases for the unimplemented X25519Kyber768 group. Because the server does not offer Kyber at all it refuses the whole ClientHello with handshake_failure (a correct, secure refusal) before ever inspecting the malformed share, so the per-point illegal_parameter/BAD_ECPOINT alert the test wants is not applicable.",
+    "CurveTest-Invalid-*-Server-MLKEM1024-TLS13": "Adversarial key-share cases for the unimplemented standalone ML-KEM-1024 group; the server refuses with handshake_failure before inspecting the share (see the Kyber entry).",
+    "CurveTest-SetX25519HighBit-Server-Kyber-TLS13": "High-bit-set X25519 point inside the unimplemented X25519Kyber768 hybrid; the server refuses the Kyber-only ClientHello with handshake_failure (see the Kyber entry)."
   },
 
   "_scope_notes": {
@@ -31,6 +49,18 @@
     "client-mode": "The shim's client mode is implemented as an S4 regression net but gated off for this server milestone (g_client_enabled=false), so all client cases report UNIMPLEMENTED."
   },
 
+  "_error_map_notes": {
+    "purpose": "Each entry maps a BoringSSL error token (what the C reference shim would print) to the RFC-8446-defensible alert(s) our pure-Zig server emits for the same fault. Entries are kept 1:1 with the RFC-correct alert; where the RFC genuinely permits a different code than BoringSSL's internal name we say so.",
+    "BAD_ECPOINT": "An invalid/compressed/truncated/padded/low-order key_share point is rejected with illegal_parameter (RFC 8446 §4.2.8.2 gives no dedicated code; illegal_parameter is the standard choice and matches the test's expectedLocalError 'illegal parameter').",
+    "INVALID_COMPRESSION_LIST": "TLS 1.3 legacy_compression_methods != [0x00] -> illegal_parameter (RFC 8446 §4.2.1 mandates exactly this alert).",
+    "DUPLICATE_KEY_SHARE": "A repeated group in key_share -> illegal_parameter (RFC 8446 §4.2.8 'MUST NOT offer multiple KeyShareEntry values for the same group', server MAY abort with illegal_parameter).",
+    "TOO_MANY_EMPTY_FRAGMENTS": "Excessive interleaved ChangeCipherSpec records -> unexpected_message (RFC 8446 §5: any unexpected record is unexpected_message).",
+    "ERROR_PARSING_EXTENSION / PARSE_TLSEXT / CLIENTHELLO_PARSE_FAILED": "Malformed ClientHello / duplicate or malformed extension -> decode_error (RFC 8446 §4.2 / a syntactically invalid message is a decode_error).",
+    "MISSING_KEY_SHARE": "A TLS 1.3 ClientHello with supported_groups but no key_share -> missing_extension (RFC 8446 §9.2 mandates missing_extension when a required extension is absent).",
+    "NO_COMMON_SIGNATURE_ALGORITHMS": "A TLS 1.3 ClientHello that omits signature_algorithms entirely -> missing_extension (RFC 8446 §9.2 requires the extension; its absence is a missing required extension, which §9.2 says MUST be a missing_extension alert — a stricter, RFC-mandated response than BoringSSL's handshake_failure).",
+    "EXCESS_HANDSHAKE_DATA": "Trailing bytes after a complete client Finished -> unexpected_message (RFC 8446: an unexpected extra handshake message)."
+  },
+
   "ErrorMap": {
     ":APPLICATION_DATA_INSTEAD_OF_HANDSHAKE:": [":UNEXPECTED_MESSAGE:"],
     ":UNEXPECTED_RECORD:": [":UNEXPECTED_MESSAGE:"],
@@ -38,13 +68,22 @@
     ":NO_SHARED_GROUP:": [":HANDSHAKE_FAILURE:"],
     ":WRONG_CURVE:": [":HANDSHAKE_FAILURE:"],
     ":WRONG_SIGNATURE_TYPE:": [":HANDSHAKE_FAILURE:"],
-    ":NO_COMMON_SIGNATURE_ALGORITHMS:": [":HANDSHAKE_FAILURE:"],
+    ":NO_COMMON_SIGNATURE_ALGORITHMS:": [":HANDSHAKE_FAILURE:", ":MISSING_EXTENSION:"],
     ":UNSUPPORTED_PROTOCOL:": [":UNSUPPORTED_PROTOCOL:"],
     ":WRONG_VERSION_NUMBER:": [":DECODE_ERROR:", ":ILLEGAL_PARAMETER:", ":UNSUPPORTED_PROTOCOL:"],
     ":DIGEST_CHECK_FAILED:": [":DECRYPTION_FAILED_OR_BAD_RECORD_MAC:"],
     ":ENCRYPTED_LENGTH_TOO_LONG:": [":RECORD_OVERFLOW:"],
     ":DECODE_ERROR:": [":DECODE_ERROR:"],
-    ":DECRYPTION_FAILED_OR_BAD_RECORD_MAC:": [":DECRYPTION_FAILED_OR_BAD_RECORD_MAC:"]
+    ":DECRYPTION_FAILED_OR_BAD_RECORD_MAC:": [":DECRYPTION_FAILED_OR_BAD_RECORD_MAC:"],
+    ":BAD_ECPOINT:": [":ILLEGAL_PARAMETER:"],
+    ":INVALID_COMPRESSION_LIST:": [":ILLEGAL_PARAMETER:"],
+    ":DUPLICATE_KEY_SHARE:": [":ILLEGAL_PARAMETER:"],
+    ":TOO_MANY_EMPTY_FRAGMENTS:": [":UNEXPECTED_MESSAGE:"],
+    ":ERROR_PARSING_EXTENSION:": [":DECODE_ERROR:"],
+    ":PARSE_TLSEXT:": [":DECODE_ERROR:"],
+    ":CLIENTHELLO_PARSE_FAILED:": [":DECODE_ERROR:"],
+    ":MISSING_KEY_SHARE:": [":MISSING_EXTENSION:"],
+    ":EXCESS_HANDSHAKE_DATA:": [":UNEXPECTED_MESSAGE:"]
   },
   "TestErrorMap": {},
   "TestLocalErrorMap": {},

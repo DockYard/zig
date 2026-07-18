@@ -62,6 +62,8 @@ write_seq: u64,
 received_close_notify: bool,
 allow_truncation_attacks: bool = false,
 application_cipher: tls.ApplicationCipher,
+/// Send-side per-record plaintext content limit (see `Options.max_send_fragment`).
+max_send_fragment: usize,
 
 /// The negotiated cipher suite (read via `cipherSuite`).
 cipher_suite: tls.CipherSuite,
@@ -106,6 +108,13 @@ pub const Options = struct {
     alpn_protocols: []const []const u8 = &.{},
     write_buffer: []u8,
     read_buffer: []u8,
+    /// Maximum plaintext content, in bytes, the server places in any single
+    /// outgoing TLS record — a send-side fragmentation limit (BoringSSL's
+    /// `SSL_CTX_set_max_send_fragment`; not negotiated on the wire). It bounds
+    /// both the encrypted handshake flight and post-handshake application-data
+    /// records; the flight is packed tightly up to this size. Defaults to the
+    /// protocol maximum (no extra fragmentation). Must be at least 1.
+    max_send_fragment: usize = tls.max_ciphertext_inner_record_len,
     /// Cryptographically secure random bytes. The pointer is not captured; data
     /// is only read during `init`.
     entropy: *const [entropy_len]u8,
@@ -145,6 +154,8 @@ pub const InitError = error{
     TlsBadRecordMac,
     TlsDecryptError,
     TlsConnectionTruncated,
+    /// A required TLS 1.3 ClientHello extension was absent (RFC 8446 §9.2).
+    TlsMissingExtension,
     /// No mutually-supported cipher suite, key-exchange group, or signature
     /// scheme.
     TlsHandshakeFailure,
@@ -182,6 +193,7 @@ const group_preference = [_]tls.NamedGroup{
 pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server {
     assert(input.buffer.len >= min_buffer_len);
     assert(output.buffer.len >= min_buffer_len);
+    assert(options.max_send_fragment >= 1);
 
     const server_random = options.entropy[0..32];
     var key_share = ServerKeyShare.init(options.entropy[32..208]) catch
@@ -203,6 +215,8 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server 
     const hello1 = parseClientHello(ch1) catch |err| return fatalCleartext(output, options, err);
 
     if (!hello1.has_tls_1_3) return fatalCleartextAlert(output, options, .protocol_version, error.TlsProtocolVersion);
+
+    enforceRequiredExtensions(hello1) catch |err| return fatalCleartext(output, options, err);
 
     const selected_cipher = selectCipher(hello1) orelse
         return fatalCleartextAlert(output, options, .handshake_failure, error.TlsHandshakeFailure);
@@ -238,6 +252,11 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server 
             var selected_group: tls.NamedGroup = undefined;
             var client_key_exchange_buf: [ServerKeyShare.max_client_ke_len]u8 = undefined;
             var client_key_exchange_len: usize = undefined;
+            // The middlebox-compatibility dummy ChangeCipherSpec is sent exactly
+            // once, immediately after the server's first handshake message. When a
+            // HelloRetryRequest is sent it goes there (see below) and must not be
+            // repeated after the ServerHello.
+            var sent_compat_ccs = false;
 
             if (selectGroupWithKeyShare(hello1)) |group_and_key| {
                 selected_group = group_and_key.group;
@@ -274,6 +293,13 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server 
                 });
                 p.transcript_hash.update(hrr);
                 writeCleartextRecord(output, .handshake, hrr) catch |err| return err;
+                // Middlebox-compatibility ChangeCipherSpec belongs to the *first*
+                // flight, immediately after the HelloRetryRequest (RFC 8446 §D.4).
+                // A client in compatibility mode blocks reading this CCS before it
+                // will send its second ClientHello, so omitting it deadlocks the
+                // handshake.
+                writeCleartextRecord(output, .change_cipher_spec, &.{@intFromEnum(tls.ChangeCipherSpecType.change_cipher_spec)}) catch |err| return err;
+                sent_compat_ccs = true;
                 output.flush() catch |err| return err;
 
                 // Read the second ClientHello.
@@ -283,11 +309,16 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server 
                 const hello2 = parseClientHello(ch2) catch |err|
                     return fatalCleartext(output, options, err);
                 if (!hello2.has_tls_1_3) return fatalCleartextAlert(output, options, .protocol_version, error.TlsProtocolVersion);
+                enforceRequiredExtensions(hello2) catch |err| return fatalCleartext(output, options, err);
                 if (selectCipher(hello2) != selected_cipher)
                     return fatalCleartextAlert(output, options, .illegal_parameter, error.TlsIllegalParameter);
 
+                // §9.2 above guarantees the second ClientHello carries a key_share
+                // extension; if it holds no entry for the group the server named
+                // in the HelloRetryRequest the client answered the wrong curve, so
+                // there is no usable shared group -> handshake_failure.
                 const ks2 = hello2.keyShareFor(hrr_group) orelse
-                    return fatalCleartextAlert(output, options, .illegal_parameter, error.TlsIllegalParameter);
+                    return fatalCleartextAlert(output, options, .handshake_failure, error.TlsHandshakeFailure);
                 if (ks2.len > client_key_exchange_buf.len)
                     return fatalCleartextAlert(output, options, .illegal_parameter, error.TlsIllegalParameter);
                 selected_group = hrr_group;
@@ -320,8 +351,12 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server 
             p.transcript_hash.update(sh);
             writeCleartextRecord(output, .handshake, sh) catch |err| return err;
 
-            // Middlebox-compatibility ChangeCipherSpec.
-            writeCleartextRecord(output, .change_cipher_spec, &.{@intFromEnum(tls.ChangeCipherSpecType.change_cipher_spec)}) catch |err| return err;
+            // Middlebox-compatibility ChangeCipherSpec — but only if one was not
+            // already sent after a HelloRetryRequest (RFC 8446 §D.4: the dummy CCS
+            // follows the server's *first* handshake message, exactly once).
+            if (!sent_compat_ccs) {
+                writeCleartextRecord(output, .change_cipher_spec, &.{@intFromEnum(tls.ChangeCipherSpecType.change_cipher_spec)}) catch |err| return err;
+            }
             output.flush() catch |err| return err;
 
             // Derive handshake secrets (identical schedule to the client).
@@ -441,7 +476,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server 
 
             // Encrypt and send the flight.
             var write_seq: u64 = 0;
-            sendEncryptedFlight(P, output, pv.server_handshake_key, pv.server_handshake_iv, &write_seq, flight.buf[0..flight.len], .handshake) catch |err| return err;
+            sendEncryptedFlight(P, output, pv.server_handshake_key, pv.server_handshake_iv, &write_seq, flight.buf[0..flight.len], .handshake, options.max_send_fragment) catch |err| return err;
             output.flush() catch |err| return err;
 
             // Handshake transcript hash through the server Finished; used both
@@ -465,11 +500,17 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server 
             // handshake keys), tolerating a leading ChangeCipherSpec.
             var read_seq: u64 = 0;
             readVerifyClientFinished(P, input, pv.client_handshake_key, pv.client_handshake_iv, &read_seq, expected_client_verify) catch |err| {
-                // Best-effort encrypted alert.
-                sendEncryptedAlert(P, output, pv.server_handshake_key, pv.server_handshake_iv, write_seq, .decrypt_error) catch {};
-                if (err == error.TlsDecryptError) {
-                    if (options.alert) |a| a.* = .{ .level = .fatal, .description = .decrypt_error };
-                }
+                // By the time the client sends its Finished it has already
+                // processed the server Finished and switched its read keys to the
+                // *application* traffic secret, so the rejection alert must be
+                // protected with the server application keys (not the handshake
+                // keys) for the peer to be able to read it. No server application
+                // record has been sent yet, so the sequence number is 0. Emit the
+                // alert description that matches the specific fault.
+                const app = &@field(application_cipher, @tagName(with)).tls_1_3;
+                const desc = clientFinishedAlert(err);
+                sendEncryptedAlert(P, output, app.server_key, app.server_iv, 0, desc) catch {};
+                if (options.alert) |a| a.* = .{ .level = .fatal, .description = desc };
                 return err;
             };
 
@@ -506,6 +547,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server 
                 .received_close_notify = false,
                 .allow_truncation_attacks = false,
                 .application_cipher = application_cipher,
+                .max_send_fragment = options.max_send_fragment,
                 .cipher_suite = selected_cipher,
                 .named_group = selected_group,
                 .server_name_len = sni_n,
@@ -625,10 +667,16 @@ fn selectAlpn(client_alpn: []const u8, server_protocols: []const []const u8) ?[]
 const ClientHello = struct {
     legacy_session_id: []const u8,
     cipher_suites: []const u8, // raw u16 big-endian list
+    legacy_compression_methods: []const u8, // raw compression-method list
     supported_groups: []const u8, // raw u16 list, or empty
     signature_algorithms: []const u8, // raw u16 list, or empty
     key_share: []const u8, // raw KeyShareEntry list (group u16, len u16, key), or empty
     has_tls_1_3: bool,
+    /// Presence of the corresponding extension in the ClientHello (RFC 8446
+    /// §9.2 requires all three in a TLS 1.3 ClientHello without pre_shared_key).
+    has_supported_groups: bool,
+    has_signature_algorithms: bool,
+    has_key_share: bool,
     server_name: []const u8, // SNI host, or empty
     alpn: []const u8, // raw ALPN ProtocolNameList, or empty
 
@@ -662,9 +710,9 @@ const ClientHello = struct {
     }
 
     fn acceptsScheme(hello: ClientHello, scheme: tls.SignatureScheme) bool {
-        // An absent signature_algorithms extension is a protocol violation for
-        // TLS 1.3, but be lenient and treat it as "accepts our scheme".
-        if (hello.signature_algorithms.len == 0) return true;
+        // A TLS 1.3 ClientHello is required to carry a non-empty
+        // signature_algorithms extension (enforced in `init` per RFC 8446 §9.2);
+        // an empty list here means the client advertised no scheme we can match.
         var i: usize = 0;
         while (i + 2 <= hello.signature_algorithms.len) : (i += 2) {
             if (mem.readInt(u16, hello.signature_algorithms[i..][0..2], .big) == @intFromEnum(scheme)) return true;
@@ -685,7 +733,13 @@ fn readClientHello(input: *Reader, out: []u8) InitError![]u8 {
         error.ReadFailed => |e| return e,
     };
     const record_ct = input.takeEnumNonexhaustive(tls.ContentType, .big) catch unreachable;
-    input.toss(2); // legacy_record_version
+    const legacy_record_version = input.takeInt(u16, .big) catch unreachable;
+    // RFC 8446 §5.1: the record-layer legacy_record_version is otherwise ignored,
+    // but the initial ClientHello record must still carry a plausible TLS/SSL
+    // version. BoringSSL (GarbageInitialRecordVersion) rejects any value whose
+    // major byte is not 0x03; accept 0x03xx (0x0301 for the initial hello,
+    // 0x0303, ...) and reject everything else.
+    if (legacy_record_version >> 8 != 0x03) return error.TlsDecodeError;
     const record_len = input.takeInt(u16, .big) catch unreachable;
     if (record_len > tls.max_ciphertext_len) return error.TlsRecordOverflow;
     const fragment = input.take(record_len) catch |err| switch (err) {
@@ -716,10 +770,14 @@ fn parseClientHello(msg: []const u8) InitError!ClientHello {
     var hello: ClientHello = .{
         .legacy_session_id = &.{},
         .cipher_suites = &.{},
+        .legacy_compression_methods = &.{},
         .supported_groups = &.{},
         .signature_algorithms = &.{},
         .key_share = &.{},
         .has_tls_1_3 = false,
+        .has_supported_groups = false,
+        .has_signature_algorithms = false,
+        .has_key_share = false,
         .server_name = &.{},
         .alpn = &.{},
     };
@@ -728,7 +786,9 @@ fn parseClientHello(msg: []const u8) InitError!ClientHello {
     _ = hs.decode(u16); // legacy_version
     hs.skip(32); // random
     const session_id_len = hs.decode(u8);
-    if (session_id_len > 32) return error.TlsIllegalParameter;
+    // RFC 8446 §4.1.2: legacy_session_id is opaque<0..32>; a longer vector is a
+    // malformed structure, so BoringSSL (and we) reject it with decode_error.
+    if (session_id_len > 32) return error.TlsDecodeError;
     try hs.ensure(session_id_len);
     hello.legacy_session_id = hs.slice(session_id_len);
 
@@ -741,18 +801,26 @@ fn parseClientHello(msg: []const u8) InitError!ClientHello {
     try hs.ensure(1);
     const comp_len = hs.decode(u8);
     try hs.ensure(comp_len);
-    hs.skip(comp_len);
+    hello.legacy_compression_methods = hs.slice(comp_len);
 
     if (hs.eof()) return hello; // no extensions
 
     try hs.ensure(2);
     const ext_total = hs.decode(u16);
     var exts = try hs.sub(ext_total);
+    // RFC 8446 §4.2: "There MUST NOT be more than one extension of the same
+    // type in a given extension block." Track every type seen (including ones
+    // this server does not otherwise interpret, e.g. compress_certificate) and
+    // reject a repeat with decode_error.
+    var seen_extension = std.StaticBitSet(1 << 16).initEmpty();
     while (!exts.eof()) {
         try exts.ensure(4);
-        const et = exts.decode(tls.ExtensionType);
+        const et_raw = exts.decode(u16);
         const elen = exts.decode(u16);
         var ext = try exts.sub(elen);
+        if (seen_extension.isSet(et_raw)) return error.TlsDecodeError;
+        seen_extension.set(et_raw);
+        const et: tls.ExtensionType = @enumFromInt(et_raw);
         switch (et) {
             .supported_versions => {
                 try ext.ensure(1);
@@ -765,6 +833,7 @@ fn parseClientHello(msg: []const u8) InitError!ClientHello {
                 }
             },
             .supported_groups => {
+                hello.has_supported_groups = true;
                 try ext.ensure(2);
                 const list_len = ext.decode(u16);
                 if (list_len % 2 != 0) return error.TlsDecodeError;
@@ -772,6 +841,7 @@ fn parseClientHello(msg: []const u8) InitError!ClientHello {
                 hello.supported_groups = ext.slice(list_len);
             },
             .signature_algorithms => {
+                hello.has_signature_algorithms = true;
                 try ext.ensure(2);
                 const list_len = ext.decode(u16);
                 if (list_len % 2 != 0) return error.TlsDecodeError;
@@ -779,10 +849,16 @@ fn parseClientHello(msg: []const u8) InitError!ClientHello {
                 hello.signature_algorithms = ext.slice(list_len);
             },
             .key_share => {
+                hello.has_key_share = true;
                 try ext.ensure(2);
                 const list_len = ext.decode(u16);
                 try ext.ensure(list_len);
-                hello.key_share = ext.slice(list_len);
+                const shares = ext.slice(list_len);
+                // The KeyShareEntry list must consume the whole extension body;
+                // trailing bytes are a decode_error (BoGo TrailingKeyShareData).
+                if (!ext.eof()) return error.TlsDecodeError;
+                try validateKeyShareList(shares);
+                hello.key_share = shares;
             },
             .server_name => {
                 // ServerNameList: u16 len, then name_type(1)=host_name, u16 len, host.
@@ -801,12 +877,110 @@ fn parseClientHello(msg: []const u8) InitError!ClientHello {
                 try ext.ensure(2);
                 const list_len = ext.decode(u16);
                 try ext.ensure(list_len);
-                hello.alpn = ext.slice(list_len);
+                const list = ext.slice(list_len);
+                if (!ext.eof()) return error.TlsDecodeError;
+                // RFC 7301: each ProtocolName is 1..255 bytes; an empty name or a
+                // length that overruns the list is a malformed extension.
+                try validateAlpnList(list);
+                hello.alpn = list;
             },
-            else => {},
+            else => {
+                // This server does not offer certificate compression, but a
+                // malformed compress_certificate extension is still hostile input
+                // and must be rejected (BoGo DuplicateCertCompressionExt); its
+                // algorithm list must be well-formed and free of duplicates.
+                if (et_raw == compress_certificate_extension) try validateCertCompressionAlgorithms(&ext);
+            },
         }
     }
+    // No trailing bytes may follow the extensions block (BoGo
+    // TrailingMessageData-ClientHello -> decode_error / CLIENTHELLO_PARSE_FAILED).
+    if (!hs.eof()) return error.TlsDecodeError;
+
+    // RFC 8446 §4.2.1: a TLS 1.3 ClientHello's legacy_compression_methods MUST
+    // be exactly one byte set to zero ("null"); any other value (extra methods
+    // or a non-null method) aborts with illegal_parameter.
+    if (hello.has_tls_1_3) {
+        if (hello.legacy_compression_methods.len != 1 or hello.legacy_compression_methods[0] != 0)
+            return error.TlsIllegalParameter;
+    }
+
     return hello;
+}
+
+/// Validates a raw KeyShareEntry list (each entry: group u16, key_exchange
+/// length u16, key_exchange bytes). Rejects a truncated entry with decode_error
+/// and a repeated group with illegal_parameter (RFC 8446 §4.2.8: "Clients MUST
+/// NOT offer multiple KeyShareEntry values for the same group").
+fn validateKeyShareList(shares: []const u8) InitError!void {
+    var seen_group = std.StaticBitSet(1 << 16).initEmpty();
+    var i: usize = 0;
+    while (i < shares.len) {
+        if (i + 4 > shares.len) return error.TlsDecodeError;
+        const group = mem.readInt(u16, shares[i..][0..2], .big);
+        const key_len = mem.readInt(u16, shares[i + 2 ..][0..2], .big);
+        i += 4;
+        if (i + key_len > shares.len) return error.TlsDecodeError;
+        i += key_len;
+        if (seen_group.isSet(group)) return error.TlsIllegalParameter;
+        seen_group.set(group);
+    }
+}
+
+/// RFC 8879 compress_certificate extension type. The server does not implement
+/// certificate compression, but still validates the extension's framing.
+const compress_certificate_extension: u16 = 27;
+
+/// Validates the algorithm list of a compress_certificate extension (RFC 8879:
+/// `CertificateCompressionAlgorithm algorithms<2..2^8-2>`, i.e. a one-byte
+/// byte-count prefix followed by that many bytes of u16 algorithm IDs). A
+/// malformed list length or a duplicated algorithm is a decode_error.
+fn validateCertCompressionAlgorithms(ext: *tls.Decoder) InitError!void {
+    try ext.ensure(1);
+    const list_len = ext.decode(u8);
+    if (list_len == 0 or list_len % 2 != 0) return error.TlsDecodeError;
+    try ext.ensure(list_len);
+    var seen_algorithm = std.StaticBitSet(1 << 16).initEmpty();
+    var i: usize = 0;
+    while (i < list_len) : (i += 2) {
+        const algorithm = ext.decode(u16);
+        if (seen_algorithm.isSet(algorithm)) return error.TlsDecodeError;
+        seen_algorithm.set(algorithm);
+    }
+    if (!ext.eof()) return error.TlsDecodeError;
+}
+
+/// Validates a raw ALPN ProtocolNameList (each entry: a u8 length followed by
+/// that many name bytes). Rejects an empty protocol name or a length that
+/// overruns the list with decode_error (RFC 7301).
+fn validateAlpnList(list: []const u8) InitError!void {
+    var i: usize = 0;
+    while (i < list.len) {
+        const name_len = list[i];
+        i += 1;
+        if (name_len == 0) return error.TlsDecodeError;
+        if (i + name_len > list.len) return error.TlsDecodeError;
+        i += name_len;
+    }
+}
+
+/// Enforces the parts of RFC 8446 §9.2 that a TLS 1.3-only server can check
+/// before key-exchange selection, matching BoringSSL's behaviour:
+///
+///   * A ClientHello (this server never negotiates a pre_shared_key) MUST carry
+///     a signature_algorithms extension; its absence is a missing_extension.
+///   * A ClientHello that offers supported_groups MUST also offer key_share.
+///     An omitted key_share here (with supported_groups present) is a
+///     missing_extension — and, importantly, distinguishes it from an *empty*
+///     key_share, which legitimately triggers a HelloRetryRequest.
+///
+/// The reverse direction (key_share present but supported_groups absent) is
+/// deliberately NOT treated as a missing_extension: with no offered groups the
+/// normal selection path finds no shared group and aborts with
+/// handshake_failure, which is what BoringSSL emits (BoGo NoSupportedCurves).
+fn enforceRequiredExtensions(hello: ClientHello) InitError!void {
+    if (!hello.has_signature_algorithms) return error.TlsMissingExtension;
+    if (hello.has_supported_groups and !hello.has_key_share) return error.TlsMissingExtension;
 }
 
 // === ServerHello construction ============================================
@@ -874,11 +1048,15 @@ fn sendEncryptedFlight(
     write_seq: *u64,
     cleartext: []const u8,
     inner_ct: tls.ContentType,
+    max_fragment: usize,
 ) Writer.Error!void {
+    // One plaintext byte per record is the inner content type; the remaining
+    // capacity, further bounded by the caller's send-fragment limit, is content.
+    const fragment_cap = @min(tls.max_ciphertext_inner_record_len - 1, max_fragment);
     var i: usize = 0;
     // Send at least one record even for an empty payload.
     while (true) {
-        const chunk_len = @min(cleartext.len - i, tls.max_ciphertext_inner_record_len - 1);
+        const chunk_len = @min(cleartext.len - i, fragment_cap);
         var record_buf: [tls.max_ciphertext_record_len]u8 = undefined;
         var pt_buf: [tls.max_ciphertext_inner_record_len]u8 = undefined;
         @memcpy(pt_buf[0..chunk_len], cleartext[i..][0..chunk_len]);
@@ -912,7 +1090,8 @@ fn sendEncryptedAlert(
 ) Writer.Error!void {
     var seq = write_seq;
     const alert = [_]u8{ @intFromEnum(tls.Alert.Level.fatal), @intFromEnum(desc) };
-    try sendEncryptedFlight(P, output, key, iv, &seq, &alert, .alert);
+    // A 2-byte alert never needs fragmentation.
+    try sendEncryptedFlight(P, output, key, iv, &seq, &alert, .alert, tls.max_ciphertext_inner_record_len);
     try output.flush();
 }
 
@@ -924,6 +1103,7 @@ fn readVerifyClientFinished(
     read_seq: *u64,
     expected_verify_data: [P.Hmac.mac_length]u8,
 ) InitError!void {
+    var change_cipher_spec_count: usize = 0;
     while (true) {
         input.rebase(tls.max_ciphertext_record_len) catch |err| switch (err) {
             error.EndOfStream => {},
@@ -944,7 +1124,18 @@ fn readVerifyClientFinished(
         };
 
         switch (record_ct) {
-            .change_cipher_spec => continue, // middlebox compatibility
+            .change_cipher_spec => {
+                // RFC 8446 §5: a middlebox-compatibility ChangeCipherSpec is a
+                // single unencrypted 0x01 byte and may appear before Finished;
+                // any other content is an unexpected_message. Bound how many we
+                // tolerate so a peer cannot stream them forever (BoGo
+                // TooManyChangeCipherSpec; BoringSSL's limit is 32).
+                if (record_len != 1 or fragment[0] != @intFromEnum(tls.ChangeCipherSpecType.change_cipher_spec))
+                    return error.TlsUnexpectedMessage;
+                change_cipher_spec_count += 1;
+                if (change_cipher_spec_count > max_change_cipher_spec) return error.TlsUnexpectedMessage;
+                continue;
+            },
             .application_data => {},
             .alert => return error.TlsUnexpectedMessage,
             else => return error.TlsUnexpectedMessage,
@@ -968,11 +1159,21 @@ fn readVerifyClientFinished(
         const body = trimmed[0 .. trimmed.len - 1];
         if (inner_ct != .handshake) return error.TlsUnexpectedMessage;
 
-        // Parse the Finished handshake message.
+        // Parse the Finished handshake message. The record must contain exactly
+        // one Finished and nothing else:
+        //   * a wrong handshake type is an unexpected_message
+        //     (WrongMessageType / UnexpectedClientEncryptedExtensions),
+        //   * trailing bytes after a complete Finished are excess handshake data
+        //     -> unexpected_message (TrailingDataWithFinished),
+        //   * a declared length that overruns the record is a decode_error,
+        //   * a verify_data length that is not the MAC length reads as a bad
+        //     Finished -> decrypt_error (TrailingMessageData).
         if (body.len < 4) return error.TlsDecodeError;
         if (@as(tls.HandshakeType, @enumFromInt(body[0])) != .finished) return error.TlsUnexpectedMessage;
         const verify_len = mem.readInt(u24, body[1..4], .big);
-        if (4 + verify_len != body.len) return error.TlsDecodeError;
+        const declared = 4 + @as(usize, verify_len);
+        if (declared > body.len) return error.TlsDecodeError;
+        if (declared < body.len) return error.TlsUnexpectedMessage;
         if (verify_len != P.Hmac.mac_length) return error.TlsDecryptError;
         const received = body[4..][0..P.Hmac.mac_length].*;
         if (!crypto.timing_safe.eql([P.Hmac.mac_length]u8, expected_verify_data, received))
@@ -980,6 +1181,11 @@ fn readVerifyClientFinished(
         return;
     }
 }
+
+/// Upper bound on the number of middlebox-compatibility ChangeCipherSpec records
+/// a client may interleave before its Finished. A single one is legitimate;
+/// this cap (matching BoringSSL) stops a peer from streaming them indefinitely.
+const max_change_cipher_spec = 32;
 
 fn writeCleartextRecord(output: *Writer, ct: tls.ContentType, payload: []const u8) Writer.Error!void {
     var header: [tls.record_header_len]u8 = undefined;
@@ -1007,11 +1213,26 @@ fn fatalCleartext(output: *Writer, options: Options, err: InitError) InitError {
         error.TlsDecodeError => .decode_error,
         error.TlsIllegalParameter => .illegal_parameter,
         error.TlsRecordOverflow => .record_overflow,
+        error.TlsMissingExtension => .missing_extension,
         else => return err, // non-alertable / I/O error
     };
     writeCleartextRecord(output, .alert, &.{ @intFromEnum(tls.Alert.Level.fatal), @intFromEnum(desc) }) catch {};
     output.flush() catch {};
     return err;
+}
+
+/// Maps a `readVerifyClientFinished` failure to the fatal alert description the
+/// server returns to the client. Mirrors the cleartext mapping in
+/// `fatalCleartext`, but for the post-server-Finished (encrypted) path.
+fn clientFinishedAlert(err: InitError) tls.Alert.Description {
+    return switch (err) {
+        error.TlsUnexpectedMessage => .unexpected_message,
+        error.TlsDecodeError => .decode_error,
+        error.TlsBadRecordMac => .bad_record_mac,
+        error.TlsRecordOverflow => .record_overflow,
+        error.TlsIllegalParameter => .illegal_parameter,
+        else => .decrypt_error,
+    };
 }
 
 fn fatalCleartextAlert(
@@ -1128,6 +1349,13 @@ const ServerKeyShare = struct {
             },
             .secp256r1 => {
                 const PublicKey = crypto.sign.ecdsa.EcdsaP256Sha256.PublicKey;
+                // TLS 1.3 (RFC 8446 §4.2.8.2) mandates the uncompressed point
+                // format (legacy_form byte 0x04, full length). Reject compressed,
+                // hybrid, truncated or padded encodings before decoding — a
+                // compressed point is otherwise a valid curve point and would be
+                // silently accepted.
+                if (client_ke.len != PublicKey.uncompressed_sec1_encoded_length or client_ke[0] != 0x04)
+                    return error.TlsIllegalParameter;
                 const pk = PublicKey.fromSec1(client_ke) catch return error.TlsDecryptFailure;
                 const mul = pk.p.mulPublic(ks.secp256r1_kp.secret_key.bytes, .big) catch
                     return error.TlsDecryptFailure;
@@ -1140,6 +1368,9 @@ const ServerKeyShare = struct {
             },
             .secp384r1 => {
                 const PublicKey = crypto.sign.ecdsa.EcdsaP384Sha384.PublicKey;
+                // Uncompressed point format only (see the secp256r1 arm).
+                if (client_ke.len != PublicKey.uncompressed_sec1_encoded_length or client_ke[0] != 0x04)
+                    return error.TlsIllegalParameter;
                 const pk = PublicKey.fromSec1(client_ke) catch return error.TlsDecryptFailure;
                 const mul = pk.p.mulPublic(ks.secp384r1_kp.secret_key.bytes, .big) catch
                     return error.TlsDecryptFailure;
@@ -1243,6 +1474,7 @@ fn prepareCiphertextRecord(
                     const encrypted_content_len: u16 = @min(
                         bytes.len - bytes_i,
                         tls.max_ciphertext_inner_record_len,
+                        c.max_send_fragment,
                         ciphertext_buf.len -| (overhead_len + ciphertext_end),
                     );
                     if (encrypted_content_len == 0) return .{
@@ -1339,6 +1571,12 @@ fn readIndirect(c: *Server) Reader.Error!usize {
         },
         error.ReadFailed => return error.ReadFailed,
     };
+    // A ChangeCipherSpec is only legal during the handshake (bounded and
+    // consumed in `readVerifyClientFinished`). Once the handshake is complete a
+    // CCS — like any other unexpected cleartext record — is rejected outright,
+    // rather than being fed through the AEAD path as if it were application data.
+    if (@as(tls.ContentType, @enumFromInt(record_header[0])) == .change_cipher_spec)
+        return failRead(c, error.TlsUnexpectedMessage);
     const record_len = mem.readInt(u16, record_header[3..][0..2], .big);
     if (record_len > max_ciphertext_len) return failRead(c, error.TlsRecordOverflow);
     const record_end = 5 + record_len;

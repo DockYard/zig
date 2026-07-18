@@ -532,25 +532,53 @@ fn buildClientHello(a: *std.ArrayList(u8), gpa: std.mem.Allocator, opts: struct 
     // key_exchange bytes instead of the legitimate 32 — used to exercise the
     // oversized-key-share bounds check.
     oversized_key_share_len: ?u16 = null,
+    // --- hardening malformation knobs (defaults reproduce a well-formed CH) ---
+    /// Record-layer legacy_record_version (0x0301 is a legal initial value).
+    record_version: u16 = 0x0301,
+    /// legacy_session_id length; the wire field is opaque<0..32>, so >32 is a
+    /// decode_error.
+    session_id_len: u8 = 0,
+    /// legacy_compression_methods; a TLS 1.3 CH must offer exactly [0x00].
+    compression_methods: []const u8 = &[_]u8{0x00},
+    /// Emit the supported_versions extension twice (a duplicate extension).
+    duplicate_supported_versions: bool = false,
+    /// Repeat the x25519 KeyShareEntry (a duplicate group in key_share).
+    duplicate_key_share: bool = false,
+    /// Append a stray byte inside the KeyShareEntry list (trailing data).
+    trailing_key_share: bool = false,
+    /// Omit the key_share extension entirely (RFC 8446 §9.2).
+    omit_key_share: bool = false,
+    /// Omit the signature_algorithms extension entirely (RFC 8446 §9.2).
+    omit_signature_algorithms: bool = false,
+    /// Include an ALPN extension whose sole protocol name is empty.
+    empty_alpn_name: bool = false,
+    /// Append a stray byte after the extensions block (trailing message data).
+    trailing_body_byte: bool = false,
 }) !void {
     // Build extensions first.
     var ext = std.ArrayList(u8).empty;
     defer ext.deinit(gpa);
-    // supported_versions
+    // supported_versions (optionally duplicated)
     {
-        try ext.appendSlice(gpa, &.{ 0x00, 0x2b });
-        if (opts.include_tls13) {
-            try ext.appendSlice(gpa, &.{ 0x00, 0x03, 0x02, 0x03, 0x04 });
-        } else {
-            try ext.appendSlice(gpa, &.{ 0x00, 0x03, 0x02, 0x03, 0x03 });
-        }
+        const sv: []const u8 = if (opts.include_tls13)
+            &.{ 0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04 }
+        else
+            &.{ 0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x03 };
+        try ext.appendSlice(gpa, sv);
+        if (opts.duplicate_supported_versions) try ext.appendSlice(gpa, sv);
     }
     // supported_groups (x25519)
     try ext.appendSlice(gpa, &.{ 0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1d });
     // signature_algorithms
-    try ext.appendSlice(gpa, &.{ 0x00, 0x0d, 0x00, 0x06, 0x00, 0x04, 0x04, 0x03, 0x08, 0x07 });
+    if (!opts.omit_signature_algorithms)
+        try ext.appendSlice(gpa, &.{ 0x00, 0x0d, 0x00, 0x06, 0x00, 0x04, 0x04, 0x03, 0x08, 0x07 });
+    // application_layer_protocol_negotiation with a single empty name
+    if (opts.empty_alpn_name)
+        try ext.appendSlice(gpa, &.{ 0x00, 0x10, 0x00, 0x03, 0x00, 0x01, 0x00 });
     // key_share (x25519, dummy 32-byte key)
-    if (opts.oversized_key_share_len) |ke_len| {
+    if (opts.omit_key_share) {
+        // no key_share extension
+    } else if (opts.oversized_key_share_len) |ke_len| {
         const shares_len: u16 = 4 + ke_len; // group(2) + ke_len_field(2) + ke_len
         const ext_len: u16 = 2 + shares_len; // shares_len_field(2) + shares
         try ext.appendSlice(gpa, &.{ 0x00, 0x33 }); // key_share
@@ -560,20 +588,36 @@ fn buildClientHello(a: *std.ArrayList(u8), gpa: std.mem.Allocator, opts: struct 
         try ext.appendSlice(gpa, &.{ @intCast(ke_len >> 8), @intCast(ke_len & 0xff) });
         try ext.appendNTimes(gpa, 0x42, ke_len);
     } else if (opts.include_x25519_key_share) {
-        try ext.appendSlice(gpa, &.{ 0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20 });
-        try ext.appendNTimes(gpa, 0x42, 32);
+        var shares = std.ArrayList(u8).empty;
+        defer shares.deinit(gpa);
+        try shares.appendSlice(gpa, &.{ 0x00, 0x1d, 0x00, 0x20 }); // x25519, 32 bytes
+        try shares.appendNTimes(gpa, 0x42, 32);
+        if (opts.duplicate_key_share) {
+            try shares.appendSlice(gpa, &.{ 0x00, 0x1d, 0x00, 0x20 });
+            try shares.appendNTimes(gpa, 0x42, 32);
+        }
+        if (opts.trailing_key_share) try shares.append(gpa, 0x00);
+        const shares_len: u16 = @intCast(shares.items.len);
+        const ext_len: u16 = 2 + shares_len;
+        try ext.appendSlice(gpa, &.{ 0x00, 0x33 });
+        try ext.appendSlice(gpa, &.{ @intCast(ext_len >> 8), @intCast(ext_len & 0xff) });
+        try ext.appendSlice(gpa, &.{ @intCast(shares_len >> 8), @intCast(shares_len & 0xff) });
+        try ext.appendSlice(gpa, shares.items);
     }
 
     var body = std.ArrayList(u8).empty;
     defer body.deinit(gpa);
     try body.appendSlice(gpa, &.{ 0x03, 0x03 }); // legacy_version
     try body.appendNTimes(gpa, 0xAB, 32); // random
-    try body.append(gpa, 0x00); // session_id len 0
+    try body.append(gpa, opts.session_id_len); // session_id length
+    try body.appendNTimes(gpa, 0x00, opts.session_id_len); // session_id bytes
     try body.appendSlice(gpa, &.{ 0x00, 0x02, 0x13, 0x01 }); // cipher_suites: AES_128_GCM_SHA256
-    try body.appendSlice(gpa, &.{ 0x01, 0x00 }); // compression methods: null
+    try body.append(gpa, @intCast(opts.compression_methods.len)); // compression length
+    try body.appendSlice(gpa, opts.compression_methods);
     try body.append(gpa, @intCast(ext.items.len >> 8));
     try body.append(gpa, @intCast(ext.items.len & 0xff));
     try body.appendSlice(gpa, ext.items);
+    if (opts.trailing_body_byte) try body.append(gpa, 0x00); // stray byte after extensions
 
     var hs = std.ArrayList(u8).empty;
     defer hs.deinit(gpa);
@@ -585,7 +629,8 @@ fn buildClientHello(a: *std.ArrayList(u8), gpa: std.mem.Allocator, opts: struct 
 
     // record
     try a.append(gpa, @intFromEnum(tls.ContentType.handshake));
-    try a.appendSlice(gpa, &.{ 0x03, 0x01 });
+    try a.append(gpa, @intCast(opts.record_version >> 8));
+    try a.append(gpa, @intCast(opts.record_version & 0xff));
     try a.append(gpa, @intCast((hs.items.len >> 8) & 0xff));
     try a.append(gpa, @intCast(hs.items.len & 0xff));
     try a.appendSlice(gpa, hs.items);
@@ -651,6 +696,178 @@ test "bad-path: oversized key_share entry -> TlsIllegalParameter, no stack overf
     const opts = try testServerOptions(&fx.p256_cert_der, fx.p256_key_pkcs8_pem, &wbuf, &rbuf);
     const result = Server.init(&c2s.reader_iface, &s2c.writer_iface, opts);
     try testing.expectError(error.TlsIllegalParameter, result);
+}
+
+// ==========================================================================
+// S5c hardening: hostile ClientHello / extension rejection (parse-level)
+//
+// Each feeds a single, deliberately malformed ClientHello and asserts the exact
+// typed error `Server.init` returns (which maps 1:1 to the RFC-correct alert).
+// ==========================================================================
+
+/// Feeds `ch_bytes` as the sole client input and asserts `Server.init` fails
+/// with `expected`. Never blocks: the input is closed after the ClientHello.
+fn expectClientHelloRejected(expected: anyerror, ch_bytes: []const u8) !void {
+    const gpa = testing.allocator;
+    const c2s = try MemPipe.create(gpa);
+    defer destroyPipe(gpa, c2s);
+    const s2c = try MemPipe.create(gpa);
+    defer destroyPipe(gpa, s2c);
+    c2s.feed(ch_bytes);
+    c2s.close();
+
+    var wbuf: [tls.max_ciphertext_record_len]u8 = undefined;
+    var rbuf: [tls.max_ciphertext_record_len]u8 = undefined;
+    const opts = try testServerOptions(&fx.p256_cert_der, fx.p256_key_pkcs8_pem, &wbuf, &rbuf);
+    try testing.expectError(expected, Server.init(&c2s.reader_iface, &s2c.writer_iface, opts));
+}
+
+test "harden: duplicate extension -> TlsDecodeError" {
+    const gpa = testing.allocator;
+    var ch = std.ArrayList(u8).empty;
+    defer ch.deinit(gpa);
+    try buildClientHello(&ch, gpa, .{ .duplicate_supported_versions = true });
+    try expectClientHelloRejected(error.TlsDecodeError, ch.items);
+}
+
+test "harden: TLS 1.3 ClientHello without null compression -> TlsIllegalParameter" {
+    const gpa = testing.allocator;
+    var ch = std.ArrayList(u8).empty;
+    defer ch.deinit(gpa);
+    try buildClientHello(&ch, gpa, .{ .compression_methods = &.{ 1, 2, 3 } });
+    try expectClientHelloRejected(error.TlsIllegalParameter, ch.items);
+}
+
+test "harden: TLS 1.3 ClientHello with extra compression methods -> TlsIllegalParameter" {
+    const gpa = testing.allocator;
+    var ch = std.ArrayList(u8).empty;
+    defer ch.deinit(gpa);
+    // Includes the null method but is longer than the mandated single byte.
+    try buildClientHello(&ch, gpa, .{ .compression_methods = &.{ 0, 1 } });
+    try expectClientHelloRejected(error.TlsIllegalParameter, ch.items);
+}
+
+test "harden: trailing key_share data -> TlsDecodeError" {
+    const gpa = testing.allocator;
+    var ch = std.ArrayList(u8).empty;
+    defer ch.deinit(gpa);
+    try buildClientHello(&ch, gpa, .{ .trailing_key_share = true });
+    try expectClientHelloRejected(error.TlsDecodeError, ch.items);
+}
+
+test "harden: duplicate key_share group -> TlsIllegalParameter" {
+    const gpa = testing.allocator;
+    var ch = std.ArrayList(u8).empty;
+    defer ch.deinit(gpa);
+    try buildClientHello(&ch, gpa, .{ .duplicate_key_share = true });
+    try expectClientHelloRejected(error.TlsIllegalParameter, ch.items);
+}
+
+test "harden: session_id longer than 32 -> TlsDecodeError" {
+    const gpa = testing.allocator;
+    var ch = std.ArrayList(u8).empty;
+    defer ch.deinit(gpa);
+    try buildClientHello(&ch, gpa, .{ .session_id_len = 33 });
+    try expectClientHelloRejected(error.TlsDecodeError, ch.items);
+}
+
+test "harden: missing key_share (with supported_groups) -> TlsMissingExtension" {
+    const gpa = testing.allocator;
+    var ch = std.ArrayList(u8).empty;
+    defer ch.deinit(gpa);
+    try buildClientHello(&ch, gpa, .{ .omit_key_share = true });
+    try expectClientHelloRejected(error.TlsMissingExtension, ch.items);
+}
+
+test "harden: missing signature_algorithms -> TlsMissingExtension" {
+    const gpa = testing.allocator;
+    var ch = std.ArrayList(u8).empty;
+    defer ch.deinit(gpa);
+    try buildClientHello(&ch, gpa, .{ .omit_signature_algorithms = true });
+    try expectClientHelloRejected(error.TlsMissingExtension, ch.items);
+}
+
+test "harden: empty ALPN protocol name -> TlsDecodeError" {
+    const gpa = testing.allocator;
+    var ch = std.ArrayList(u8).empty;
+    defer ch.deinit(gpa);
+    try buildClientHello(&ch, gpa, .{ .empty_alpn_name = true });
+    try expectClientHelloRejected(error.TlsDecodeError, ch.items);
+}
+
+test "harden: garbage initial record version -> TlsDecodeError" {
+    const gpa = testing.allocator;
+    var ch = std.ArrayList(u8).empty;
+    defer ch.deinit(gpa);
+    try buildClientHello(&ch, gpa, .{ .record_version = 0xffff });
+    try expectClientHelloRejected(error.TlsDecodeError, ch.items);
+}
+
+test "harden: trailing data after extensions -> TlsDecodeError" {
+    const gpa = testing.allocator;
+    var ch = std.ArrayList(u8).empty;
+    defer ch.deinit(gpa);
+    try buildClientHello(&ch, gpa, .{ .trailing_body_byte = true });
+    try expectClientHelloRejected(error.TlsDecodeError, ch.items);
+}
+
+test "harden: a well-formed ClientHello parses and proceeds past the hardening checks" {
+    // Guards the new checks against false positives: the legitimate CH the other
+    // bad-path tests mutate must itself parse cleanly and drive the server all the
+    // way to reading the client Finished. Since the input is closed right after
+    // the ClientHello, that read hits end-of-stream — i.e. the handshake got past
+    // parsing, extension validation, and the (accepted) x25519 key exchange.
+    const gpa = testing.allocator;
+    var ch = std.ArrayList(u8).empty;
+    defer ch.deinit(gpa);
+    try buildClientHello(&ch, gpa, .{});
+    try expectClientHelloRejected(error.TlsConnectionTruncated, ch.items);
+}
+
+test "harden: compressed secp256r1 key_share point is rejected -> TlsIllegalParameter" {
+    // TLS 1.3 mandates the uncompressed point format. A 33-byte compressed P-256
+    // point (0x02||x) is a valid curve point that the underlying SEC1 decoder
+    // would happily decompress, so it must be rejected explicitly at the key
+    // exchange rather than silently accepted.
+    const gpa = testing.allocator;
+    var ch = std.ArrayList(u8).empty;
+    defer ch.deinit(gpa);
+
+    var ext = std.ArrayList(u8).empty;
+    defer ext.deinit(gpa);
+    try ext.appendSlice(gpa, &.{ 0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04 }); // supported_versions: 1.3
+    try ext.appendSlice(gpa, &.{ 0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x17 }); // supported_groups: secp256r1
+    try ext.appendSlice(gpa, &.{ 0x00, 0x0d, 0x00, 0x06, 0x00, 0x04, 0x04, 0x03, 0x08, 0x07 }); // sig_algs
+    // key_share: secp256r1 with a 33-byte COMPRESSED point (0x02 || 32 bytes).
+    try ext.appendSlice(gpa, &.{ 0x00, 0x33, 0x00, 0x27, 0x00, 0x25, 0x00, 0x17, 0x00, 0x21, 0x02 });
+    try ext.appendNTimes(gpa, 0x42, 32);
+
+    var body = std.ArrayList(u8).empty;
+    defer body.deinit(gpa);
+    try body.appendSlice(gpa, &.{ 0x03, 0x03 });
+    try body.appendNTimes(gpa, 0xAB, 32);
+    try body.append(gpa, 0x00); // session_id
+    try body.appendSlice(gpa, &.{ 0x00, 0x02, 0x13, 0x01 }); // cipher_suites
+    try body.appendSlice(gpa, &.{ 0x01, 0x00 }); // compression
+    try body.append(gpa, @intCast(ext.items.len >> 8));
+    try body.append(gpa, @intCast(ext.items.len & 0xff));
+    try body.appendSlice(gpa, ext.items);
+
+    var hs = std.ArrayList(u8).empty;
+    defer hs.deinit(gpa);
+    try hs.append(gpa, 0x01);
+    try hs.append(gpa, @intCast((body.items.len >> 16) & 0xff));
+    try hs.append(gpa, @intCast((body.items.len >> 8) & 0xff));
+    try hs.append(gpa, @intCast(body.items.len & 0xff));
+    try hs.appendSlice(gpa, body.items);
+
+    try ch.append(gpa, @intFromEnum(tls.ContentType.handshake));
+    try ch.appendSlice(gpa, &.{ 0x03, 0x01 });
+    try ch.append(gpa, @intCast((hs.items.len >> 8) & 0xff));
+    try ch.append(gpa, @intCast(hs.items.len & 0xff));
+    try ch.appendSlice(gpa, hs.items);
+
+    try expectClientHelloRejected(error.TlsIllegalParameter, ch.items);
 }
 
 test "bad-path: truncated DER element is rejected with typed error, no crash" {
@@ -1130,7 +1347,7 @@ fn assertHelloRetryRequest(sh: []const u8, group: tls.NamedGroup) !void {
 const test_server_alpn = [_][]const u8{ "http/1.1", "h2" };
 
 fn runTestClient(cert_der: []const u8, key_pem: []const u8, expect_scheme: tls.SignatureScheme, corrupt: bool, hrr: bool, alpn: bool) !void {
-    return runTestClientPrefs(cert_der, key_pem, expect_scheme, corrupt, hrr, alpn, null);
+    return runTestClientPrefs(cert_der, key_pem, expect_scheme, corrupt, hrr, alpn, null, 1, false);
 }
 
 fn runTestClientPrefs(
@@ -1141,6 +1358,11 @@ fn runTestClientPrefs(
     hrr: bool,
     alpn: bool,
     prefs: ?[]const tls.SignatureScheme,
+    // Number of middlebox-compat ChangeCipherSpec records to interleave before
+    // the client Finished (1 is legitimate); `expect_ccs_reject` asserts the
+    // server refuses the flood with unexpected_message before the Finished.
+    change_cipher_spec_count: usize,
+    expect_ccs_reject: bool,
 ) !void {
     const gpa = testing.allocator;
     const c2s = try MemPipe.create(gpa);
@@ -1181,6 +1403,14 @@ fn runTestClientPrefs(
         const hrr_msg = hrr_copy[0..rec.frag.len];
         try assertHelloRetryRequest(hrr_msg, .x25519);
 
+        // The middlebox-compatibility ChangeCipherSpec is attached to the
+        // HelloRetryRequest flight (RFC 8446 §D.4), so it arrives right after the
+        // HRR and before the second ClientHello.
+        {
+            const ccs = try tcReadRecord(r, &frag_buf);
+            try testing.expectEqual(tls.ContentType.change_cipher_spec, ccs.ct);
+        }
+
         // Replace ClientHello1 with the synthetic message_hash (RFC 8446 4.4.1).
         var ch1_hash: [32]u8 = undefined;
         Sha256.hash(ch1, &ch1_hash, .{});
@@ -1214,8 +1444,10 @@ fn runTestClientPrefs(
         server_x_pub = try tcParseServerKeyShare(sh_copy[0..sh_len]);
         transcript.update(sh_copy[0..sh_len]);
     }
-    // Read ChangeCipherSpec.
-    {
+    // Read ChangeCipherSpec. In the HRR flow the compatibility CCS is attached
+    // to the HelloRetryRequest flight (consumed above), so the server sends it
+    // exactly once and there is none after this ServerHello.
+    if (!hrr) {
         const rec = try tcReadRecord(r, &frag_buf);
         try testing.expectEqual(tls.ContentType.change_cipher_spec, rec.ct);
     }
@@ -1283,8 +1515,8 @@ fn runTestClientPrefs(
     var verify_data = tls.hmac(Hmac256, &handshake_hash, c_fin_key);
     if (corrupt) verify_data[0] ^= 0xff;
 
-    // Send ChangeCipherSpec + (encrypted) client Finished.
-    try tcWriteRecord(w, .change_cipher_spec, &.{0x01});
+    // Send ChangeCipherSpec(s) + (encrypted) client Finished.
+    for (0..change_cipher_spec_count) |_| try tcWriteRecord(w, .change_cipher_spec, &.{0x01});
     {
         var pt: [4 + 32 + 1]u8 = undefined;
         pt[0] = @intFromEnum(tls.HandshakeType.finished);
@@ -1307,7 +1539,11 @@ fn runTestClientPrefs(
     s2c.close();
     thread.join();
 
-    if (corrupt) {
+    if (expect_ccs_reject) {
+        // The server must refuse the ChangeCipherSpec flood before it ever reads
+        // the (otherwise valid) Finished.
+        try testing.expectEqual(@as(?anyerror, error.TlsUnexpectedMessage), ctx.init_err);
+    } else if (corrupt) {
         try testing.expectEqual(@as(?anyerror, error.TlsDecryptError), ctx.init_err);
     } else {
         if (ctx.init_err) |e| return e;
@@ -1360,11 +1596,22 @@ test "HRR: server sends HelloRetryRequest then completes on the second ClientHel
 }
 
 test "RSA sign-prefs: server honors a configured SHA-384 preference" {
-    try runTestClientPrefs(&rfx.rsa2048_cert_der, rfx.rsa2048_key_pkcs8_pem, .rsa_pss_rsae_sha384, false, false, false, &.{.rsa_pss_rsae_sha384});
+    try runTestClientPrefs(&rfx.rsa2048_cert_der, rfx.rsa2048_key_pkcs8_pem, .rsa_pss_rsae_sha384, false, false, false, &.{.rsa_pss_rsae_sha384}, 1, false);
 }
 
 test "RSA sign-prefs: server honors a configured SHA-512 preference" {
-    try runTestClientPrefs(&rfx.rsa2048_cert_der, rfx.rsa2048_key_pkcs8_pem, .rsa_pss_rsae_sha512, false, false, false, &.{.rsa_pss_rsae_sha512});
+    try runTestClientPrefs(&rfx.rsa2048_cert_der, rfx.rsa2048_key_pkcs8_pem, .rsa_pss_rsae_sha512, false, false, false, &.{.rsa_pss_rsae_sha512}, 1, false);
+}
+
+test "harden: too many ChangeCipherSpec before Finished -> server rejects (unexpected_message)" {
+    // 33 interleaved compat CCS records exceed the 32-record cap; the server must
+    // abort before reading the (valid) Finished.
+    try runTestClientPrefs(&fx.p256_cert_der, fx.p256_key_pkcs8_pem, .ecdsa_secp256r1_sha256, false, false, false, null, 33, true);
+}
+
+test "harden: a single ChangeCipherSpec before Finished is still accepted" {
+    // The cap must not break the legitimate single middlebox-compat CCS.
+    try runTestClientPrefs(&fx.p256_cert_der, fx.p256_key_pkcs8_pem, .ecdsa_secp256r1_sha256, false, false, false, null, 1, false);
 }
 
 test "config: RSA leaf key without a CSPRNG is rejected (TlsConfigInvalid)" {
