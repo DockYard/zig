@@ -1249,6 +1249,10 @@ fn readIndirect(c: *Client) Reader.Error!usize {
         .handshake => {
             var ct_i: usize = 0;
             while (true) {
+                // The 4-byte handshake header must be fully present before it is
+                // read; a malicious peer can otherwise send a short inner-handshake
+                // fragment to force an out-of-bounds read.
+                if (ct_i + 4 > cleartext.len) return failRead(c, error.TlsDecodeError);
                 const handshake_type: tls.HandshakeType = @enumFromInt(cleartext[ct_i]);
                 ct_i += 1;
                 const handshake_len = mem.readInt(u24, cleartext[ct_i..][0..3], .big);
@@ -1261,6 +1265,8 @@ fn readIndirect(c: *Client) Reader.Error!usize {
                         // This client implementation ignores new session tickets.
                     },
                     .key_update => {
+                        // KeyUpdate carries exactly one byte (the request type).
+                        if (handshake.len < 1) return failRead(c, error.TlsDecodeError);
                         switch (c.application_cipher) {
                             inline else => |*p| {
                                 const pv = &p.tls_1_3;

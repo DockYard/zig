@@ -1,0 +1,1335 @@
+//! Pure-Zig TLS 1.3 server handshake and record layer.
+//!
+//! This is the server-side counterpart to `std.crypto.tls.Client`. It performs
+//! a TLS 1.3-only handshake (no TLS 1.2 fallback, no renegotiation): it reads a
+//! ClientHello, selects a cipher suite / key-exchange group / signature scheme,
+//! answers with ServerHello + EncryptedExtensions + Certificate +
+//! CertificateVerify + Finished, then reads and verifies the client's Finished.
+//!
+//! The key schedule, transcript hashing, Finished MAC, AEAD record protection
+//! and ECDHE primitives are the exact same role-independent building blocks used
+//! by `Client.zig` (defined in `tls.zig`). The record layer mirrors the client's
+//! but with the roles swapped: outgoing records are protected with the server
+//! traffic keys, incoming records with the client traffic keys.
+//!
+//! Server certificate authentication in this phase covers ECDSA (P-256, P-384)
+//! and Ed25519. RSA server certificates are a later phase.
+
+const builtin = @import("builtin");
+const native_endian = builtin.cpu.arch.endian();
+
+const std = @import("../../std.zig");
+const tls = std.crypto.tls;
+const Server = @This();
+const mem = std.mem;
+const crypto = std.crypto;
+const assert = std.debug.assert;
+const Certificate = std.crypto.Certificate;
+const Reader = std.Io.Reader;
+const Writer = std.Io.Writer;
+
+const max_ciphertext_len = tls.max_ciphertext_len;
+const hmacExpandLabel = tls.hmacExpandLabel;
+const hkdfExpandLabel = tls.hkdfExpandLabel;
+const int = tls.int;
+const array = tls.array;
+
+pub const PrivateKey = @import("PrivateKey.zig");
+
+/// The encrypted stream from the client to the server. Bytes are pulled from
+/// here via `reader`. Asserted to have capacity at least `min_buffer_len`.
+input: *Reader,
+/// Decrypted stream from the client to the server.
+reader: Reader,
+
+/// The encrypted stream from the server to the client. Bytes are pushed here
+/// via `writer`. Asserted to have capacity at least `min_buffer_len`.
+output: *Writer,
+/// The plaintext stream from the server to the client.
+writer: Writer,
+
+/// Populated when `error.TlsAlert` is returned.
+alert: ?tls.Alert = null,
+read_err: ?ReadError = null,
+tls_version: tls.ProtocolVersion,
+read_seq: u64,
+write_seq: u64,
+/// When this is true, the stream may still not be at the end because there
+/// may be data in the input buffer.
+received_close_notify: bool,
+allow_truncation_attacks: bool = false,
+application_cipher: tls.ApplicationCipher,
+
+/// The `Reader`/`Writer` supplied to `init` require a buffer capacity at least
+/// this amount.
+pub const min_buffer_len = tls.max_ciphertext_record_len;
+
+pub const ReadError = error{
+    TlsAlert,
+    TlsBadLength,
+    TlsBadRecordMac,
+    TlsConnectionTruncated,
+    TlsDecodeError,
+    TlsRecordOverflow,
+    TlsUnexpectedMessage,
+    TlsIllegalParameter,
+    TlsSequenceOverflow,
+};
+
+pub const Options = struct {
+    /// The server certificate chain, leaf first, each a DER-encoded X.509
+    /// certificate. Only the leaf is used for authentication in this phase.
+    cert_chain: []const Certificate,
+    /// The private key corresponding to the leaf certificate.
+    private_key: PrivateKey,
+    /// Application protocols offered by the server, in preference order. Parsed
+    /// but selection is minimal in this phase.
+    alpn_protocols: []const []const u8 = &.{},
+    write_buffer: []u8,
+    read_buffer: []u8,
+    /// Cryptographically secure random bytes. The pointer is not captured; data
+    /// is only read during `init`.
+    entropy: *const [entropy_len]u8,
+    /// Current time according to the wall clock / calendar.
+    realtime_now: std.Io.Timestamp,
+    /// Populated when `error.TlsAlert` is returned from `init`.
+    alert: ?*tls.Alert = null,
+
+    /// 32 bytes of server random, then 176 bytes of ephemeral key-exchange
+    /// seed (sized as in `Client.KeyShare`), then 32 bytes for ML-KEM
+    /// encapsulation.
+    pub const entropy_len = 32 + 176 + 32;
+};
+
+pub const InitError = error{
+    InsufficientEntropy,
+    /// The certificate/key configuration is unusable (empty chain, unparsable
+    /// certificate, unsupported key type, or key/certificate mismatch).
+    TlsConfigInvalid,
+    /// The alert description will be stored in `alert`.
+    TlsAlert,
+    TlsUnexpectedMessage,
+    TlsIllegalParameter,
+    TlsProtocolVersion,
+    TlsDecodeError,
+    TlsRecordOverflow,
+    TlsBadRecordMac,
+    TlsDecryptError,
+    TlsConnectionTruncated,
+    /// No mutually-supported cipher suite, key-exchange group, or signature
+    /// scheme.
+    TlsHandshakeFailure,
+    /// Signing the CertificateVerify message failed.
+    TlsSignatureFailed,
+    CertificateFieldHasInvalidLength,
+    CertificateFieldHasWrongDataType,
+    CertificateHasUnrecognizedObjectId,
+    CertificateHasInvalidBitString,
+    UnsupportedCertificateVersion,
+    CertificateTimeInvalid,
+} || std.Io.Writer.Error || std.Io.Reader.ShortError || std.Io.Cancelable;
+
+/// The server's cipher-suite preference order (TLS 1.3 AEAD suites only).
+const cipher_preference = [_]tls.CipherSuite{
+    .AES_128_GCM_SHA256,
+    .AES_256_GCM_SHA384,
+    .CHACHA20_POLY1305_SHA256,
+    .AEGIS_128L_SHA256,
+    .AEGIS_256_SHA512,
+};
+
+/// The server's key-exchange group preference order.
+const group_preference = [_]tls.NamedGroup{
+    .x25519,
+    .secp256r1,
+    .secp384r1,
+    .x25519_ml_kem768,
+};
+
+/// Performs a TLS 1.3 server handshake and establishes a session.
+///
+/// `input` and `output` are asserted to have buffer capacity at least
+/// `min_buffer_len`.
+pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server {
+    assert(input.buffer.len >= min_buffer_len);
+    assert(output.buffer.len >= min_buffer_len);
+
+    const server_random = options.entropy[0..32];
+    var key_share = ServerKeyShare.init(options.entropy[32..208]) catch
+        return error.InsufficientEntropy;
+    const ml_kem_encaps_seed = options.entropy[208..240];
+
+    // Validate the certificate/key configuration up front.
+    if (options.cert_chain.len == 0) return error.TlsConfigInvalid;
+    const leaf_parsed = options.cert_chain[0].parse() catch return error.TlsConfigInvalid;
+    const cert_scheme = certScheme(leaf_parsed) orelse return error.TlsConfigInvalid;
+    if (cert_scheme != options.private_key.scheme) return error.TlsConfigInvalid;
+    {
+        var pk_pub_buf: [PrivateKey.max_public_key_len]u8 = undefined;
+        const pk_pub = options.private_key.publicKeyBytes(&pk_pub_buf);
+        if (!mem.eql(u8, pk_pub, leaf_parsed.pubKey())) return error.TlsConfigInvalid;
+    }
+
+    // Read and parse the first ClientHello.
+    var ch1_buf: [tls.max_ciphertext_record_len]u8 = undefined;
+    const ch1 = readClientHello(input, &ch1_buf) catch |err| return fatalCleartext(output, options, err);
+    const hello1 = parseClientHello(ch1) catch |err| return fatalCleartext(output, options, err);
+
+    if (!hello1.has_tls_1_3) return fatalCleartextAlert(output, options, .protocol_version, error.TlsProtocolVersion);
+
+    const selected_cipher = selectCipher(hello1) orelse
+        return fatalCleartextAlert(output, options, .handshake_failure, error.TlsHandshakeFailure);
+    if (!hello1.acceptsScheme(cert_scheme))
+        return fatalCleartextAlert(output, options, .handshake_failure, error.TlsHandshakeFailure);
+
+    switch (selected_cipher) {
+        inline .AES_128_GCM_SHA256,
+        .AES_256_GCM_SHA384,
+        .CHACHA20_POLY1305_SHA256,
+        .AEGIS_128L_SHA256,
+        .AEGIS_256_SHA512,
+        => |cs| {
+            const with = comptime cs.with();
+            var handshake_cipher = @unionInit(tls.HandshakeCipher, @tagName(with), .{
+                .transcript_hash = .init(.{}),
+                .version = undefined,
+            });
+            const p = &@field(handshake_cipher, @tagName(with));
+            const P = @TypeOf(p.*).A;
+
+            // Capture the client's legacy_session_id to echo it.
+            var session_id_buf: [32]u8 = undefined;
+            const session_id_len = hello1.legacy_session_id.len;
+            @memcpy(session_id_buf[0..session_id_len], hello1.legacy_session_id);
+
+            // Select a key-exchange group. If the client offered no key_share
+            // for a supported group, send a HelloRetryRequest for a group it
+            // does support, then read a second ClientHello.
+            var selected_group: tls.NamedGroup = undefined;
+            var client_key_exchange_buf: [ServerKeyShare.max_client_ke_len]u8 = undefined;
+            var client_key_exchange_len: usize = undefined;
+
+            if (selectGroupWithKeyShare(hello1)) |group_and_key| {
+                selected_group = group_and_key.group;
+                // The key-exchange length is an attacker-controlled u16 that is
+                // only bounds-checked against the ClientHello, not the fixed
+                // destination buffer. Reject anything larger than the largest
+                // legitimate key share before copying (respond() then does the
+                // exact per-group length validation).
+                if (group_and_key.key.len > client_key_exchange_buf.len)
+                    return fatalCleartextAlert(output, options, .illegal_parameter, error.TlsIllegalParameter);
+                client_key_exchange_len = group_and_key.key.len;
+                @memcpy(client_key_exchange_buf[0..client_key_exchange_len], group_and_key.key);
+                p.transcript_hash.update(ch1);
+            } else {
+                const hrr_group = selectGroupForRetry(hello1) orelse
+                    return fatalCleartextAlert(output, options, .handshake_failure, error.TlsHandshakeFailure);
+
+                // Replace ClientHello1 in the transcript with the synthetic
+                // "message_hash" handshake message (RFC 8446 4.4.1).
+                var ch1_hash: [P.Hash.digest_length]u8 = undefined;
+                var h1 = P.Hash.init(.{});
+                h1.update(ch1);
+                h1.final(&ch1_hash);
+                p.transcript_hash.update(&[_]u8{ @intFromEnum(tls.HandshakeType.message_hash), 0, 0, P.Hash.digest_length });
+                p.transcript_hash.update(&ch1_hash);
+
+                // Build and send the HelloRetryRequest.
+                var hrr_buf: [128]u8 = undefined;
+                const hrr = buildServerHello(&hrr_buf, .{
+                    .random = &tls.hello_retry_request_sequence,
+                    .session_id = session_id_buf[0..session_id_len],
+                    .cipher_suite = selected_cipher,
+                    .key_share = .{ .retry = hrr_group },
+                });
+                p.transcript_hash.update(hrr);
+                writeCleartextRecord(output, .handshake, hrr) catch |err| return err;
+                output.flush() catch |err| return err;
+
+                // Read the second ClientHello.
+                var ch2_buf: [tls.max_ciphertext_record_len]u8 = undefined;
+                const ch2 = readClientHello(input, &ch2_buf) catch |err|
+                    return fatalCleartext(output, options, err);
+                const hello2 = parseClientHello(ch2) catch |err|
+                    return fatalCleartext(output, options, err);
+                if (!hello2.has_tls_1_3) return fatalCleartextAlert(output, options, .protocol_version, error.TlsProtocolVersion);
+                if (selectCipher(hello2) != selected_cipher)
+                    return fatalCleartextAlert(output, options, .illegal_parameter, error.TlsIllegalParameter);
+
+                const ks2 = hello2.keyShareFor(hrr_group) orelse
+                    return fatalCleartextAlert(output, options, .illegal_parameter, error.TlsIllegalParameter);
+                if (ks2.len > client_key_exchange_buf.len)
+                    return fatalCleartextAlert(output, options, .illegal_parameter, error.TlsIllegalParameter);
+                selected_group = hrr_group;
+                client_key_exchange_len = ks2.len;
+                @memcpy(client_key_exchange_buf[0..client_key_exchange_len], ks2);
+                p.transcript_hash.update(ch2);
+            }
+
+            const client_key_exchange = client_key_exchange_buf[0..client_key_exchange_len];
+
+            // Perform the server side of the key exchange.
+            var server_key_share_buf: [ServerKeyShare.max_server_ke_len]u8 = undefined;
+            const exchange = key_share.respond(
+                selected_group,
+                client_key_exchange,
+                ml_kem_encaps_seed,
+                &server_key_share_buf,
+            ) catch return fatalCleartextAlert(output, options, .illegal_parameter, error.TlsIllegalParameter);
+            const shared_secret = exchange.shared_buf[0..exchange.shared_len];
+            const server_key_exchange = server_key_share_buf[0..exchange.server_ke_len];
+
+            // Build and send the ServerHello.
+            var sh_buf: [tls.max_ciphertext_record_len]u8 = undefined;
+            const sh = buildServerHello(&sh_buf, .{
+                .random = server_random,
+                .session_id = session_id_buf[0..session_id_len],
+                .cipher_suite = selected_cipher,
+                .key_share = .{ .share = .{ .group = selected_group, .key = server_key_exchange } },
+            });
+            p.transcript_hash.update(sh);
+            writeCleartextRecord(output, .handshake, sh) catch |err| return err;
+
+            // Middlebox-compatibility ChangeCipherSpec.
+            writeCleartextRecord(output, .change_cipher_spec, &.{@intFromEnum(tls.ChangeCipherSpecType.change_cipher_spec)}) catch |err| return err;
+            output.flush() catch |err| return err;
+
+            // Derive handshake secrets (identical schedule to the client).
+            const hello_hash = p.transcript_hash.peek();
+            const zeroes = [1]u8{0} ** P.Hash.digest_length;
+            const early_secret = P.Hkdf.extract(&[1]u8{0}, &zeroes);
+            const empty_hash = tls.emptyHash(P.Hash);
+            p.version = .{ .tls_1_3 = undefined };
+            const pv = &p.version.tls_1_3;
+            const hs_derived_secret = hkdfExpandLabel(P.Hkdf, early_secret, "derived", &empty_hash, P.Hash.digest_length);
+            pv.handshake_secret = P.Hkdf.extract(&hs_derived_secret, shared_secret);
+            const ap_derived_secret = hkdfExpandLabel(P.Hkdf, pv.handshake_secret, "derived", &empty_hash, P.Hash.digest_length);
+            pv.master_secret = P.Hkdf.extract(&ap_derived_secret, &zeroes);
+            const client_hs_secret = hkdfExpandLabel(P.Hkdf, pv.handshake_secret, "c hs traffic", &hello_hash, P.Hash.digest_length);
+            const server_hs_secret = hkdfExpandLabel(P.Hkdf, pv.handshake_secret, "s hs traffic", &hello_hash, P.Hash.digest_length);
+            pv.client_finished_key = hkdfExpandLabel(P.Hkdf, client_hs_secret, "finished", "", P.Hmac.key_length);
+            pv.server_finished_key = hkdfExpandLabel(P.Hkdf, server_hs_secret, "finished", "", P.Hmac.key_length);
+            pv.client_handshake_key = hkdfExpandLabel(P.Hkdf, client_hs_secret, "key", "", P.AEAD.key_length);
+            pv.server_handshake_key = hkdfExpandLabel(P.Hkdf, server_hs_secret, "key", "", P.AEAD.key_length);
+            pv.client_handshake_iv = hkdfExpandLabel(P.Hkdf, client_hs_secret, "iv", "", P.AEAD.nonce_length);
+            pv.server_handshake_iv = hkdfExpandLabel(P.Hkdf, server_hs_secret, "iv", "", P.AEAD.nonce_length);
+
+            // Build the encrypted server flight: EncryptedExtensions,
+            // Certificate, CertificateVerify, Finished. The transcript is
+            // updated as each message is appended. The buffer is sized to hold
+            // realistic certificate chains; `sendEncryptedFlight` splits the
+            // result across as many records as necessary.
+            var flight_buf: [64 * 1024]u8 = undefined;
+            if (certChainByteLen(options.cert_chain)) |total| {
+                if (total + 512 > flight_buf.len) return error.TlsConfigInvalid;
+            } else return error.TlsConfigInvalid;
+            var flight: Appender = .{ .buf = &flight_buf };
+
+            // EncryptedExtensions (empty).
+            {
+                const start = flight.len;
+                flight.u8v(@intFromEnum(tls.HandshakeType.encrypted_extensions));
+                flight.u24v(2);
+                flight.u16v(0);
+                p.transcript_hash.update(flight.buf[start..flight.len]);
+            }
+
+            // Certificate.
+            {
+                const start = flight.len;
+                flight.u8v(@intFromEnum(tls.HandshakeType.certificate));
+                const len_at = flight.len;
+                flight.u24v(0); // placeholder
+                const body_start = flight.len;
+                flight.u8v(0); // certificate_request_context (empty)
+                const list_len_at = flight.len;
+                flight.u24v(0); // certificate_list length placeholder
+                const list_start = flight.len;
+                for (options.cert_chain) |cert| {
+                    if (cert.buffer.len < cert.index) return error.TlsConfigInvalid;
+                    const der_cert = cert.buffer[cert.index..];
+                    flight.u24v(@intCast(der_cert.len));
+                    flight.bytes(der_cert);
+                    flight.u16v(0); // per-certificate extensions (empty)
+                }
+                writeU24At(flight.buf, list_len_at, @intCast(flight.len - list_start));
+                writeU24At(flight.buf, len_at, @intCast(flight.len - body_start));
+                p.transcript_hash.update(flight.buf[start..flight.len]);
+            }
+
+            // CertificateVerify. Sign over the transcript up to this point.
+            {
+                const th = p.transcript_hash.peek();
+                var sign_input_buf: [64 + 34 + P.Hash.digest_length]u8 = undefined;
+                var si: Appender = .{ .buf = &sign_input_buf };
+                si.bytes(" " ** 64);
+                si.bytes("TLS 1.3, server CertificateVerify\x00");
+                si.bytes(&th);
+                var sig_buf: [PrivateKey.max_signature_len]u8 = undefined;
+                const sig = options.private_key.sign(si.buf[0..si.len], &sig_buf) catch
+                    return error.TlsSignatureFailed;
+
+                const start = flight.len;
+                flight.u8v(@intFromEnum(tls.HandshakeType.certificate_verify));
+                const len_at = flight.len;
+                flight.u24v(0); // placeholder
+                const body_start = flight.len;
+                flight.u16v(@intFromEnum(cert_scheme));
+                flight.u16v(@intCast(sig.len));
+                flight.bytes(sig);
+                writeU24At(flight.buf, len_at, @intCast(flight.len - body_start));
+                p.transcript_hash.update(flight.buf[start..flight.len]);
+            }
+
+            // Finished.
+            {
+                const th = p.transcript_hash.peek();
+                const verify_data = tls.hmac(P.Hmac, &th, pv.server_finished_key);
+                const start = flight.len;
+                flight.u8v(@intFromEnum(tls.HandshakeType.finished));
+                flight.u24v(verify_data.len);
+                flight.bytes(&verify_data);
+                p.transcript_hash.update(flight.buf[start..flight.len]);
+            }
+
+            // Encrypt and send the flight.
+            var write_seq: u64 = 0;
+            sendEncryptedFlight(P, output, pv.server_handshake_key, pv.server_handshake_iv, &write_seq, flight.buf[0..flight.len], .handshake) catch |err| return err;
+            output.flush() catch |err| return err;
+
+            // Handshake transcript hash through the server Finished; used both
+            // for application secrets and the expected client Finished.
+            const handshake_hash = p.transcript_hash.finalResult();
+            const expected_client_verify = tls.hmac(P.Hmac, &handshake_hash, pv.client_finished_key);
+
+            // Derive application secrets (identical schedule to the client).
+            const client_ap_secret = hkdfExpandLabel(P.Hkdf, pv.master_secret, "c ap traffic", &handshake_hash, P.Hash.digest_length);
+            const server_ap_secret = hkdfExpandLabel(P.Hkdf, pv.master_secret, "s ap traffic", &handshake_hash, P.Hash.digest_length);
+            const application_cipher = @unionInit(tls.ApplicationCipher, @tagName(with), .{ .tls_1_3 = .{
+                .client_secret = client_ap_secret,
+                .server_secret = server_ap_secret,
+                .client_key = hkdfExpandLabel(P.Hkdf, client_ap_secret, "key", "", P.AEAD.key_length),
+                .server_key = hkdfExpandLabel(P.Hkdf, server_ap_secret, "key", "", P.AEAD.key_length),
+                .client_iv = hkdfExpandLabel(P.Hkdf, client_ap_secret, "iv", "", P.AEAD.nonce_length),
+                .server_iv = hkdfExpandLabel(P.Hkdf, server_ap_secret, "iv", "", P.AEAD.nonce_length),
+            } });
+
+            // Read and verify the client's Finished (protected with the client
+            // handshake keys), tolerating a leading ChangeCipherSpec.
+            var read_seq: u64 = 0;
+            readVerifyClientFinished(P, input, pv.client_handshake_key, pv.client_handshake_iv, &read_seq, expected_client_verify) catch |err| {
+                // Best-effort encrypted alert.
+                sendEncryptedAlert(P, output, pv.server_handshake_key, pv.server_handshake_iv, write_seq, .decrypt_error) catch {};
+                if (err == error.TlsDecryptError) {
+                    if (options.alert) |a| a.* = .{ .level = .fatal, .description = .decrypt_error };
+                }
+                return err;
+            };
+
+            return .{
+                .input = input,
+                .reader = .{
+                    .buffer = options.read_buffer,
+                    .vtable = &.{ .stream = stream, .readVec = readVec },
+                    .seek = 0,
+                    .end = 0,
+                },
+                .output = output,
+                .writer = .{
+                    .buffer = options.write_buffer,
+                    .vtable = &.{ .drain = drain, .flush = flush },
+                },
+                .tls_version = .tls_1_3,
+                .read_seq = 0,
+                .write_seq = 0,
+                .received_close_notify = false,
+                .allow_truncation_attacks = false,
+                .application_cipher = application_cipher,
+            };
+        },
+        else => unreachable,
+    }
+}
+
+/// Total bytes the certificate chain contributes to the Certificate message
+/// (each entry: 3-byte length + DER + 2-byte extensions), or null if a
+/// certificate is malformed.
+fn certChainByteLen(cert_chain: []const Certificate) ?usize {
+    var total: usize = 0;
+    for (cert_chain) |cert| {
+        if (cert.buffer.len < cert.index) return null;
+        total += (cert.buffer.len - cert.index) + 3 + 2;
+    }
+    return total;
+}
+
+fn certScheme(parsed: Certificate.Parsed) ?tls.SignatureScheme {
+    return switch (parsed.pub_key_algo) {
+        .X9_62_id_ecPublicKey => |curve| switch (curve) {
+            .X9_62_prime256v1 => .ecdsa_secp256r1_sha256,
+            .secp384r1 => .ecdsa_secp384r1_sha384,
+            .secp521r1 => null,
+        },
+        .curveEd25519 => .ed25519,
+        .rsaEncryption, .rsassa_pss => null,
+    };
+}
+
+fn selectCipher(hello: ClientHello) ?tls.CipherSuite {
+    for (cipher_preference) |candidate| {
+        if (hello.hasCipher(candidate)) return candidate;
+    }
+    return null;
+}
+
+const GroupAndKey = struct { group: tls.NamedGroup, key: []const u8 };
+
+fn selectGroupWithKeyShare(hello: ClientHello) ?GroupAndKey {
+    for (group_preference) |group| {
+        if (hello.keyShareFor(group)) |key| return .{ .group = group, .key = key };
+    }
+    return null;
+}
+
+fn selectGroupForRetry(hello: ClientHello) ?tls.NamedGroup {
+    for (group_preference) |group| {
+        if (hello.supportsGroup(group)) return group;
+    }
+    return null;
+}
+
+// === ClientHello parsing =================================================
+
+/// A parsed ClientHello. Slice fields point into the caller-provided buffer and
+/// remain valid until the next read from `input`.
+const ClientHello = struct {
+    legacy_session_id: []const u8,
+    cipher_suites: []const u8, // raw u16 big-endian list
+    supported_groups: []const u8, // raw u16 list, or empty
+    signature_algorithms: []const u8, // raw u16 list, or empty
+    key_share: []const u8, // raw KeyShareEntry list (group u16, len u16, key), or empty
+    has_tls_1_3: bool,
+    server_name: []const u8, // SNI host, or empty
+    alpn: []const u8, // raw ALPN ProtocolNameList, or empty
+
+    fn hasCipher(hello: ClientHello, suite: tls.CipherSuite) bool {
+        var i: usize = 0;
+        while (i + 2 <= hello.cipher_suites.len) : (i += 2) {
+            if (mem.readInt(u16, hello.cipher_suites[i..][0..2], .big) == @intFromEnum(suite)) return true;
+        }
+        return false;
+    }
+
+    fn supportsGroup(hello: ClientHello, group: tls.NamedGroup) bool {
+        var i: usize = 0;
+        while (i + 2 <= hello.supported_groups.len) : (i += 2) {
+            if (mem.readInt(u16, hello.supported_groups[i..][0..2], .big) == @intFromEnum(group)) return true;
+        }
+        return false;
+    }
+
+    fn keyShareFor(hello: ClientHello, group: tls.NamedGroup) ?[]const u8 {
+        var i: usize = 0;
+        while (i + 4 <= hello.key_share.len) {
+            const g = mem.readInt(u16, hello.key_share[i..][0..2], .big);
+            const klen = mem.readInt(u16, hello.key_share[i + 2 ..][0..2], .big);
+            i += 4;
+            if (i + klen > hello.key_share.len) return null;
+            if (g == @intFromEnum(group)) return hello.key_share[i..][0..klen];
+            i += klen;
+        }
+        return null;
+    }
+
+    fn acceptsScheme(hello: ClientHello, scheme: tls.SignatureScheme) bool {
+        // An absent signature_algorithms extension is a protocol violation for
+        // TLS 1.3, but be lenient and treat it as "accepts our scheme".
+        if (hello.signature_algorithms.len == 0) return true;
+        var i: usize = 0;
+        while (i + 2 <= hello.signature_algorithms.len) : (i += 2) {
+            if (mem.readInt(u16, hello.signature_algorithms[i..][0..2], .big) == @intFromEnum(scheme)) return true;
+        }
+        return false;
+    }
+};
+
+/// Reads one cleartext handshake record containing a ClientHello and copies the
+/// handshake message (type||length||body) into `out`, returning the slice.
+fn readClientHello(input: *Reader, out: []u8) InitError![]u8 {
+    input.rebase(tls.max_ciphertext_record_len) catch |err| switch (err) {
+        error.EndOfStream => {},
+        error.ReadFailed => |e| return e,
+    };
+    _ = input.peek(tls.record_header_len) catch |err| switch (err) {
+        error.EndOfStream => return error.TlsConnectionTruncated,
+        error.ReadFailed => |e| return e,
+    };
+    const record_ct = input.takeEnumNonexhaustive(tls.ContentType, .big) catch unreachable;
+    input.toss(2); // legacy_record_version
+    const record_len = input.takeInt(u16, .big) catch unreachable;
+    if (record_len > tls.max_ciphertext_len) return error.TlsRecordOverflow;
+    const fragment = input.take(record_len) catch |err| switch (err) {
+        error.EndOfStream => return error.TlsConnectionTruncated,
+        error.ReadFailed => return error.ReadFailed,
+    };
+    if (record_ct != .handshake) return error.TlsUnexpectedMessage;
+
+    var d: tls.Decoder = .fromTheirSlice(fragment);
+    try d.ensure(4);
+    const handshake_type = d.decode(tls.HandshakeType);
+    if (handshake_type != .client_hello) return error.TlsUnexpectedMessage;
+    const handshake_len = d.decode(u24);
+    try d.ensure(handshake_len);
+    const total = 4 + handshake_len;
+    if (total > out.len) return error.TlsRecordOverflow;
+    @memcpy(out[0..total], fragment[0..total]);
+    return out[0..total];
+}
+
+fn parseClientHello(msg: []const u8) InitError!ClientHello {
+    var d: tls.Decoder = .fromTheirSlice(@constCast(msg));
+    try d.ensure(4);
+    _ = d.decode(tls.HandshakeType); // client_hello (already checked)
+    const body_len = d.decode(u24);
+    var hs = try d.sub(body_len);
+
+    var hello: ClientHello = .{
+        .legacy_session_id = &.{},
+        .cipher_suites = &.{},
+        .supported_groups = &.{},
+        .signature_algorithms = &.{},
+        .key_share = &.{},
+        .has_tls_1_3 = false,
+        .server_name = &.{},
+        .alpn = &.{},
+    };
+
+    try hs.ensure(2 + 32 + 1);
+    _ = hs.decode(u16); // legacy_version
+    hs.skip(32); // random
+    const session_id_len = hs.decode(u8);
+    if (session_id_len > 32) return error.TlsIllegalParameter;
+    try hs.ensure(session_id_len);
+    hello.legacy_session_id = hs.slice(session_id_len);
+
+    try hs.ensure(2);
+    const cs_len = hs.decode(u16);
+    if (cs_len % 2 != 0) return error.TlsDecodeError;
+    try hs.ensure(cs_len);
+    hello.cipher_suites = hs.slice(cs_len);
+
+    try hs.ensure(1);
+    const comp_len = hs.decode(u8);
+    try hs.ensure(comp_len);
+    hs.skip(comp_len);
+
+    if (hs.eof()) return hello; // no extensions
+
+    try hs.ensure(2);
+    const ext_total = hs.decode(u16);
+    var exts = try hs.sub(ext_total);
+    while (!exts.eof()) {
+        try exts.ensure(4);
+        const et = exts.decode(tls.ExtensionType);
+        const elen = exts.decode(u16);
+        var ext = try exts.sub(elen);
+        switch (et) {
+            .supported_versions => {
+                try ext.ensure(1);
+                const list_len = ext.decode(u8);
+                if (list_len % 2 != 0) return error.TlsDecodeError;
+                try ext.ensure(list_len);
+                var i: usize = 0;
+                while (i < list_len) : (i += 2) {
+                    if (ext.decode(u16) == @intFromEnum(tls.ProtocolVersion.tls_1_3)) hello.has_tls_1_3 = true;
+                }
+            },
+            .supported_groups => {
+                try ext.ensure(2);
+                const list_len = ext.decode(u16);
+                if (list_len % 2 != 0) return error.TlsDecodeError;
+                try ext.ensure(list_len);
+                hello.supported_groups = ext.slice(list_len);
+            },
+            .signature_algorithms => {
+                try ext.ensure(2);
+                const list_len = ext.decode(u16);
+                if (list_len % 2 != 0) return error.TlsDecodeError;
+                try ext.ensure(list_len);
+                hello.signature_algorithms = ext.slice(list_len);
+            },
+            .key_share => {
+                try ext.ensure(2);
+                const list_len = ext.decode(u16);
+                try ext.ensure(list_len);
+                hello.key_share = ext.slice(list_len);
+            },
+            .server_name => {
+                // ServerNameList: u16 len, then name_type(1)=host_name, u16 len, host.
+                if (ext.eof()) continue;
+                ext.ensure(2) catch continue;
+                const sn_list_len = ext.decode(u16);
+                var sn = ext.sub(sn_list_len) catch continue;
+                if (sn.eof()) continue;
+                sn.ensure(3) catch continue;
+                const name_type = sn.decode(u8);
+                const name_len = sn.decode(u16);
+                sn.ensure(name_len) catch continue;
+                if (name_type == 0) hello.server_name = sn.slice(name_len);
+            },
+            .application_layer_protocol_negotiation => {
+                try ext.ensure(2);
+                const list_len = ext.decode(u16);
+                try ext.ensure(list_len);
+                hello.alpn = ext.slice(list_len);
+            },
+            else => {},
+        }
+    }
+    return hello;
+}
+
+// === ServerHello construction ============================================
+
+const ServerHelloParams = struct {
+    random: *const [32]u8,
+    session_id: []const u8,
+    cipher_suite: tls.CipherSuite,
+    key_share: union(enum) {
+        share: struct { group: tls.NamedGroup, key: []const u8 },
+        retry: tls.NamedGroup,
+    },
+};
+
+fn buildServerHello(buf: []u8, params: ServerHelloParams) []u8 {
+    var a: Appender = .{ .buf = buf };
+    a.u8v(@intFromEnum(tls.HandshakeType.server_hello));
+    const len_at = a.len;
+    a.u24v(0); // placeholder
+    const body_start = a.len;
+
+    a.u16v(@intFromEnum(tls.ProtocolVersion.tls_1_2)); // legacy_version
+    a.bytes(params.random);
+    a.u8v(@intCast(params.session_id.len));
+    a.bytes(params.session_id);
+    a.u16v(@intFromEnum(params.cipher_suite));
+    a.u8v(@intFromEnum(tls.CompressionMethod.null)); // legacy_compression_method
+
+    const ext_len_at = a.len;
+    a.u16v(0); // extensions length placeholder
+    const ext_start = a.len;
+
+    // supported_versions
+    a.u16v(@intFromEnum(tls.ExtensionType.supported_versions));
+    a.u16v(2);
+    a.u16v(@intFromEnum(tls.ProtocolVersion.tls_1_3));
+
+    // key_share
+    a.u16v(@intFromEnum(tls.ExtensionType.key_share));
+    switch (params.key_share) {
+        .share => |s| {
+            a.u16v(@intCast(2 + 2 + s.key.len));
+            a.u16v(@intFromEnum(s.group));
+            a.u16v(@intCast(s.key.len));
+            a.bytes(s.key);
+        },
+        .retry => |group| {
+            a.u16v(2);
+            a.u16v(@intFromEnum(group));
+        },
+    }
+
+    writeU16At(a.buf, ext_len_at, @intCast(a.len - ext_start));
+    writeU24At(a.buf, len_at, @intCast(a.len - body_start));
+    return a.buf[0..a.len];
+}
+
+// === Record layer (handshake flight) =====================================
+
+fn sendEncryptedFlight(
+    comptime P: type,
+    output: *Writer,
+    key: [P.AEAD.key_length]u8,
+    iv: [P.AEAD.nonce_length]u8,
+    write_seq: *u64,
+    cleartext: []const u8,
+    inner_ct: tls.ContentType,
+) Writer.Error!void {
+    var i: usize = 0;
+    // Send at least one record even for an empty payload.
+    while (true) {
+        const chunk_len = @min(cleartext.len - i, tls.max_ciphertext_inner_record_len - 1);
+        var record_buf: [tls.max_ciphertext_record_len]u8 = undefined;
+        var pt_buf: [tls.max_ciphertext_inner_record_len]u8 = undefined;
+        @memcpy(pt_buf[0..chunk_len], cleartext[i..][0..chunk_len]);
+        pt_buf[chunk_len] = @intFromEnum(inner_ct);
+        const pt = pt_buf[0 .. chunk_len + 1];
+
+        const total_len: u16 = @intCast(pt.len + P.AEAD.tag_length);
+        record_buf[0] = @intFromEnum(tls.ContentType.application_data);
+        mem.writeInt(u16, record_buf[1..3], @intFromEnum(tls.ProtocolVersion.tls_1_2), .big);
+        mem.writeInt(u16, record_buf[3..5], total_len, .big);
+        const ad = record_buf[0..tls.record_header_len];
+        const ciphertext = record_buf[tls.record_header_len..][0..pt.len];
+        const auth_tag = record_buf[tls.record_header_len + pt.len ..][0..P.AEAD.tag_length];
+        const nonce = xorIvSeq(P, iv, write_seq.*);
+        P.AEAD.encrypt(ciphertext, auth_tag, pt, ad, nonce, key);
+        write_seq.* += 1;
+        try output.writeAll(record_buf[0 .. tls.record_header_len + pt.len + P.AEAD.tag_length]);
+
+        i += chunk_len;
+        if (i >= cleartext.len) break;
+    }
+}
+
+fn sendEncryptedAlert(
+    comptime P: type,
+    output: *Writer,
+    key: [P.AEAD.key_length]u8,
+    iv: [P.AEAD.nonce_length]u8,
+    write_seq: u64,
+    desc: tls.Alert.Description,
+) Writer.Error!void {
+    var seq = write_seq;
+    const alert = [_]u8{ @intFromEnum(tls.Alert.Level.fatal), @intFromEnum(desc) };
+    try sendEncryptedFlight(P, output, key, iv, &seq, &alert, .alert);
+    try output.flush();
+}
+
+fn readVerifyClientFinished(
+    comptime P: type,
+    input: *Reader,
+    key: [P.AEAD.key_length]u8,
+    iv: [P.AEAD.nonce_length]u8,
+    read_seq: *u64,
+    expected_verify_data: [P.Hmac.mac_length]u8,
+) InitError!void {
+    while (true) {
+        input.rebase(tls.max_ciphertext_record_len) catch |err| switch (err) {
+            error.EndOfStream => {},
+            error.ReadFailed => |e| return e,
+        };
+        const header = input.peek(tls.record_header_len) catch |err| switch (err) {
+            error.EndOfStream => return error.TlsConnectionTruncated,
+            error.ReadFailed => |e| return e,
+        };
+        const record_ct: tls.ContentType = @enumFromInt(header[0]);
+        const record_len = mem.readInt(u16, header[3..5], .big);
+        if (record_len > tls.max_ciphertext_len) return error.TlsRecordOverflow;
+
+        const ad = (input.takeArray(tls.record_header_len) catch unreachable).*;
+        const fragment = input.take(record_len) catch |err| switch (err) {
+            error.EndOfStream => return error.TlsConnectionTruncated,
+            error.ReadFailed => return error.ReadFailed,
+        };
+
+        switch (record_ct) {
+            .change_cipher_spec => continue, // middlebox compatibility
+            .application_data => {},
+            .alert => return error.TlsUnexpectedMessage,
+            else => return error.TlsUnexpectedMessage,
+        }
+
+        if (record_len < P.AEAD.tag_length) return error.TlsRecordOverflow;
+        const ct_len = record_len - P.AEAD.tag_length;
+        const ciphertext = fragment[0..ct_len];
+        const auth_tag = fragment[ct_len..][0..P.AEAD.tag_length].*;
+        const nonce = xorIvSeq(P, iv, read_seq.*);
+        var pt_buf: [tls.max_ciphertext_inner_record_len]u8 = undefined;
+        if (ct_len > pt_buf.len) return error.TlsRecordOverflow;
+        const cleartext = pt_buf[0..ct_len];
+        P.AEAD.decrypt(cleartext, ciphertext, auth_tag, &ad, nonce, key) catch
+            return error.TlsBadRecordMac;
+        read_seq.* += 1;
+
+        const trimmed = mem.trimEnd(u8, cleartext, "\x00");
+        if (trimmed.len == 0) return error.TlsUnexpectedMessage;
+        const inner_ct: tls.ContentType = @enumFromInt(trimmed[trimmed.len - 1]);
+        const body = trimmed[0 .. trimmed.len - 1];
+        if (inner_ct != .handshake) return error.TlsUnexpectedMessage;
+
+        // Parse the Finished handshake message.
+        if (body.len < 4) return error.TlsDecodeError;
+        if (@as(tls.HandshakeType, @enumFromInt(body[0])) != .finished) return error.TlsUnexpectedMessage;
+        const verify_len = mem.readInt(u24, body[1..4], .big);
+        if (4 + verify_len != body.len) return error.TlsDecodeError;
+        if (verify_len != P.Hmac.mac_length) return error.TlsDecryptError;
+        const received = body[4..][0..P.Hmac.mac_length].*;
+        if (!crypto.timing_safe.eql([P.Hmac.mac_length]u8, expected_verify_data, received))
+            return error.TlsDecryptError;
+        return;
+    }
+}
+
+fn writeCleartextRecord(output: *Writer, ct: tls.ContentType, payload: []const u8) Writer.Error!void {
+    var header: [tls.record_header_len]u8 = undefined;
+    header[0] = @intFromEnum(ct);
+    mem.writeInt(u16, header[1..3], @intFromEnum(tls.ProtocolVersion.tls_1_2), .big);
+    mem.writeInt(u16, header[3..5], @intCast(payload.len), .big);
+    var iovecs: [2][]const u8 = .{ &header, payload };
+    try output.writeVecAll(&iovecs);
+}
+
+fn xorIvSeq(comptime P: type, iv: [P.AEAD.nonce_length]u8, seq: u64) [P.AEAD.nonce_length]u8 {
+    const V = @Vector(P.AEAD.nonce_length, u8);
+    const pad = [1]u8{0} ** (P.AEAD.nonce_length - 8);
+    const operand: V = pad ++ @as([8]u8, @bitCast(big(seq)));
+    return @as(V, iv) ^ operand;
+}
+
+// === Error / alert helpers ===============================================
+
+fn fatalCleartext(output: *Writer, options: Options, err: InitError) InitError {
+    _ = options;
+    const desc: tls.Alert.Description = switch (err) {
+        error.TlsProtocolVersion => .protocol_version,
+        error.TlsUnexpectedMessage => .unexpected_message,
+        error.TlsDecodeError => .decode_error,
+        error.TlsIllegalParameter => .illegal_parameter,
+        error.TlsRecordOverflow => .record_overflow,
+        else => return err, // non-alertable / I/O error
+    };
+    writeCleartextRecord(output, .alert, &.{ @intFromEnum(tls.Alert.Level.fatal), @intFromEnum(desc) }) catch {};
+    output.flush() catch {};
+    return err;
+}
+
+fn fatalCleartextAlert(
+    output: *Writer,
+    options: Options,
+    desc: tls.Alert.Description,
+    err: InitError,
+) InitError {
+    if (options.alert) |a| a.* = .{ .level = .fatal, .description = desc };
+    writeCleartextRecord(output, .alert, &.{ @intFromEnum(tls.Alert.Level.fatal), @intFromEnum(desc) }) catch {};
+    output.flush() catch {};
+    return err;
+}
+
+// === Appender ============================================================
+
+const Appender = struct {
+    buf: []u8,
+    len: usize = 0,
+
+    fn bytes(a: *Appender, b: []const u8) void {
+        @memcpy(a.buf[a.len..][0..b.len], b);
+        a.len += b.len;
+    }
+    fn u8v(a: *Appender, v: u8) void {
+        a.buf[a.len] = v;
+        a.len += 1;
+    }
+    fn u16v(a: *Appender, v: u16) void {
+        mem.writeInt(u16, a.buf[a.len..][0..2], v, .big);
+        a.len += 2;
+    }
+    fn u24v(a: *Appender, v: u24) void {
+        mem.writeInt(u24, a.buf[a.len..][0..3], v, .big);
+        a.len += 3;
+    }
+};
+
+fn writeU16At(buf: []u8, at: usize, v: u16) void {
+    mem.writeInt(u16, buf[at..][0..2], v, .big);
+}
+fn writeU24At(buf: []u8, at: usize, v: u24) void {
+    mem.writeInt(u24, buf[at..][0..3], v, .big);
+}
+
+// === Server key exchange =================================================
+
+const ServerKeyShare = struct {
+    x25519_kp: crypto.dh.X25519.KeyPair,
+    secp256r1_kp: crypto.sign.ecdsa.EcdsaP256Sha256.KeyPair,
+    secp384r1_kp: crypto.sign.ecdsa.EcdsaP384Sha384.KeyPair,
+
+    const ml_kem_ct_len = crypto.kem.ml_kem.MLKem768.ciphertext_length;
+    const ml_kem_pk_len = crypto.kem.ml_kem.MLKem768.PublicKey.encoded_length;
+
+    const max_client_ke_len = @max(
+        crypto.dh.X25519.public_length,
+        crypto.sign.ecdsa.EcdsaP256Sha256.PublicKey.uncompressed_sec1_encoded_length,
+        crypto.sign.ecdsa.EcdsaP384Sha384.PublicKey.uncompressed_sec1_encoded_length,
+        ml_kem_pk_len + crypto.dh.X25519.public_length,
+    );
+    const max_server_ke_len = @max(
+        crypto.dh.X25519.public_length,
+        crypto.sign.ecdsa.EcdsaP256Sha256.PublicKey.uncompressed_sec1_encoded_length,
+        crypto.sign.ecdsa.EcdsaP384Sha384.PublicKey.uncompressed_sec1_encoded_length,
+        ml_kem_ct_len + crypto.dh.X25519.public_length,
+    );
+    const max_shared_len = @max(
+        crypto.dh.X25519.shared_length + crypto.kem.ml_kem.MLKem768.shared_length,
+        crypto.ecc.P256.scalar.encoded_length,
+        crypto.ecc.P384.scalar.encoded_length,
+    );
+
+    /// The result of the server key exchange. `shared_buf`/`shared_len` hold
+    /// the ECDHE shared secret inline (no shared mutable state); the server's
+    /// public key-exchange bytes are written into the caller's `out` buffer and
+    /// referenced by `server_ke_len`.
+    const RespondResult = struct {
+        shared_buf: [max_shared_len]u8,
+        shared_len: usize,
+        server_ke_len: usize,
+    };
+
+    fn init(seed: *const [176]u8) error{IdentityElement}!ServerKeyShare {
+        return .{
+            .x25519_kp = try .generateDeterministic(seed[144..176].*),
+            .secp256r1_kp = try .generateDeterministic(seed[64..96].*),
+            .secp384r1_kp = try .generateDeterministic(seed[96..144].*),
+        };
+    }
+
+    const RespondError = error{ TlsIllegalParameter, TlsDecryptFailure };
+
+    /// Computes the ECDHE/KEM shared secret for `group` given the client's
+    /// public key-exchange value, writing the server's public value into `out`.
+    fn respond(
+        ks: *ServerKeyShare,
+        group: tls.NamedGroup,
+        client_ke: []const u8,
+        ml_kem_encaps_seed: *const [32]u8,
+        out: []u8,
+    ) RespondError!RespondResult {
+        var result: RespondResult = .{ .shared_buf = undefined, .shared_len = 0, .server_ke_len = 0 };
+        switch (group) {
+            .x25519 => {
+                const ksl = crypto.dh.X25519.public_length;
+                if (client_ke.len != ksl) return error.TlsIllegalParameter;
+                const sk = crypto.dh.X25519.scalarmult(ks.x25519_kp.secret_key, client_ke[0..ksl].*) catch
+                    return error.TlsDecryptFailure;
+                @memcpy(result.shared_buf[0..sk.len], &sk);
+                result.shared_len = sk.len;
+                @memcpy(out[0..ks.x25519_kp.public_key.len], &ks.x25519_kp.public_key);
+                result.server_ke_len = ks.x25519_kp.public_key.len;
+            },
+            .secp256r1 => {
+                const PublicKey = crypto.sign.ecdsa.EcdsaP256Sha256.PublicKey;
+                const pk = PublicKey.fromSec1(client_ke) catch return error.TlsDecryptFailure;
+                const mul = pk.p.mulPublic(ks.secp256r1_kp.secret_key.bytes, .big) catch
+                    return error.TlsDecryptFailure;
+                const sk = mul.affineCoordinates().x.toBytes(.big);
+                @memcpy(result.shared_buf[0..sk.len], &sk);
+                result.shared_len = sk.len;
+                const server_pub = ks.secp256r1_kp.public_key.toUncompressedSec1();
+                @memcpy(out[0..server_pub.len], &server_pub);
+                result.server_ke_len = server_pub.len;
+            },
+            .secp384r1 => {
+                const PublicKey = crypto.sign.ecdsa.EcdsaP384Sha384.PublicKey;
+                const pk = PublicKey.fromSec1(client_ke) catch return error.TlsDecryptFailure;
+                const mul = pk.p.mulPublic(ks.secp384r1_kp.secret_key.bytes, .big) catch
+                    return error.TlsDecryptFailure;
+                const sk = mul.affineCoordinates().x.toBytes(.big);
+                @memcpy(result.shared_buf[0..sk.len], &sk);
+                result.shared_len = sk.len;
+                const server_pub = ks.secp384r1_kp.public_key.toUncompressedSec1();
+                @memcpy(out[0..server_pub.len], &server_pub);
+                result.server_ke_len = server_pub.len;
+            },
+            .x25519_ml_kem768 => {
+                const MLKem = crypto.kem.ml_kem.MLKem768;
+                const xksl = crypto.dh.X25519.public_length;
+                if (client_ke.len != ml_kem_pk_len + xksl) return error.TlsIllegalParameter;
+                const kem_pk = MLKem.PublicKey.fromBytes(client_ke[0..ml_kem_pk_len]) catch
+                    return error.TlsDecryptFailure;
+                const enc = kem_pk.encapsDeterministic(ml_kem_encaps_seed);
+                const xsk = crypto.dh.X25519.scalarmult(ks.x25519_kp.secret_key, client_ke[ml_kem_pk_len..][0..xksl].*) catch
+                    return error.TlsDecryptFailure;
+                @memcpy(result.shared_buf[0..enc.shared_secret.len], &enc.shared_secret);
+                @memcpy(result.shared_buf[enc.shared_secret.len..][0..xsk.len], &xsk);
+                result.shared_len = enc.shared_secret.len + xsk.len;
+                @memcpy(out[0..enc.ciphertext.len], &enc.ciphertext);
+                @memcpy(out[enc.ciphertext.len..][0..ks.x25519_kp.public_key.len], &ks.x25519_kp.public_key);
+                result.server_ke_len = enc.ciphertext.len + ks.x25519_kp.public_key.len;
+            },
+            else => return error.TlsIllegalParameter,
+        }
+        return result;
+    }
+};
+
+// === Post-handshake record layer (mirror of Client, roles swapped) =======
+
+fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+    const c: *Server = @alignCast(@fieldParentPtr("writer", w));
+    const output = c.output;
+    const ciphertext_buf = try output.writableSliceGreedy(min_buffer_len);
+    var ciphertext_end: usize = 0;
+    var total_clear: usize = 0;
+    done: {
+        {
+            const buf = w.buffered();
+            const prepared = prepareCiphertextRecord(c, ciphertext_buf[ciphertext_end..], buf, .application_data);
+            total_clear += prepared.cleartext_len;
+            ciphertext_end += prepared.ciphertext_end;
+            if (prepared.cleartext_len < buf.len) break :done;
+        }
+        for (data[0 .. data.len - 1]) |buf| {
+            const prepared = prepareCiphertextRecord(c, ciphertext_buf[ciphertext_end..], buf, .application_data);
+            total_clear += prepared.cleartext_len;
+            ciphertext_end += prepared.ciphertext_end;
+            if (prepared.cleartext_len < buf.len) break :done;
+        }
+        const buf = data[data.len - 1];
+        for (0..splat) |_| {
+            const prepared = prepareCiphertextRecord(c, ciphertext_buf[ciphertext_end..], buf, .application_data);
+            total_clear += prepared.cleartext_len;
+            ciphertext_end += prepared.ciphertext_end;
+            if (prepared.cleartext_len < buf.len) break :done;
+        }
+    }
+    output.advance(ciphertext_end);
+    return w.consume(total_clear);
+}
+
+fn flush(w: *Writer) Writer.Error!void {
+    const c: *Server = @alignCast(@fieldParentPtr("writer", w));
+    const output = c.output;
+    const ciphertext_buf = try output.writableSliceGreedy(min_buffer_len);
+    const prepared = prepareCiphertextRecord(c, ciphertext_buf, w.buffered(), .application_data);
+    output.advance(prepared.ciphertext_end);
+    w.end = 0;
+}
+
+/// Sends a `close_notify` alert.
+pub fn end(c: *Server) Writer.Error!void {
+    try flush(&c.writer);
+    const output = c.output;
+    const ciphertext_buf = try output.writableSliceGreedy(min_buffer_len);
+    const prepared = prepareCiphertextRecord(c, ciphertext_buf, &tls.close_notify_alert, .alert);
+    output.advance(prepared.ciphertext_end);
+}
+
+fn prepareCiphertextRecord(
+    c: *Server,
+    ciphertext_buf: []u8,
+    bytes: []const u8,
+    inner_content_type: tls.ContentType,
+) struct { ciphertext_end: usize, cleartext_len: usize } {
+    var cleartext_buf: [max_ciphertext_len]u8 = undefined;
+    var ciphertext_end: usize = 0;
+    var bytes_i: usize = 0;
+    switch (c.application_cipher) {
+        inline else => |*p| switch (c.tls_version) {
+            .tls_1_3 => {
+                const pv = &p.tls_1_3;
+                const P = @TypeOf(p.*);
+                const overhead_len = tls.record_header_len + P.AEAD.tag_length + 1;
+                while (true) {
+                    const encrypted_content_len: u16 = @min(
+                        bytes.len - bytes_i,
+                        tls.max_ciphertext_inner_record_len,
+                        ciphertext_buf.len -| (overhead_len + ciphertext_end),
+                    );
+                    if (encrypted_content_len == 0) return .{
+                        .ciphertext_end = ciphertext_end,
+                        .cleartext_len = bytes_i,
+                    };
+
+                    @memcpy(cleartext_buf[0..encrypted_content_len], bytes[bytes_i..][0..encrypted_content_len]);
+                    cleartext_buf[encrypted_content_len] = @intFromEnum(inner_content_type);
+                    bytes_i += encrypted_content_len;
+                    const ciphertext_len = encrypted_content_len + 1;
+                    const cleartext = cleartext_buf[0..ciphertext_len];
+
+                    const ad = ciphertext_buf[ciphertext_end..][0..tls.record_header_len];
+                    ad.* = .{@intFromEnum(tls.ContentType.application_data)} ++
+                        int(u16, @intFromEnum(tls.ProtocolVersion.tls_1_2)) ++
+                        int(u16, ciphertext_len + P.AEAD.tag_length);
+                    ciphertext_end += ad.len;
+                    const ciphertext = ciphertext_buf[ciphertext_end..][0..ciphertext_len];
+                    ciphertext_end += ciphertext_len;
+                    const auth_tag = ciphertext_buf[ciphertext_end..][0..P.AEAD.tag_length];
+                    ciphertext_end += auth_tag.len;
+                    const nonce = nonce: {
+                        const V = @Vector(P.AEAD.nonce_length, u8);
+                        const pad = [1]u8{0} ** (P.AEAD.nonce_length - 8);
+                        const operand: V = pad ++ mem.toBytes(big(c.write_seq));
+                        break :nonce @as(V, pv.server_iv) ^ operand;
+                    };
+                    P.AEAD.encrypt(ciphertext, auth_tag, cleartext, ad, nonce, pv.server_key);
+                    c.write_seq += 1;
+                }
+            },
+            else => unreachable, // TLS 1.3 only
+        },
+    }
+}
+
+pub fn eof(c: Server) bool {
+    return c.received_close_notify;
+}
+
+fn stream(r: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
+    _ = w;
+    _ = limit;
+    const c: *Server = @alignCast(@fieldParentPtr("reader", r));
+    return readIndirect(c);
+}
+
+fn readVec(r: *Reader, data: [][]u8) Reader.Error!usize {
+    _ = data;
+    const c: *Server = @alignCast(@fieldParentPtr("reader", r));
+    return readIndirect(c);
+}
+
+fn readIndirect(c: *Server) Reader.Error!usize {
+    const r = &c.reader;
+    if (c.eof()) return error.EndOfStream;
+    const input = c.input;
+    const record_header = input.peek(tls.record_header_len) catch |err| switch (err) {
+        error.EndOfStream => {
+            if (c.allow_truncation_attacks) {
+                c.received_close_notify = true;
+                return error.EndOfStream;
+            } else {
+                return failRead(c, error.TlsConnectionTruncated);
+            }
+        },
+        error.ReadFailed => return error.ReadFailed,
+    };
+    const record_len = mem.readInt(u16, record_header[3..][0..2], .big);
+    if (record_len > max_ciphertext_len) return failRead(c, error.TlsRecordOverflow);
+    const record_end = 5 + record_len;
+    if (record_end > input.buffered().len) {
+        input.fillMore() catch |err| switch (err) {
+            error.EndOfStream => return failRead(c, error.TlsConnectionTruncated),
+            error.ReadFailed => return error.ReadFailed,
+        };
+        if (record_end > input.buffered().len) return 0;
+    }
+
+    const cleartext_len, const inner_ct: tls.ContentType = cleartext: switch (c.application_cipher) {
+        inline else => |*p| switch (c.tls_version) {
+            .tls_1_3 => {
+                const pv = &p.tls_1_3;
+                const P = @TypeOf(p.*);
+                const ad = input.take(tls.record_header_len) catch unreachable;
+                if (record_len < P.AEAD.tag_length) return failRead(c, error.TlsRecordOverflow);
+                const ciphertext_len = record_len - P.AEAD.tag_length;
+                const ciphertext = input.take(ciphertext_len) catch unreachable;
+                const auth_tag = (input.takeArray(P.AEAD.tag_length) catch unreachable).*;
+                const nonce = nonce: {
+                    const V = @Vector(P.AEAD.nonce_length, u8);
+                    const pad = [1]u8{0} ** (P.AEAD.nonce_length - 8);
+                    const operand: V = pad ++ mem.toBytes(big(c.read_seq));
+                    break :nonce @as(V, pv.client_iv) ^ operand;
+                };
+                rebase(r, ciphertext.len);
+                const cleartext = r.buffer[r.end..][0..ciphertext.len];
+                P.AEAD.decrypt(cleartext, ciphertext, auth_tag, ad, nonce, pv.client_key) catch
+                    return failRead(c, error.TlsBadRecordMac);
+                const msg = mem.trimEnd(u8, cleartext, "\x00");
+                if (msg.len == 0) return failRead(c, error.TlsUnexpectedMessage);
+                break :cleartext .{ msg.len - 1, @enumFromInt(msg[msg.len - 1]) };
+            },
+            else => unreachable, // TLS 1.3 only
+        },
+    };
+    const cleartext = r.buffer[r.end..][0..cleartext_len];
+    c.read_seq = std.math.add(u64, c.read_seq, 1) catch return failRead(c, error.TlsSequenceOverflow);
+    switch (inner_ct) {
+        .alert => {
+            if (cleartext.len != 2) return failRead(c, error.TlsDecodeError);
+            const alert: tls.Alert = .{
+                .level = @enumFromInt(cleartext[0]),
+                .description = @enumFromInt(cleartext[1]),
+            };
+            switch (alert.description) {
+                .close_notify => {
+                    c.received_close_notify = true;
+                    return 0;
+                },
+                .user_canceled => return failRead(c, error.TlsUnexpectedMessage),
+                else => {
+                    c.alert = alert;
+                    return failRead(c, error.TlsAlert);
+                },
+            }
+        },
+        .handshake => {
+            var ct_i: usize = 0;
+            while (true) {
+                // The 4-byte handshake header must be fully present before it is
+                // read; a peer holding the client traffic keys can otherwise send
+                // a short inner-handshake fragment to force an out-of-bounds read.
+                if (ct_i + 4 > cleartext.len) return failRead(c, error.TlsDecodeError);
+                const handshake_type: tls.HandshakeType = @enumFromInt(cleartext[ct_i]);
+                ct_i += 1;
+                const handshake_len = mem.readInt(u24, cleartext[ct_i..][0..3], .big);
+                ct_i += 3;
+                const next_handshake_i = ct_i + handshake_len;
+                if (next_handshake_i > cleartext.len) return failRead(c, error.TlsBadLength);
+                const handshake = cleartext[ct_i..next_handshake_i];
+                switch (handshake_type) {
+                    .key_update => {
+                        // KeyUpdate carries exactly one byte (the request type).
+                        if (handshake.len != 1) return failRead(c, error.TlsDecodeError);
+                        switch (c.application_cipher) {
+                            inline else => |*p| {
+                                const pv = &p.tls_1_3;
+                                const P = @TypeOf(p.*);
+                                const client_secret = hkdfExpandLabel(P.Hkdf, pv.client_secret, "traffic upd", "", P.Hash.digest_length);
+                                pv.client_secret = client_secret;
+                                pv.client_key = hkdfExpandLabel(P.Hkdf, client_secret, "key", "", P.AEAD.key_length);
+                                pv.client_iv = hkdfExpandLabel(P.Hkdf, client_secret, "iv", "", P.AEAD.nonce_length);
+                            },
+                        }
+                        c.read_seq = 0;
+                        switch (@as(tls.KeyUpdateRequest, @enumFromInt(handshake[0]))) {
+                            .update_requested => {
+                                switch (c.application_cipher) {
+                                    inline else => |*p| {
+                                        const pv = &p.tls_1_3;
+                                        const P = @TypeOf(p.*);
+                                        const server_secret = hkdfExpandLabel(P.Hkdf, pv.server_secret, "traffic upd", "", P.Hash.digest_length);
+                                        pv.server_secret = server_secret;
+                                        pv.server_key = hkdfExpandLabel(P.Hkdf, server_secret, "key", "", P.AEAD.key_length);
+                                        pv.server_iv = hkdfExpandLabel(P.Hkdf, server_secret, "iv", "", P.AEAD.nonce_length);
+                                    },
+                                }
+                                c.write_seq = 0;
+                            },
+                            .update_not_requested => {},
+                            _ => return failRead(c, error.TlsIllegalParameter),
+                        }
+                    },
+                    else => return failRead(c, error.TlsUnexpectedMessage),
+                }
+                ct_i = next_handshake_i;
+                if (ct_i >= cleartext.len) break;
+            }
+            return 0;
+        },
+        .application_data => {
+            r.end += cleartext.len;
+            return 0;
+        },
+        else => return failRead(c, error.TlsUnexpectedMessage),
+    }
+}
+
+fn rebase(r: *Reader, capacity: usize) void {
+    if (r.buffer.len - r.end >= capacity) return;
+    const data = r.buffer[r.seek..r.end];
+    @memmove(r.buffer[0..data.len], data);
+    r.seek = 0;
+    r.end = data.len;
+    assert(r.buffer.len - r.end >= capacity);
+}
+
+fn failRead(c: *Server, err: ReadError) error{ReadFailed} {
+    c.read_err = err;
+    return error.ReadFailed;
+}
+
+fn big(x: anytype) @TypeOf(x) {
+    return switch (native_endian) {
+        .big => x,
+        .little => @byteSwap(x),
+    };
+}

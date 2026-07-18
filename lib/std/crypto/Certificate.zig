@@ -902,16 +902,24 @@ pub const der = struct {
 
         pub fn parse(bytes: []const u8, index: u32) Element.ParseError!Element {
             var i = index;
+            // The tag and the first length byte must both be present. Every
+            // subsequent read is bounds-checked below so that a truncated or
+            // malformed element yields a typed error rather than an
+            // out-of-bounds read or panic — this primitive is also used to walk
+            // attacker-controlled X.509 certificates and private keys.
+            if (@as(u64, i) + 2 > bytes.len) return error.CertificateFieldHasInvalidLength;
             const identifier: Identifier = @bitCast(bytes[i]);
             i += 1;
             const size_byte = bytes[i];
             i += 1;
             if ((size_byte >> 7) == 0) {
+                const end = @as(u64, i) + size_byte;
+                if (end > bytes.len) return error.CertificateFieldHasInvalidLength;
                 return .{
                     .identifier = identifier,
                     .slice = .{
                         .start = i,
-                        .end = i + size_byte,
+                        .end = @intCast(end),
                     },
                 };
             }
@@ -920,6 +928,7 @@ pub const der = struct {
             if (len_size > @sizeOf(u32)) {
                 return error.CertificateFieldHasInvalidLength;
             }
+            if (@as(u64, i) + len_size > bytes.len) return error.CertificateFieldHasInvalidLength;
 
             const end_i = i + len_size;
             var long_form_size: u32 = 0;
@@ -927,11 +936,13 @@ pub const der = struct {
                 long_form_size = (long_form_size << 8) | bytes[i];
             }
 
+            const end = @as(u64, i) + long_form_size;
+            if (end > bytes.len) return error.CertificateFieldHasInvalidLength;
             return .{
                 .identifier = identifier,
                 .slice = .{
                     .start = i,
-                    .end = i + long_form_size,
+                    .end = @intCast(end),
                 },
             };
         }

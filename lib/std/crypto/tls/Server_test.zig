@@ -1,0 +1,993 @@
+const std = @import("std");
+const tls = std.crypto.tls;
+const Certificate = std.crypto.Certificate;
+const fx = @import("Server_test_fixtures.zig");
+const testing = std.testing;
+
+const Server = tls.Server;
+const PrivateKey = Server.PrivateKey;
+
+fn hexToBytes(comptime hex: []const u8) [hex.len / 2]u8 {
+    var out: [hex.len / 2]u8 = undefined;
+    _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
+    return out;
+}
+
+fn expectEqualHex(comptime hex: []const u8, actual: []const u8) !void {
+    const expected = hexToBytes(hex);
+    try testing.expectEqualSlices(u8, &expected, actual);
+}
+
+// ==========================================================================
+// Private key parser
+// ==========================================================================
+
+test "PrivateKey: P-256 PKCS#8 parses and matches certificate" {
+    const pk = try PrivateKey.fromPem(fx.p256_key_pkcs8_pem);
+    try testing.expectEqual(tls.SignatureScheme.ecdsa_secp256r1_sha256, pk.scheme);
+    const cert: Certificate = .{ .buffer = &fx.p256_cert_der, .index = 0 };
+    const parsed = try cert.parse();
+    var buf: [PrivateKey.max_public_key_len]u8 = undefined;
+    try testing.expectEqualSlices(u8, parsed.pubKey(), pk.publicKeyBytes(&buf));
+}
+
+test "PrivateKey: P-256 SEC1 parses and matches certificate" {
+    const pk = try PrivateKey.fromPem(fx.p256_key_sec1_pem);
+    try testing.expectEqual(tls.SignatureScheme.ecdsa_secp256r1_sha256, pk.scheme);
+    const cert: Certificate = .{ .buffer = &fx.p256_cert_der, .index = 0 };
+    const parsed = try cert.parse();
+    var buf: [PrivateKey.max_public_key_len]u8 = undefined;
+    try testing.expectEqualSlices(u8, parsed.pubKey(), pk.publicKeyBytes(&buf));
+}
+
+test "PrivateKey: Ed25519 PKCS#8 parses and matches certificate" {
+    const pk = try PrivateKey.fromPem(fx.ed25519_key_pkcs8_pem);
+    try testing.expectEqual(tls.SignatureScheme.ed25519, pk.scheme);
+    const cert: Certificate = .{ .buffer = &fx.ed25519_cert_der, .index = 0 };
+    const parsed = try cert.parse();
+    var buf: [PrivateKey.max_public_key_len]u8 = undefined;
+    try testing.expectEqualSlices(u8, parsed.pubKey(), pk.publicKeyBytes(&buf));
+}
+
+test "PrivateKey: RSA PKCS#8 is rejected with typed error, no crash" {
+    try testing.expectError(error.UnsupportedPrivateKey, PrivateKey.fromPem(fx.rsa_key_pkcs8_pem));
+}
+
+test "PrivateKey: RSA PKCS#1 is rejected with typed error, no crash" {
+    try testing.expectError(error.UnsupportedPrivateKey, PrivateKey.fromPem(fx.rsa_key_pkcs1_pem));
+}
+
+test "PrivateKey: garbage PEM fails with typed error" {
+    try testing.expectError(error.MissingPemMarker, PrivateKey.fromPem("not a pem file"));
+}
+
+// ==========================================================================
+// RFC 8448 Section 3 known-answer vectors
+// ==========================================================================
+
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const Hmac256 = std.crypto.auth.hmac.Hmac(Sha256);
+const Hkdf256 = std.crypto.kdf.hkdf.Hkdf(Hmac256);
+
+test "RFC 8448: TLS 1.3 key schedule byte-matches published vectors" {
+    const ecdhe = hexToBytes(fx.rfc_ecdhe_hex);
+    const zeros = [_]u8{0} ** 32;
+
+    const early = Hkdf256.extract(&[1]u8{0}, &zeros);
+    try expectEqualHex(fx.rfc_early_hex, &early);
+
+    const empty_hash = tls.emptyHash(Sha256);
+    const derived = tls.hkdfExpandLabel(Hkdf256, early, "derived", &empty_hash, 32);
+    try expectEqualHex(fx.rfc_derived_hex, &derived);
+
+    const hs_secret = Hkdf256.extract(&derived, &ecdhe);
+    try expectEqualHex(fx.rfc_hs_secret_hex, &hs_secret);
+
+    const ch_sh_hash = hexToBytes(fx.rfc_ch_sh_hash_hex);
+    const c_hs = tls.hkdfExpandLabel(Hkdf256, hs_secret, "c hs traffic", &ch_sh_hash, 32);
+    try expectEqualHex(fx.rfc_c_hs_hex, &c_hs);
+    const s_hs = tls.hkdfExpandLabel(Hkdf256, hs_secret, "s hs traffic", &ch_sh_hash, 32);
+    try expectEqualHex(fx.rfc_s_hs_hex, &s_hs);
+
+    try expectEqualHex(fx.rfc_srv_key_hex, &tls.hkdfExpandLabel(Hkdf256, s_hs, "key", "", 16));
+    try expectEqualHex(fx.rfc_srv_iv_hex, &tls.hkdfExpandLabel(Hkdf256, s_hs, "iv", "", 12));
+    try expectEqualHex(fx.rfc_cli_key_hex, &tls.hkdfExpandLabel(Hkdf256, c_hs, "key", "", 16));
+    try expectEqualHex(fx.rfc_cli_iv_hex, &tls.hkdfExpandLabel(Hkdf256, c_hs, "iv", "", 12));
+    try expectEqualHex(fx.rfc_srv_fin_key_hex, &tls.hkdfExpandLabel(Hkdf256, s_hs, "finished", "", Hmac256.key_length));
+}
+
+test "RFC 8448: server Finished verify_data byte-matches published vector" {
+    const ch_sh_hash = hexToBytes(fx.rfc_ch_sh_hash_hex);
+    const hs_secret = hexToBytes(fx.rfc_hs_secret_hex);
+    const s_hs = tls.hkdfExpandLabel(Hkdf256, hs_secret, "s hs traffic", &ch_sh_hash, 32);
+    const srv_fin_key = tls.hkdfExpandLabel(Hkdf256, s_hs, "finished", "", Hmac256.key_length);
+
+    // Transcript hash through the server CertificateVerify: ClientHello ++
+    // ServerHello ++ (server flight without its trailing 36-byte Finished).
+    const ch = hexToBytes(fx.rfc_ch_msg_hex);
+    const sh = hexToBytes(fx.rfc_sh_msg_hex);
+    const payload = hexToBytes(fx.rfc_srv_payload_hex);
+    var h = Sha256.init(.{});
+    h.update(&ch);
+    h.update(&sh);
+    h.update(payload[0 .. payload.len - 36]);
+    var th: [32]u8 = undefined;
+    h.final(&th);
+
+    const verify = tls.hmac(Hmac256, &th, srv_fin_key);
+    try expectEqualHex(fx.rfc_srv_finished_hex, &verify);
+}
+
+test "RFC 8448: server handshake record decrypts to published plaintext" {
+    const srv_key = hexToBytes(fx.rfc_srv_key_hex);
+    const srv_iv = hexToBytes(fx.rfc_srv_iv_hex);
+    const record = hexToBytes(fx.rfc_srv_record_hex);
+    const payload = hexToBytes(fx.rfc_srv_payload_hex);
+
+    const ad = record[0..5];
+    const body = record[5..];
+    const ct_len = body.len - Aes128Gcm.tag_length;
+    const ciphertext = body[0..ct_len];
+    const tag = body[ct_len..][0..Aes128Gcm.tag_length].*;
+    const nonce = srv_iv; // sequence number 0
+
+    var out: [payload.len + 1]u8 = undefined;
+    try Aes128Gcm.decrypt(&out, ciphertext, tag, ad, nonce, srv_key);
+    try testing.expectEqualSlices(u8, &payload, out[0..payload.len]);
+    try testing.expectEqual(@as(u8, @intFromEnum(tls.ContentType.handshake)), out[payload.len]);
+}
+
+// ==========================================================================
+// In-memory blocking duplex pipe (for driving Server.init against input)
+// ==========================================================================
+
+const MemPipe = struct {
+    mutex: std.atomic.Mutex = .unlocked,
+    buf: [1 << 18]u8 = undefined,
+    head: usize = 0,
+    len: usize = 0,
+    closed: bool = false,
+
+    reader_iface: std.Io.Reader,
+    writer_iface: std.Io.Writer,
+
+    reader_buf: [tls.max_ciphertext_record_len]u8 = undefined,
+    writer_buf: [tls.max_ciphertext_record_len]u8 = undefined,
+
+    fn create(gpa: std.mem.Allocator) !*MemPipe {
+        const self = try gpa.create(MemPipe);
+        self.* = .{ .reader_iface = undefined, .writer_iface = undefined };
+        self.reader_iface = .{
+            .buffer = &self.reader_buf,
+            .vtable = &.{ .stream = readerStream },
+            .seek = 0,
+            .end = 0,
+        };
+        self.writer_iface = .{
+            .buffer = &self.writer_buf,
+            .vtable = &.{ .drain = writerDrain },
+        };
+        return self;
+    }
+
+    fn lock(self: *MemPipe) void {
+        while (!self.mutex.tryLock()) std.Thread.yield() catch {};
+    }
+    fn unlock(self: *MemPipe) void {
+        self.mutex.unlock();
+    }
+
+    fn close(self: *MemPipe) void {
+        self.lock();
+        self.closed = true;
+        self.unlock();
+    }
+
+    // Appends bytes, spinning (with the lock released) if the ring is full.
+    fn push(self: *MemPipe, bytes: []const u8) void {
+        var i: usize = 0;
+        while (i < bytes.len) {
+            self.lock();
+            if (self.closed) {
+                self.unlock();
+                return;
+            }
+            while (i < bytes.len and self.len < self.buf.len) {
+                const tail = (self.head + self.len) % self.buf.len;
+                self.buf[tail] = bytes[i];
+                self.len += 1;
+                i += 1;
+            }
+            self.unlock();
+            if (i < bytes.len) std.Thread.yield() catch {};
+        }
+    }
+
+    // Direct producer used by tests to preload bytes.
+    fn feed(self: *MemPipe, bytes: []const u8) void {
+        self.push(bytes);
+    }
+
+    fn readerStream(io_r: *std.Io.Reader, io_w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *MemPipe = @alignCast(@fieldParentPtr("reader_iface", io_r));
+        while (true) {
+            self.lock();
+            if (self.len > 0 or self.closed) break;
+            self.unlock();
+            std.Thread.yield() catch {};
+        }
+        defer self.unlock();
+        if (self.len == 0) return error.EndOfStream;
+        const dest = limit.slice(io_w.writableSliceGreedy(1) catch unreachable);
+        const contig = @min(self.len, self.buf.len - self.head);
+        const n = @min(dest.len, contig);
+        @memcpy(dest[0..n], self.buf[self.head..][0..n]);
+        io_w.advance(n);
+        self.head = (self.head + n) % self.buf.len;
+        self.len -= n;
+        return n;
+    }
+
+    fn writerDrain(io_w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *MemPipe = @alignCast(@fieldParentPtr("writer_iface", io_w));
+        var written: usize = 0;
+        const buffered = io_w.buffered();
+        self.push(buffered);
+        written += buffered.len;
+        if (data.len > 0) {
+            for (data[0 .. data.len - 1]) |b| {
+                self.push(b);
+                written += b.len;
+            }
+            const last = data[data.len - 1];
+            for (0..splat) |_| {
+                self.push(last);
+                written += last.len;
+            }
+        }
+        return io_w.consume(written);
+    }
+};
+
+fn destroyPipe(gpa: std.mem.Allocator, p: *MemPipe) void {
+    gpa.destroy(p);
+}
+
+// ==========================================================================
+// Bad-path tests that only need to drive the server's input
+// ==========================================================================
+
+fn testServerOptions(cert_der: []const u8, key_pem: []const u8, write_buffer: []u8, read_buffer: []u8) !Server.Options {
+    const S = struct {
+        var cert_storage: [1]Certificate = undefined;
+    };
+    S.cert_storage[0] = .{ .buffer = cert_der, .index = 0 };
+    return .{
+        .cert_chain = &S.cert_storage,
+        .private_key = try PrivateKey.fromPem(key_pem),
+        .write_buffer = write_buffer,
+        .read_buffer = read_buffer,
+        .entropy = &test_entropy,
+        .realtime_now = .{ .nanoseconds = @as(i96, now_seconds) * std.time.ns_per_s },
+    };
+}
+
+const now_seconds: i64 = 1798761600; // 2027-01-01, within the fixture cert validity
+var test_entropy: [Server.Options.entropy_len]u8 = blk: {
+    var e: [Server.Options.entropy_len]u8 = undefined;
+    for (&e, 0..) |*b, i| b.* = @intCast((i * 7 + 3) & 0xff);
+    break :blk e;
+};
+
+fn buildClientHello(a: *std.ArrayList(u8), gpa: std.mem.Allocator, opts: struct {
+    include_tls13: bool = true,
+    include_x25519_key_share: bool = true,
+    // When set, the x25519 key_share entry declares (and carries) this many
+    // key_exchange bytes instead of the legitimate 32 — used to exercise the
+    // oversized-key-share bounds check.
+    oversized_key_share_len: ?u16 = null,
+}) !void {
+    // Build extensions first.
+    var ext = std.ArrayList(u8).empty;
+    defer ext.deinit(gpa);
+    // supported_versions
+    {
+        try ext.appendSlice(gpa, &.{ 0x00, 0x2b });
+        if (opts.include_tls13) {
+            try ext.appendSlice(gpa, &.{ 0x00, 0x03, 0x02, 0x03, 0x04 });
+        } else {
+            try ext.appendSlice(gpa, &.{ 0x00, 0x03, 0x02, 0x03, 0x03 });
+        }
+    }
+    // supported_groups (x25519)
+    try ext.appendSlice(gpa, &.{ 0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1d });
+    // signature_algorithms
+    try ext.appendSlice(gpa, &.{ 0x00, 0x0d, 0x00, 0x06, 0x00, 0x04, 0x04, 0x03, 0x08, 0x07 });
+    // key_share (x25519, dummy 32-byte key)
+    if (opts.oversized_key_share_len) |ke_len| {
+        const shares_len: u16 = 4 + ke_len; // group(2) + ke_len_field(2) + ke_len
+        const ext_len: u16 = 2 + shares_len; // shares_len_field(2) + shares
+        try ext.appendSlice(gpa, &.{ 0x00, 0x33 }); // key_share
+        try ext.appendSlice(gpa, &.{ @intCast(ext_len >> 8), @intCast(ext_len & 0xff) });
+        try ext.appendSlice(gpa, &.{ @intCast(shares_len >> 8), @intCast(shares_len & 0xff) });
+        try ext.appendSlice(gpa, &.{ 0x00, 0x1d }); // group x25519
+        try ext.appendSlice(gpa, &.{ @intCast(ke_len >> 8), @intCast(ke_len & 0xff) });
+        try ext.appendNTimes(gpa, 0x42, ke_len);
+    } else if (opts.include_x25519_key_share) {
+        try ext.appendSlice(gpa, &.{ 0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20 });
+        try ext.appendNTimes(gpa, 0x42, 32);
+    }
+
+    var body = std.ArrayList(u8).empty;
+    defer body.deinit(gpa);
+    try body.appendSlice(gpa, &.{ 0x03, 0x03 }); // legacy_version
+    try body.appendNTimes(gpa, 0xAB, 32); // random
+    try body.append(gpa, 0x00); // session_id len 0
+    try body.appendSlice(gpa, &.{ 0x00, 0x02, 0x13, 0x01 }); // cipher_suites: AES_128_GCM_SHA256
+    try body.appendSlice(gpa, &.{ 0x01, 0x00 }); // compression methods: null
+    try body.append(gpa, @intCast(ext.items.len >> 8));
+    try body.append(gpa, @intCast(ext.items.len & 0xff));
+    try body.appendSlice(gpa, ext.items);
+
+    var hs = std.ArrayList(u8).empty;
+    defer hs.deinit(gpa);
+    try hs.append(gpa, 0x01); // client_hello
+    try hs.append(gpa, @intCast((body.items.len >> 16) & 0xff));
+    try hs.append(gpa, @intCast((body.items.len >> 8) & 0xff));
+    try hs.append(gpa, @intCast(body.items.len & 0xff));
+    try hs.appendSlice(gpa, body.items);
+
+    // record
+    try a.append(gpa, @intFromEnum(tls.ContentType.handshake));
+    try a.appendSlice(gpa, &.{ 0x03, 0x01 });
+    try a.append(gpa, @intCast((hs.items.len >> 8) & 0xff));
+    try a.append(gpa, @intCast(hs.items.len & 0xff));
+    try a.appendSlice(gpa, hs.items);
+}
+
+test "bad-path: ClientHello without tls_1_3 -> TlsProtocolVersion, no crash" {
+    const gpa = testing.allocator;
+    const c2s = try MemPipe.create(gpa);
+    defer destroyPipe(gpa, c2s);
+    const s2c = try MemPipe.create(gpa);
+    defer destroyPipe(gpa, s2c);
+
+    var ch = std.ArrayList(u8).empty;
+    defer ch.deinit(gpa);
+    try buildClientHello(&ch, gpa, .{ .include_tls13 = false });
+    c2s.feed(ch.items);
+    c2s.close();
+
+    var wbuf: [tls.max_ciphertext_record_len]u8 = undefined;
+    var rbuf: [tls.max_ciphertext_record_len]u8 = undefined;
+    const opts = try testServerOptions(&fx.p256_cert_der, fx.p256_key_pkcs8_pem, &wbuf, &rbuf);
+    const result = Server.init(&c2s.reader_iface, &s2c.writer_iface, opts);
+    try testing.expectError(error.TlsProtocolVersion, result);
+}
+
+test "bad-path: truncated ClientHello -> TlsConnectionTruncated, no crash" {
+    const gpa = testing.allocator;
+    const c2s = try MemPipe.create(gpa);
+    defer destroyPipe(gpa, c2s);
+    const s2c = try MemPipe.create(gpa);
+    defer destroyPipe(gpa, s2c);
+
+    // Record header claims a 196-byte ClientHello, but only 10 bytes follow.
+    c2s.feed(&.{ @intFromEnum(tls.ContentType.handshake), 0x03, 0x01, 0x00, 0xc4 });
+    c2s.feed(&.{ 0x01, 0x00, 0x00, 0xc0, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00 });
+    c2s.close();
+
+    var wbuf: [tls.max_ciphertext_record_len]u8 = undefined;
+    var rbuf: [tls.max_ciphertext_record_len]u8 = undefined;
+    const opts = try testServerOptions(&fx.p256_cert_der, fx.p256_key_pkcs8_pem, &wbuf, &rbuf);
+    const result = Server.init(&c2s.reader_iface, &s2c.writer_iface, opts);
+    try testing.expectError(error.TlsConnectionTruncated, result);
+}
+
+test "bad-path: oversized key_share entry -> TlsIllegalParameter, no stack overflow" {
+    // A ClientHello whose x25519 key_share declares 4096 key_exchange bytes must
+    // be rejected before it is copied into the fixed-size key-exchange buffer;
+    // otherwise an unauthenticated client smashes the server stack.
+    const gpa = testing.allocator;
+    const c2s = try MemPipe.create(gpa);
+    defer destroyPipe(gpa, c2s);
+    const s2c = try MemPipe.create(gpa);
+    defer destroyPipe(gpa, s2c);
+
+    var ch = std.ArrayList(u8).empty;
+    defer ch.deinit(gpa);
+    try buildClientHello(&ch, gpa, .{ .oversized_key_share_len = 4096 });
+    c2s.feed(ch.items);
+    c2s.close();
+
+    var wbuf: [tls.max_ciphertext_record_len]u8 = undefined;
+    var rbuf: [tls.max_ciphertext_record_len]u8 = undefined;
+    const opts = try testServerOptions(&fx.p256_cert_der, fx.p256_key_pkcs8_pem, &wbuf, &rbuf);
+    const result = Server.init(&c2s.reader_iface, &s2c.writer_iface, opts);
+    try testing.expectError(error.TlsIllegalParameter, result);
+}
+
+test "bad-path: truncated DER element is rejected with typed error, no crash" {
+    // A bare SEQUENCE tag with no length byte must not read past the buffer.
+    try testing.expectError(
+        error.CertificateFieldHasInvalidLength,
+        Certificate.der.Element.parse(&[_]u8{0x30}, 0),
+    );
+    // Long-form length that claims 4 length bytes but supplies only one.
+    try testing.expectError(
+        error.CertificateFieldHasInvalidLength,
+        Certificate.der.Element.parse(&[_]u8{ 0x30, 0x84, 0xff }, 0),
+    );
+    // Well-formed header whose declared content runs past the buffer end.
+    try testing.expectError(
+        error.CertificateFieldHasInvalidLength,
+        Certificate.der.Element.parse(&[_]u8{ 0x04, 0x05, 0x01, 0x02 }, 0),
+    );
+}
+
+test "bad-path: truncated private key is rejected with typed error, no crash" {
+    try testing.expect(std.meta.isError(PrivateKey.fromDer(&[_]u8{0x30}, .sec1)));
+    try testing.expect(std.meta.isError(PrivateKey.fromDer(&[_]u8{0x30}, .pkcs8)));
+    try testing.expect(std.meta.isError(PrivateKey.fromDer(&[_]u8{ 0x30, 0x84, 0xff }, .sec1)));
+}
+
+// ==========================================================================
+// In-process interop: fork tls.Client <-> tls.Server over the duplex pipe
+// ==========================================================================
+
+var client_entropy: [tls.Client.Options.entropy_len]u8 = blk: {
+    var e: [tls.Client.Options.entropy_len]u8 = undefined;
+    for (&e, 0..) |*b, i| b.* = @intCast((i * 5 + 17) & 0xff);
+    break :blk e;
+};
+
+const realtime: std.Io.Timestamp = .{ .nanoseconds = @as(i96, now_seconds) * std.time.ns_per_s };
+
+const ServerCtx = struct {
+    c2s: *MemPipe,
+    s2c: *MemPipe,
+    cert_der: []const u8,
+    key_pem: []const u8,
+    init_err: ?anyerror = null,
+    got_ping: bool = false,
+    close_ok: bool = false,
+};
+
+fn serverMain(ctx: *ServerCtx) void {
+    var wbuf: [tls.max_ciphertext_record_len]u8 = undefined;
+    var rbuf: [tls.max_ciphertext_record_len]u8 = undefined;
+    var cert_storage = [_]Certificate{.{ .buffer = ctx.cert_der, .index = 0 }};
+    const key = PrivateKey.fromPem(ctx.key_pem) catch |e| {
+        ctx.init_err = e;
+        return;
+    };
+    const opts: Server.Options = .{
+        .cert_chain = &cert_storage,
+        .private_key = key,
+        .write_buffer = &wbuf,
+        .read_buffer = &rbuf,
+        .entropy = &test_entropy,
+        .realtime_now = realtime,
+    };
+    var server = Server.init(&ctx.c2s.reader_iface, &ctx.s2c.writer_iface, opts) catch |e| {
+        ctx.init_err = e;
+        return;
+    };
+
+    var buf: [4]u8 = undefined;
+    server.reader.readSliceAll(&buf) catch |e| {
+        ctx.init_err = e;
+        return;
+    };
+    ctx.got_ping = std.mem.eql(u8, &buf, "ping");
+
+    server.writer.writeAll("pong") catch |e| {
+        ctx.init_err = e;
+        return;
+    };
+    server.writer.flush() catch |e| {
+        ctx.init_err = e;
+        return;
+    };
+    server.output.flush() catch |e| {
+        ctx.init_err = e;
+        return;
+    };
+
+    // Read until the client's close_notify.
+    var one: [1]u8 = undefined;
+    if (server.reader.readSliceAll(one[0..1])) |_| {} else |e| {
+        if (e != error.EndOfStream) {
+            ctx.init_err = e;
+            return;
+        }
+    }
+
+    server.end() catch |e| {
+        ctx.init_err = e;
+        return;
+    };
+    server.output.flush() catch |e| {
+        ctx.init_err = e;
+        return;
+    };
+    ctx.close_ok = true;
+}
+
+fn runInterop(cert_der: []const u8, key_pem: []const u8) !void {
+    const gpa = testing.allocator;
+    const c2s = try MemPipe.create(gpa);
+    defer destroyPipe(gpa, c2s);
+    const s2c = try MemPipe.create(gpa);
+    defer destroyPipe(gpa, s2c);
+
+    var ctx: ServerCtx = .{ .c2s = c2s, .s2c = s2c, .cert_der = cert_der, .key_pem = key_pem };
+    const thread = try std.Thread.spawn(.{}, serverMain, .{&ctx});
+
+    var c_wbuf: [tls.max_ciphertext_record_len]u8 = undefined;
+    var c_rbuf: [tls.max_ciphertext_record_len]u8 = undefined;
+    const client_opts: tls.Client.Options = .{
+        .host = .no_verification,
+        .ca = .self_signed,
+        .write_buffer = &c_wbuf,
+        .read_buffer = &c_rbuf,
+        .entropy = &client_entropy,
+        .realtime_now = realtime,
+    };
+
+    var client = tls.Client.init(&s2c.reader_iface, &c2s.writer_iface, client_opts) catch |e| {
+        // Unblock the server thread (it may be waiting to read the client's
+        // Finished) by closing the pipes, then report.
+        c2s.close();
+        s2c.close();
+        thread.join();
+        return e;
+    };
+
+    // Application data: client -> server -> client.
+    try client.writer.writeAll("ping");
+    try client.writer.flush();
+    try client.output.flush();
+
+    var pong: [4]u8 = undefined;
+    try client.reader.readSliceAll(&pong);
+    try testing.expectEqualStrings("pong", &pong);
+
+    // close_notify both ways.
+    try client.end();
+    try client.output.flush();
+
+    var one: [1]u8 = undefined;
+    if (client.reader.readSliceAll(one[0..1])) |_| {
+        return error.ExpectedCloseNotify;
+    } else |e| {
+        try testing.expectEqual(error.EndOfStream, e);
+    }
+
+    thread.join();
+
+    if (ctx.init_err) |e| return e;
+    try testing.expect(ctx.got_ping);
+    try testing.expect(ctx.close_ok);
+    try testing.expect(client.received_close_notify);
+}
+
+test "interop: fork Client <-> Server full handshake + app data + close_notify (ECDSA P-256)" {
+    try runInterop(&fx.p256_cert_der, fx.p256_key_pkcs8_pem);
+}
+
+// NOTE: The fork's tls.Client cannot verify Ed25519 server CertificateVerify
+// signatures — Client.zig verifySignature (~line 1533) maps signature schemes
+// to key-algorithm categories but omits `ed25519 => .curveEd25519`, returning
+// error.TlsBadSignatureScheme. Since Client.zig must not be modified in this
+// phase, Ed25519 (and the tampered-Finished decrypt_error path) are proven
+// below with an independent minimal test client that verifies CertificateVerify
+// itself.
+
+// ==========================================================================
+// Independent minimal TLS 1.3 test client (x25519 + AES_128_GCM_SHA256)
+//
+// Verifies the server's CertificateVerify signature itself (so it validates
+// both ECDSA and Ed25519 server signing) and can deliberately corrupt its own
+// Finished to exercise the server's decrypt_error path.
+// ==========================================================================
+
+const X25519 = std.crypto.dh.X25519;
+const Aes128Gcm = std.crypto.aead.aes_gcm.Aes128Gcm;
+const EcdsaP256Sha256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+const Ed25519 = std.crypto.sign.Ed25519;
+
+const InitOnlyCtx = struct {
+    c2s: *MemPipe,
+    s2c: *MemPipe,
+    cert_der: []const u8,
+    key_pem: []const u8,
+    init_err: ?anyerror = null,
+    init_ok: bool = false,
+};
+
+fn serverInitOnly(ctx: *InitOnlyCtx) void {
+    var wbuf: [tls.max_ciphertext_record_len]u8 = undefined;
+    var rbuf: [tls.max_ciphertext_record_len]u8 = undefined;
+    var cert_storage = [_]Certificate{.{ .buffer = ctx.cert_der, .index = 0 }};
+    const key = PrivateKey.fromPem(ctx.key_pem) catch |e| {
+        ctx.init_err = e;
+        return;
+    };
+    const opts: Server.Options = .{
+        .cert_chain = &cert_storage,
+        .private_key = key,
+        .write_buffer = &wbuf,
+        .read_buffer = &rbuf,
+        .entropy = &test_entropy,
+        .realtime_now = realtime,
+    };
+    _ = Server.init(&ctx.c2s.reader_iface, &ctx.s2c.writer_iface, opts) catch |e| {
+        ctx.init_err = e;
+        return;
+    };
+    ctx.init_ok = true;
+}
+
+fn wr16(buf: []u8, v: u16) void {
+    std.mem.writeInt(u16, buf[0..2], v, .big);
+}
+
+fn tcWriteRecord(w: *std.Io.Writer, ct: tls.ContentType, payload: []const u8) !void {
+    var hdr: [5]u8 = undefined;
+    hdr[0] = @intFromEnum(ct);
+    wr16(hdr[1..3], 0x0303);
+    wr16(hdr[3..5], @intCast(payload.len));
+    try w.writeAll(&hdr);
+    try w.writeAll(payload);
+}
+
+const TcRecord = struct { ct: tls.ContentType, header: [5]u8, frag: []u8 };
+
+fn tcReadRecord(r: *std.Io.Reader, frag_buf: []u8) !TcRecord {
+    const header = (try r.takeArray(5)).*;
+    const rec_len = std.mem.readInt(u16, header[3..5], .big);
+    const frag = try r.take(rec_len);
+    @memcpy(frag_buf[0..rec_len], frag);
+    return .{ .ct = @enumFromInt(header[0]), .header = header, .frag = frag_buf[0..rec_len] };
+}
+
+fn tcNonce(iv: [12]u8, seq: u64) [12]u8 {
+    var n = iv;
+    var s: [8]u8 = undefined;
+    std.mem.writeInt(u64, &s, seq, .big);
+    for (0..8) |i| n[4 + i] ^= s[i];
+    return n;
+}
+
+fn hashPeek(h: Sha256) [32]u8 {
+    var tmp = h;
+    var out: [32]u8 = undefined;
+    tmp.final(&out);
+    return out;
+}
+
+fn tcNextHandshake(buf: []const u8, off: *usize) []const u8 {
+    const start = off.*;
+    const len = std.mem.readInt(u24, buf[start + 1 ..][0..3], .big);
+    off.* = start + 4 + len;
+    return buf[start..off.*];
+}
+
+fn buildRealClientHello(buf: []u8, x_pub: [32]u8, session_id: [32]u8, include_key_share: bool) []u8 {
+    var a: usize = 0;
+    const put = struct {
+        fn b(dst: []u8, i: *usize, bytes: []const u8) void {
+            @memcpy(dst[i.*..][0..bytes.len], bytes);
+            i.* += bytes.len;
+        }
+    };
+    // Handshake header placeholder.
+    buf[0] = 0x01; // client_hello
+    a = 4;
+    const body_start = a;
+    put.b(buf, &a, &.{ 0x03, 0x03 }); // legacy_version
+    put.b(buf, &a, &([_]u8{0xCD} ** 32)); // random
+    buf[a] = 32;
+    a += 1;
+    put.b(buf, &a, &session_id);
+    put.b(buf, &a, &.{ 0x00, 0x02, 0x13, 0x01 }); // cipher_suites AES_128_GCM_SHA256
+    put.b(buf, &a, &.{ 0x01, 0x00 }); // compression null
+
+    const ext_len_at = a;
+    a += 2; // extensions length placeholder
+    const ext_start = a;
+    // supported_versions
+    put.b(buf, &a, &.{ 0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04 });
+    // supported_groups x25519
+    put.b(buf, &a, &.{ 0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1d });
+    // signature_algorithms: ecdsa_secp256r1_sha256 (0403) + ed25519 (0807)
+    put.b(buf, &a, &.{ 0x00, 0x0d, 0x00, 0x06, 0x00, 0x04, 0x04, 0x03, 0x08, 0x07 });
+    // key_share
+    if (include_key_share) {
+        put.b(buf, &a, &.{ 0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20 });
+        put.b(buf, &a, &x_pub);
+    } else {
+        // Empty client_shares list -> forces a HelloRetryRequest.
+        put.b(buf, &a, &.{ 0x00, 0x33, 0x00, 0x02, 0x00, 0x00 });
+    }
+    wr16(buf[ext_len_at .. ext_len_at + 2], @intCast(a - ext_start));
+
+    std.mem.writeInt(u24, buf[1..4], @intCast(a - body_start), .big);
+    return buf[0..a];
+}
+
+fn tcParseServerKeyShare(sh: []const u8) ![32]u8 {
+    var d = tls.Decoder.fromTheirSlice(@constCast(sh));
+    try d.ensure(4);
+    _ = d.decode(tls.HandshakeType);
+    const blen = d.decode(u24);
+    var b = try d.sub(blen);
+    try b.ensure(2 + 32 + 1);
+    _ = b.decode(u16);
+    b.skip(32);
+    const sid = b.decode(u8);
+    try b.ensure(sid);
+    b.skip(sid);
+    try b.ensure(2 + 1 + 2);
+    _ = b.decode(u16); // cipher_suite
+    _ = b.decode(u8); // compression
+    const et = b.decode(u16);
+    var exts = try b.sub(et);
+    while (!exts.eof()) {
+        try exts.ensure(4);
+        const t = exts.decode(u16);
+        const el = exts.decode(u16);
+        var e = try exts.sub(el);
+        if (t == @intFromEnum(tls.ExtensionType.key_share)) {
+            try e.ensure(4);
+            _ = e.decode(u16); // group
+            const kl = e.decode(u16);
+            try e.ensure(kl);
+            if (kl != 32) return error.BadServerKeyShare;
+            return e.slice(32)[0..32].*;
+        }
+    }
+    return error.NoServerKeyShare;
+}
+
+fn verifyCertVerify(cert_der: []const u8, cv: []const u8, th_cert: [32]u8, expect_scheme: tls.SignatureScheme) !void {
+    const body = cv[4..];
+    const scheme = std.mem.readInt(u16, body[0..2], .big);
+    try testing.expectEqual(@intFromEnum(expect_scheme), scheme);
+    const sig_len = std.mem.readInt(u16, body[2..4], .big);
+    const sig = body[4 .. 4 + sig_len];
+
+    var si: [64 + 34 + 32]u8 = undefined;
+    @memset(si[0..64], ' ');
+    @memcpy(si[64..][0..34], "TLS 1.3, server CertificateVerify\x00");
+    @memcpy(si[98..][0..32], &th_cert);
+
+    const cert: Certificate = .{ .buffer = cert_der, .index = 0 };
+    const parsed = try cert.parse();
+    const pub_key = parsed.pubKey();
+    switch (expect_scheme) {
+        .ecdsa_secp256r1_sha256 => {
+            const s = try EcdsaP256Sha256.Signature.fromDer(sig);
+            const k = try EcdsaP256Sha256.PublicKey.fromSec1(pub_key);
+            try s.verify(&si, k);
+        },
+        .ed25519 => {
+            if (sig.len != 64) return error.BadEd25519SigLen;
+            const s = Ed25519.Signature.fromBytes(sig[0..64].*);
+            const k = try Ed25519.PublicKey.fromBytes(pub_key[0..32].*);
+            try s.verify(&si, k);
+        },
+        else => return error.UnsupportedScheme,
+    }
+}
+
+fn assertHelloRetryRequest(sh: []const u8, group: tls.NamedGroup) !void {
+    var d = tls.Decoder.fromTheirSlice(@constCast(sh));
+    try d.ensure(4);
+    try testing.expectEqual(tls.HandshakeType.server_hello, d.decode(tls.HandshakeType));
+    const blen = d.decode(u24);
+    var b = try d.sub(blen);
+    try b.ensure(2 + 32 + 1);
+    _ = b.decode(u16); // legacy_version
+    const rand = b.array(32);
+    try testing.expect(std.mem.eql(u8, rand, &tls.hello_retry_request_sequence));
+    const sid = b.decode(u8);
+    try b.ensure(sid);
+    b.skip(sid);
+    try b.ensure(2 + 1 + 2);
+    _ = b.decode(u16); // cipher_suite
+    _ = b.decode(u8); // compression
+    const et = b.decode(u16);
+    var exts = try b.sub(et);
+    var found_key_share = false;
+    while (!exts.eof()) {
+        try exts.ensure(4);
+        const t = exts.decode(u16);
+        const el = exts.decode(u16);
+        var e = try exts.sub(el);
+        if (t == @intFromEnum(tls.ExtensionType.key_share)) {
+            try e.ensure(2);
+            try testing.expectEqual(@intFromEnum(group), e.decode(u16));
+            found_key_share = true;
+        }
+    }
+    try testing.expect(found_key_share);
+}
+
+fn runTestClient(cert_der: []const u8, key_pem: []const u8, expect_scheme: tls.SignatureScheme, corrupt: bool, hrr: bool) !void {
+    const gpa = testing.allocator;
+    const c2s = try MemPipe.create(gpa);
+    defer destroyPipe(gpa, c2s);
+    const s2c = try MemPipe.create(gpa);
+    defer destroyPipe(gpa, s2c);
+    var ctx: InitOnlyCtx = .{ .c2s = c2s, .s2c = s2c, .cert_der = cert_der, .key_pem = key_pem };
+    const thread = try std.Thread.spawn(.{}, serverInitOnly, .{&ctx});
+
+    const w = &c2s.writer_iface;
+    const r = &s2c.reader_iface;
+
+    const x_kp = try X25519.KeyPair.generateDeterministic([_]u8{0x24} ** 32);
+    const session_id = [_]u8{0x33} ** 32;
+
+    var frag_buf: [tls.max_ciphertext_record_len]u8 = undefined;
+    var transcript = Sha256.init(.{});
+
+    if (hrr) {
+        // First ClientHello offers no usable key_share -> HelloRetryRequest.
+        var ch1_buf: [1024]u8 = undefined;
+        const ch1 = buildRealClientHello(&ch1_buf, x_kp.public_key, session_id, false);
+        try tcWriteRecord(w, .handshake, ch1);
+        try w.flush();
+
+        var hrr_buf: [512]u8 = undefined;
+        var hrr_copy: [512]u8 = undefined;
+        const rec = try tcReadRecord(r, &hrr_buf);
+        try testing.expectEqual(tls.ContentType.handshake, rec.ct);
+        @memcpy(hrr_copy[0..rec.frag.len], rec.frag);
+        const hrr_msg = hrr_copy[0..rec.frag.len];
+        try assertHelloRetryRequest(hrr_msg, .x25519);
+
+        // Replace ClientHello1 with the synthetic message_hash (RFC 8446 4.4.1).
+        var ch1_hash: [32]u8 = undefined;
+        Sha256.hash(ch1, &ch1_hash, .{});
+        transcript.update(&[_]u8{ @intFromEnum(tls.HandshakeType.message_hash), 0, 0, 32 });
+        transcript.update(&ch1_hash);
+        transcript.update(hrr_msg);
+
+        // Second ClientHello with a real key_share.
+        var ch2_buf: [1024]u8 = undefined;
+        const ch2 = buildRealClientHello(&ch2_buf, x_kp.public_key, session_id, true);
+        try tcWriteRecord(w, .handshake, ch2);
+        try w.flush();
+        transcript.update(ch2);
+    } else {
+        var ch_buf: [1024]u8 = undefined;
+        const ch_msg = buildRealClientHello(&ch_buf, x_kp.public_key, session_id, true);
+        try tcWriteRecord(w, .handshake, ch_msg);
+        try w.flush();
+        transcript.update(ch_msg);
+    }
+    var sh_copy: [1024]u8 = undefined;
+    var sh_len: usize = 0;
+    var server_x_pub: [32]u8 = undefined;
+
+    // Read ServerHello (and possibly CCS interleaving).
+    {
+        const rec = try tcReadRecord(r, &frag_buf);
+        try testing.expectEqual(tls.ContentType.handshake, rec.ct);
+        @memcpy(sh_copy[0..rec.frag.len], rec.frag);
+        sh_len = rec.frag.len;
+        server_x_pub = try tcParseServerKeyShare(sh_copy[0..sh_len]);
+        transcript.update(sh_copy[0..sh_len]);
+    }
+    // Read ChangeCipherSpec.
+    {
+        const rec = try tcReadRecord(r, &frag_buf);
+        try testing.expectEqual(tls.ContentType.change_cipher_spec, rec.ct);
+    }
+
+    const shared = try X25519.scalarmult(x_kp.secret_key, server_x_pub);
+
+    const hello_hash = hashPeek(transcript);
+    const zeros = [_]u8{0} ** 32;
+    const early = Hkdf256.extract(&[1]u8{0}, &zeros);
+    const empty_hash = tls.emptyHash(Sha256);
+    const derived = tls.hkdfExpandLabel(Hkdf256, early, "derived", &empty_hash, 32);
+    const hs_secret = Hkdf256.extract(&derived, &shared);
+    const ap_derived = tls.hkdfExpandLabel(Hkdf256, hs_secret, "derived", &empty_hash, 32);
+    const master = Hkdf256.extract(&ap_derived, &zeros);
+    const c_hs = tls.hkdfExpandLabel(Hkdf256, hs_secret, "c hs traffic", &hello_hash, 32);
+    const s_hs = tls.hkdfExpandLabel(Hkdf256, hs_secret, "s hs traffic", &hello_hash, 32);
+    const c_fin_key = tls.hkdfExpandLabel(Hkdf256, c_hs, "finished", "", 32);
+    const s_fin_key = tls.hkdfExpandLabel(Hkdf256, s_hs, "finished", "", 32);
+    const c_hs_key = tls.hkdfExpandLabel(Hkdf256, c_hs, "key", "", 16);
+    const c_hs_iv = tls.hkdfExpandLabel(Hkdf256, c_hs, "iv", "", 12);
+    const s_hs_key = tls.hkdfExpandLabel(Hkdf256, s_hs, "key", "", 16);
+    const s_hs_iv = tls.hkdfExpandLabel(Hkdf256, s_hs, "iv", "", 12);
+
+    // Read the encrypted server flight (single record for these fixtures).
+    var flight_buf: [tls.max_ciphertext_inner_record_len]u8 = undefined;
+    var flight: []const u8 = undefined;
+    {
+        const rec = try tcReadRecord(r, &frag_buf);
+        try testing.expectEqual(tls.ContentType.application_data, rec.ct);
+        const ct_len = rec.frag.len - Aes128Gcm.tag_length;
+        const tag = rec.frag[ct_len..][0..Aes128Gcm.tag_length].*;
+        try Aes128Gcm.decrypt(flight_buf[0..ct_len], rec.frag[0..ct_len], tag, &rec.header, tcNonce(s_hs_iv, 0), s_hs_key);
+        const inner = std.mem.trimEnd(u8, flight_buf[0..ct_len], "\x00");
+        try testing.expectEqual(@as(u8, @intFromEnum(tls.ContentType.handshake)), inner[inner.len - 1]);
+        flight = inner[0 .. inner.len - 1];
+    }
+
+    // Parse EncryptedExtensions, Certificate, CertificateVerify, Finished.
+    var off: usize = 0;
+    const ee = tcNextHandshake(flight, &off);
+    try testing.expectEqual(@as(u8, @intFromEnum(tls.HandshakeType.encrypted_extensions)), ee[0]);
+    transcript.update(ee);
+    const cert_msg = tcNextHandshake(flight, &off);
+    try testing.expectEqual(@as(u8, @intFromEnum(tls.HandshakeType.certificate)), cert_msg[0]);
+    transcript.update(cert_msg);
+    const th_cert = hashPeek(transcript);
+    const cv = tcNextHandshake(flight, &off);
+    try testing.expectEqual(@as(u8, @intFromEnum(tls.HandshakeType.certificate_verify)), cv[0]);
+    try verifyCertVerify(cert_der, cv, th_cert, expect_scheme);
+    transcript.update(cv);
+    const th_cv = hashPeek(transcript);
+    const sfin = tcNextHandshake(flight, &off);
+    try testing.expectEqual(@as(u8, @intFromEnum(tls.HandshakeType.finished)), sfin[0]);
+    const expected_sfin = tls.hmac(Hmac256, &th_cv, s_fin_key);
+    try testing.expectEqualSlices(u8, &expected_sfin, sfin[4..36]);
+    transcript.update(sfin);
+
+    const handshake_hash = hashPeek(transcript);
+    var verify_data = tls.hmac(Hmac256, &handshake_hash, c_fin_key);
+    if (corrupt) verify_data[0] ^= 0xff;
+
+    // Send ChangeCipherSpec + (encrypted) client Finished.
+    try tcWriteRecord(w, .change_cipher_spec, &.{0x01});
+    {
+        var pt: [4 + 32 + 1]u8 = undefined;
+        pt[0] = @intFromEnum(tls.HandshakeType.finished);
+        std.mem.writeInt(u24, pt[1..4], 32, .big);
+        @memcpy(pt[4..36], &verify_data);
+        pt[36] = @intFromEnum(tls.ContentType.handshake);
+        var rec: [5 + 37 + 16]u8 = undefined;
+        rec[0] = @intFromEnum(tls.ContentType.application_data);
+        wr16(rec[1..3], 0x0303);
+        wr16(rec[3..5], 37 + 16);
+        Aes128Gcm.encrypt(rec[5..][0..37], rec[42..][0..16], &pt, rec[0..5], tcNonce(c_hs_iv, 0), c_hs_key);
+        try w.writeAll(&rec);
+        try w.flush();
+    }
+
+    _ = master;
+
+    // Drain the server thread and check the outcome.
+    c2s.close();
+    s2c.close();
+    thread.join();
+
+    if (corrupt) {
+        try testing.expectEqual(@as(?anyerror, error.TlsDecryptError), ctx.init_err);
+    } else {
+        if (ctx.init_err) |e| return e;
+        try testing.expect(ctx.init_ok);
+    }
+}
+
+test "test-client: server handshake completes and CertificateVerify verifies (ECDSA P-256)" {
+    try runTestClient(&fx.p256_cert_der, fx.p256_key_pkcs8_pem, .ecdsa_secp256r1_sha256, false, false);
+}
+
+test "test-client: server handshake completes and CertificateVerify verifies (Ed25519)" {
+    try runTestClient(&fx.ed25519_cert_der, fx.ed25519_key_pkcs8_pem, .ed25519, false, false);
+}
+
+test "bad-path: tampered client Finished -> server decrypt_error, no crash" {
+    try runTestClient(&fx.p256_cert_der, fx.p256_key_pkcs8_pem, .ecdsa_secp256r1_sha256, true, false);
+}
+
+test "HRR: server sends HelloRetryRequest then completes on the second ClientHello" {
+    try runTestClient(&fx.p256_cert_der, fx.p256_key_pkcs8_pem, .ecdsa_secp256r1_sha256, false, true);
+}
