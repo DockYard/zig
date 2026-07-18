@@ -1,0 +1,54 @@
+{
+  "_about": "BoGo shim-config for the pure-Zig TLS 1.3 server (S5a milestone). DisabledTests lists cases explicitly excluded (each value is its justification). Everything else out of scope is reported as UNIMPLEMENTED at runtime by the shim (exit 89) rather than disabled here; see _scope_notes.",
+
+  "DisabledTests": {
+    "*ECDSA_P521*": "P-521 unsupported: server offers ECDSA P-256/P-384 and Ed25519 only (S5a scope). The runner supplies a P-521 cert/key; Server.init rejects the curve.",
+    "*P-521*": "P-521 unsupported (see above).",
+    "CheckECDSACurve-TLS12": "P-521 curve check over TLS 1.2 (out of scope on both counts).",
+    "*Ed25519*TLS12*": "Ed25519 over TLS 1.2 (server is TLS 1.3-only).",
+    "*RSA_PSS*TLS13*Server*": "RSA-PSS server signatures require an RSA server certificate (S5b).",
+    "Server-Verify-*": "Client-certificate authentication (server verifies the client cert): out of S5a scope.",
+    "Server-VerifyDefault-*": "Client-certificate authentication: out of S5a scope.",
+
+    "*-TLS12": "TLS 1.2 handshake: server is TLS 1.3-only and replies protocol_version (correct downgrade refusal). Cannot be detected before the handshake, so excluded here rather than at runtime.",
+    "*-TLS11": "TLS 1.1 handshake: TLS 1.3-only server.",
+    "*-TLS1": "TLS 1.0 handshake: TLS 1.3-only server.",
+    "NoEd25519-TLS11-ServerAuth-Sign": "TLS 1.1 server-auth handshake: TLS 1.3-only server.",
+    "Basic-Server-ECDHE-*": "TLS 1.2 ECDHE cipher-suite handshakes (ECDHE-named suites are TLS 1.2): TLS 1.3-only server.",
+    "ServerCipherFilter-*": "TLS 1.2 cipher-suite filtering: TLS 1.3-only server.",
+    "ServerAuth-SHA1-Fallback-*": "TLS 1.2 SHA-1 signature fallback: TLS 1.3-only server."
+  },
+
+  "_scope_notes": {
+    "This object is ignored by the runner (unknown JSON keys are dropped) and documents why the large UNIMPLEMENTED bucket is honest rather than a silent drop.": "",
+    "rsa-server-certs": "The runner's DEFAULT server credential is RSA-2048. Our server signs only ECDSA/Ed25519, so PrivateKey.fromPem rejects the RSA key and the shim exits 89 (UNIMPLEMENTED) before connecting. RSA server certificates are the S5b phase. This gates the bulk (~800) of adversarial TLS 1.3 server tests, whose cert is incidental (e.g. BadFinished-Server-TLS13); those bad-path behaviors are covered by the fork's own Server_test.zig.",
+    "tls-1.2-and-below": "Server is TLS 1.3-only. When the runner's client offers only <= TLS 1.2 the server replies protocol_version; the shim cannot detect this before the handshake, so such tests are excluded by the '*TLS13*' run scope (see run.sh) rather than per-name.",
+    "resumption-tickets": "Session resumption / tickets: the shim exits 89 on -resume-count>0.",
+    "early-data-0rtt": "0-RTT / early data: out of scope; reported UNIMPLEMENTED.",
+    "client-auth": "Client certificate authentication (-require-any-client-certificate / -verify-peer): shim exits 89.",
+    "key-update": "Post-handshake KeyUpdate initiated by the shim (-key-update): exits 89 (server-side receive is implemented and covered by Server_test.zig).",
+    "renegotiation": "Not applicable to a TLS 1.3-only server.",
+    "dtls-quic-ech-channelid": "DTLS, QUIC, ECH, Channel ID, delegated credentials, certificate compression: all out of scope; the shim exits 89 on their flags.",
+    "client-mode": "The shim's client mode is implemented as an S4 regression net but gated off for this server milestone (g_client_enabled=false), so all client cases report UNIMPLEMENTED."
+  },
+
+  "ErrorMap": {
+    ":APPLICATION_DATA_INSTEAD_OF_HANDSHAKE:": [":UNEXPECTED_MESSAGE:"],
+    ":UNEXPECTED_RECORD:": [":UNEXPECTED_MESSAGE:"],
+    ":NO_SHARED_CIPHER:": [":HANDSHAKE_FAILURE:"],
+    ":NO_SHARED_GROUP:": [":HANDSHAKE_FAILURE:"],
+    ":WRONG_CURVE:": [":HANDSHAKE_FAILURE:"],
+    ":WRONG_SIGNATURE_TYPE:": [":HANDSHAKE_FAILURE:"],
+    ":NO_COMMON_SIGNATURE_ALGORITHMS:": [":HANDSHAKE_FAILURE:"],
+    ":UNSUPPORTED_PROTOCOL:": [":UNSUPPORTED_PROTOCOL:"],
+    ":WRONG_VERSION_NUMBER:": [":DECODE_ERROR:", ":ILLEGAL_PARAMETER:", ":UNSUPPORTED_PROTOCOL:"],
+    ":DIGEST_CHECK_FAILED:": [":DECRYPTION_FAILED_OR_BAD_RECORD_MAC:"],
+    ":ENCRYPTED_LENGTH_TOO_LONG:": [":RECORD_OVERFLOW:"],
+    ":DECODE_ERROR:": [":DECODE_ERROR:"],
+    ":DECRYPTION_FAILED_OR_BAD_RECORD_MAC:": [":DECRYPTION_FAILED_OR_BAD_RECORD_MAC:"]
+  },
+  "TestErrorMap": {},
+  "TestLocalErrorMap": {},
+  "HalfRTTTickets": 0,
+  "MaxACKBuffer": 0
+}

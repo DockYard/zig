@@ -1,0 +1,3 @@
+# The BoGo runner is fetched on demand at the pinned commit (see PINNED_COMMIT)
+# and never vendored. The built shim binary also lives here. Both are ignored.
+.cache/

@@ -1,0 +1,16 @@
+# BoGo runner (BoringSSL ssl/test/runner) pinned source.
+#
+# We fetch the runner on demand at this exact commit and NEVER vendor it into
+# committed source (it stays under .cache/, which is gitignored).
+#
+# Repository : https://github.com/rustls/boringssl.git   (rustls-testing branch)
+# Commit     : b6a09c71d983cf1ad7b729a7b1b287064bc6fae0
+#
+# Why this fork/commit rather than google/boringssl HEAD: it is the exact,
+# known-good tree rustls conformance-tests against. Pinning it guarantees the
+# `-shim-config` JSON schema (DisabledTests / ErrorMap / TestErrorMap / ...) and
+# the shim wire protocol (shim-id handshake, XOR-0xff data echo, -shim-writes-
+# first, exit-code conventions) match what config.json and bogo_shim.zig target.
+# Sparse-checkout is limited to: go.mod go.sum ssl/test/runner util/testresult.
+BOGO_REPO=https://github.com/rustls/boringssl.git
+BOGO_COMMIT=b6a09c71d983cf1ad7b729a7b1b287064bc6fae0
