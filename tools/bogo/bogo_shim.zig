@@ -11,11 +11,11 @@
 //! makes the shim send a leading "hello". See BoGo `runner.go` (`doExchange`,
 //! `expectedReply`) for the authoritative protocol.
 //!
-//! Scope: TLS 1.3 server (primary) and client (bonus). ECDSA (P-256/P-384) and
-//! Ed25519 certificates only; RSA server certificates are reported as
-//! unimplemented (exit 89). Anything the server cannot honor (TLS < 1.3,
-//! resumption, 0-RTT, client-auth, KeyUpdate, DTLS, QUIC, ECH, ...) exits 89 so
-//! the runner counts it as "unimplemented" rather than failing.
+//! Scope: TLS 1.3 server (primary) and client (bonus). ECDSA (P-256/P-384),
+//! Ed25519, and RSA (RSASSA-PSS) server certificates are supported. Anything
+//! the server cannot honor (TLS < 1.3, resumption, 0-RTT, client-auth,
+//! KeyUpdate, DTLS, QUIC, ECH, ...) exits 89 so the runner counts it as
+//! "unimplemented" rather than failing.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -57,6 +57,10 @@ const Options = struct {
     expect_server_name: ?[]const u8 = null,
     alpn: [16][]const u8 = undefined,
     alpn_len: usize = 0,
+    /// The server's configured CertificateVerify signature-scheme preference,
+    /// in order, from repeated `-signing-prefs` flags.
+    sig_prefs: [16]tls.SignatureScheme = undefined,
+    sig_prefs_len: usize = 0,
 
     fn addAlpn(o: *Options, proto: []const u8) void {
         if (o.alpn_len >= o.alpn.len) fail89("too many ALPN protocols");
@@ -66,6 +70,16 @@ const Options = struct {
 
     fn alpnSlice(o: *const Options) []const []const u8 {
         return o.alpn[0..o.alpn_len];
+    }
+
+    fn addSigPref(o: *Options, scheme: tls.SignatureScheme) void {
+        if (o.sig_prefs_len >= o.sig_prefs.len) fail89("too many signing prefs");
+        o.sig_prefs[o.sig_prefs_len] = scheme;
+        o.sig_prefs_len += 1;
+    }
+
+    fn sigPrefsSlice(o: *const Options) ?[]const tls.SignatureScheme {
+        return if (o.sig_prefs_len > 0) o.sig_prefs[0..o.sig_prefs_len] else null;
     }
 };
 
@@ -114,7 +128,7 @@ const ignored_with_arg = [_][]const u8{
     "-on-retry-expect-cipher",  "-expect-ticket-age-skew",
     "-handshaker-path",         "-application-settings",
     "-expect-msg-callback",     "-max-send-fragment",
-    "-cipher",                  "-signing-prefs",
+    "-cipher",
 };
 
 /// Flags that take no argument and are safe no-ops for a TLS 1.3-only peer.
@@ -183,6 +197,10 @@ fn parseArgs(args: []const [:0]const u8) Options {
             if (o.read_size == 0) o.read_size = 1;
         } else if (std.mem.eql(u8, arg, "-curves")) {
             _ = takeArg(&i, args, arg); // recorded implicitly; server pref is fixed
+        } else if (std.mem.eql(u8, arg, "-signing-prefs")) {
+            // The server's signature-scheme preference, one integer per flag,
+            // in decreasing preference order.
+            o.addSigPref(@enumFromInt(parseInt(u16, takeArg(&i, args, arg))));
         } else if (std.mem.eql(u8, arg, "-select-alpn")) {
             o.addAlpn(takeArg(&i, args, arg));
         } else if (std.mem.eql(u8, arg, "-advertise-alpn")) {
@@ -348,7 +366,10 @@ fn runServer(
     const key_pem = std.Io.Dir.cwd().readFileAlloc(g_io, key_path, arena, .limited(1 << 20)) catch
         quitErr(":CANNOT_READ_KEY_FILE:");
     const key = PrivateKey.fromPem(key_pem) catch |err| switch (err) {
-        error.UnsupportedPrivateKey => fail89("RSA/unsupported server private key"),
+        // ECDSA (P-256/P-384), Ed25519 and RSA (RSASSA-PSS) are supported;
+        // anything else (e.g. an oversized/multi-prime RSA modulus, P-521)
+        // is genuinely unimplemented.
+        error.UnsupportedPrivateKey, error.UnsupportedCurve => fail89("unsupported server private key"),
         else => quitErr(":BAD_PRIVATE_KEY:"),
     };
 
@@ -368,6 +389,10 @@ fn runServer(
         .read_buffer = tls_rbuf,
         .entropy = &entropy,
         .realtime_now = .{ .nanoseconds = @as(i96, fixed_now_seconds) * std.time.ns_per_s },
+        // CSPRNG for the RSASSA-PSS salt and signing blinding (RSA leaf keys).
+        .random = rng,
+        // Honor the runner's configured signature-scheme preference, if any.
+        .signature_scheme_prefs = opts.sigPrefsSlice(),
     };
 
     var server = Server.init(input, output, server_opts) catch |err| failInit(err);

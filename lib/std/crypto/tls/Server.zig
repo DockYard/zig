@@ -12,8 +12,11 @@
 //! but with the roles swapped: outgoing records are protected with the server
 //! traffic keys, incoming records with the client traffic keys.
 //!
-//! Server certificate authentication in this phase covers ECDSA (P-256, P-384)
-//! and Ed25519. RSA server certificates are a later phase.
+//! Server certificate authentication covers ECDSA (P-256, P-384), Ed25519, and
+//! RSA (RSASSA-PSS: rsa_pss_rsae_sha256/sha384/sha512). For an RSA leaf key the
+//! CertificateVerify scheme is negotiated from the client's
+//! signature_algorithms (server preference SHA-256, then SHA-384, SHA-512), and
+//! `Options.random` must supply a CSPRNG for the PSS salt and signing blinding.
 
 const builtin = @import("builtin");
 const native_endian = builtin.cpu.arch.endian();
@@ -106,6 +109,16 @@ pub const Options = struct {
     /// Cryptographically secure random bytes. The pointer is not captured; data
     /// is only read during `init`.
     entropy: *const [entropy_len]u8,
+    /// A cryptographically secure RNG used for the RSASSA-PSS salt and signing
+    /// blinding factor. Required when the leaf key is RSA; ignored (may stay
+    /// null) for the deterministic ECDSA/Ed25519 schemes.
+    random: ?std.Random = null,
+    /// The server's CertificateVerify signature-scheme preference order. When
+    /// provided, the server signs with the first entry that the leaf key can
+    /// produce and the client advertises; entries the key cannot produce are
+    /// skipped. When null, the server uses its built-in preference (for RSA:
+    /// SHA-256, then SHA-384, then SHA-512). The slice is not captured.
+    signature_scheme_prefs: ?[]const tls.SignatureScheme = null,
     /// Current time according to the wall clock / calendar.
     realtime_now: std.Io.Timestamp,
     /// Populated when `error.TlsAlert` is returned from `init`.
@@ -178,13 +191,11 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server 
     // Validate the certificate/key configuration up front.
     if (options.cert_chain.len == 0) return error.TlsConfigInvalid;
     const leaf_parsed = options.cert_chain[0].parse() catch return error.TlsConfigInvalid;
-    const cert_scheme = certScheme(leaf_parsed) orelse return error.TlsConfigInvalid;
-    if (cert_scheme != options.private_key.scheme) return error.TlsConfigInvalid;
-    {
-        var pk_pub_buf: [PrivateKey.max_public_key_len]u8 = undefined;
-        const pk_pub = options.private_key.publicKeyBytes(&pk_pub_buf);
-        if (!mem.eql(u8, pk_pub, leaf_parsed.pubKey())) return error.TlsConfigInvalid;
-    }
+    if (!options.private_key.matchesCertificatePublicKey(leaf_parsed)) return error.TlsConfigInvalid;
+    const key_category = options.private_key.category();
+    // RSA signing needs a CSPRNG for the PSS salt and blinding; fail fast if a
+    // caller configured an RSA key without one.
+    if (key_category == .rsa and options.random == null) return error.TlsConfigInvalid;
 
     // Read and parse the first ClientHello.
     var ch1_buf: [tls.max_ciphertext_record_len]u8 = undefined;
@@ -195,7 +206,10 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server 
 
     const selected_cipher = selectCipher(hello1) orelse
         return fatalCleartextAlert(output, options, .handshake_failure, error.TlsHandshakeFailure);
-    if (!hello1.acceptsScheme(cert_scheme))
+    // Choose the CertificateVerify signature scheme the leaf key will produce,
+    // gated by the client's signature_algorithms. For RSA this negotiates among
+    // rsa_pss_rsae_sha256/384/512 (server preference SHA-256 first).
+    const cert_scheme = chooseCertScheme(key_category, hello1, options.signature_scheme_prefs) orelse
         return fatalCleartextAlert(output, options, .handshake_failure, error.TlsHandshakeFailure);
 
     switch (selected_cipher) {
@@ -399,7 +413,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server 
                 si.bytes("TLS 1.3, server CertificateVerify\x00");
                 si.bytes(&th);
                 var sig_buf: [PrivateKey.max_signature_len]u8 = undefined;
-                const sig = options.private_key.sign(si.buf[0..si.len], &sig_buf) catch
+                const sig = options.private_key.sign(si.buf[0..si.len], &sig_buf, cert_scheme, .{ .random = options.random }) catch
                     return error.TlsSignatureFailed;
 
                 const start = flight.len;
@@ -516,15 +530,47 @@ fn certChainByteLen(cert_chain: []const Certificate) ?usize {
     return total;
 }
 
-fn certScheme(parsed: Certificate.Parsed) ?tls.SignatureScheme {
-    return switch (parsed.pub_key_algo) {
-        .X9_62_id_ecPublicKey => |curve| switch (curve) {
-            .X9_62_prime256v1 => .ecdsa_secp256r1_sha256,
-            .secp384r1 => .ecdsa_secp384r1_sha384,
-            .secp521r1 => null,
+/// Selects the CertificateVerify signature scheme for the leaf key, gated by
+/// the client's advertised signature_algorithms. Returns null when the client
+/// accepts nothing the key can produce (→ handshake_failure).
+///
+/// When `prefs` is supplied (e.g. a configured server signing-preference), the
+/// first entry the key can produce and the client accepts is chosen. Otherwise
+/// the server's built-in preference applies: for ECDSA/Ed25519 the key's single
+/// scheme; for RSA, SHA-256, then SHA-384, then SHA-512.
+fn chooseCertScheme(
+    key_category: PrivateKey.Category,
+    hello: ClientHello,
+    prefs: ?[]const tls.SignatureScheme,
+) ?tls.SignatureScheme {
+    if (prefs) |list| {
+        for (list) |scheme| {
+            if (keyProducesScheme(key_category, scheme) and hello.acceptsScheme(scheme)) return scheme;
+        }
+        return null;
+    }
+    const default_preference: []const tls.SignatureScheme = switch (key_category) {
+        .ecdsa_p256 => &.{.ecdsa_secp256r1_sha256},
+        .ecdsa_p384 => &.{.ecdsa_secp384r1_sha384},
+        .ed25519 => &.{.ed25519},
+        .rsa => &.{ .rsa_pss_rsae_sha256, .rsa_pss_rsae_sha384, .rsa_pss_rsae_sha512 },
+    };
+    for (default_preference) |scheme| {
+        if (hello.acceptsScheme(scheme)) return scheme;
+    }
+    return null;
+}
+
+/// Whether the given leaf-key category can produce `scheme`.
+fn keyProducesScheme(key_category: PrivateKey.Category, scheme: tls.SignatureScheme) bool {
+    return switch (key_category) {
+        .ecdsa_p256 => scheme == .ecdsa_secp256r1_sha256,
+        .ecdsa_p384 => scheme == .ecdsa_secp384r1_sha384,
+        .ed25519 => scheme == .ed25519,
+        .rsa => switch (scheme) {
+            .rsa_pss_rsae_sha256, .rsa_pss_rsae_sha384, .rsa_pss_rsae_sha512 => true,
+            else => false,
         },
-        .curveEd25519 => .ed25519,
-        .rsaEncryption, .rsassa_pss => null,
     };
 }
 

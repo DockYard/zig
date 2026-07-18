@@ -1,20 +1,22 @@
 //! A parsed TLS server private key.
 //!
-//! Supports the key types required by the pure-Zig TLS 1.3 server handshake
-//! (`std.crypto.tls.Server`): ECDSA over NIST P-256 and P-384, and Ed25519.
-//! Keys may be supplied either DER-encoded or PEM-wrapped, in one of:
+//! Supports the key types used by the pure-Zig TLS 1.3 server handshake
+//! (`std.crypto.tls.Server`): ECDSA over NIST P-256 and P-384, Ed25519, and
+//! RSA (RSASSA-PSS signing). Keys may be supplied either DER-encoded or
+//! PEM-wrapped, in one of:
 //!
 //! * PKCS#8 `PrivateKeyInfo` (RFC 5958) — `-----BEGIN PRIVATE KEY-----`
 //! * SEC1 `ECPrivateKey` (RFC 5915)     — `-----BEGIN EC PRIVATE KEY-----`
+//! * PKCS#1 `RSAPrivateKey` (RFC 8017)  — `-----BEGIN RSA PRIVATE KEY-----`
 //!
-//! RSA keys (PKCS#1 `-----BEGIN RSA PRIVATE KEY-----`, or PKCS#8 wrapping an
-//! `rsaEncryption` key) are recognised and rejected with
-//! `error.UnsupportedPrivateKey`; RSA server signing is a later phase. All
-//! parsing is ASN.1/DER over the existing `Certificate.der` element decoder;
-//! no new low-level cryptography is introduced here.
+//! ASN.1/DER decoding uses the bounds-checked `Certificate.der` element
+//! decoder. RSA signing (RSASSA-PSS per RFC 8017 §9.1) is built on the
+//! constant-time modular exponentiation in `std.crypto.ff`; see `signRsaPss`
+//! for the constant-time and blinding argument.
 
 const std = @import("../../std.zig");
 const crypto = std.crypto;
+const ff = crypto.ff;
 const mem = std.mem;
 const tls = crypto.tls;
 const Certificate = crypto.Certificate;
@@ -24,10 +26,24 @@ const EcdsaP256 = crypto.sign.ecdsa.EcdsaP256Sha256;
 const EcdsaP384 = crypto.sign.ecdsa.EcdsaP384Sha384;
 const Ed25519 = crypto.sign.Ed25519;
 
+/// The largest RSA modulus (in bits) accepted for a server private key. Matches
+/// the verify-side limit in `std.crypto.Certificate.rsa`.
+pub const rsa_max_modulus_bits = 4096;
+/// A finite-field modulus wide enough for any accepted RSA key, providing the
+/// constant-time modular exponentiation used for signing.
+const RsaModulus = ff.Modulus(rsa_max_modulus_bits);
+const RsaFe = RsaModulus.Fe;
+/// The byte length of the widest accepted modulus (and therefore the largest
+/// possible RSA signature).
+const rsa_max_modulus_bytes = RsaModulus.Fe.encoded_bytes;
+
 const PrivateKey = @This();
 
-/// The TLS 1.3 signature scheme this key produces in a CertificateVerify
-/// message. Determined entirely by the key type.
+/// The TLS 1.3 signature scheme this key announces in a CertificateVerify
+/// message by default. For ECDSA/Ed25519 it is the only scheme the key can
+/// produce; for RSA it is the server-preferred `rsa_pss_rsae_sha256`, but the
+/// handshake may negotiate `rsa_pss_rsae_sha384`/`_sha512` instead (see
+/// `Server.zig`), and `sign` is told which one to use.
 scheme: tls.SignatureScheme,
 /// The parsed key material, ready to sign.
 key: Key,
@@ -36,23 +52,83 @@ pub const Key = union(enum) {
     ecdsa_p256: EcdsaP256.KeyPair,
     ecdsa_p384: EcdsaP384.KeyPair,
     ed25519: Ed25519.KeyPair,
+    rsa: RsaKey,
 };
 
+/// A parsed RSA private key sufficient for RSASSA-PSS signing.
+///
+/// Only the public modulus `n`, public exponent `e`, and private exponent `d`
+/// are retained: the signing path is the non-CRT `s = m^d mod n`, blinded (see
+/// `signRsaPss`). The CRT parameters (p, q, dP, dQ, qInv) carried by a PKCS#1
+/// key are still structurally validated during parsing, but a CRT-accelerated
+/// path is intentionally not used, because the plain non-CRT exponentiation is
+/// simpler to keep correct, constant-time, and blinded.
+const RsaKey = struct {
+    /// Public modulus, as a finite-field modulus enabling constant-time modexp.
+    n: RsaModulus,
+    /// Private exponent d, reduced into the field (0 < d < n). Secret.
+    d: RsaFe,
+    /// Public exponent e (odd, 3 <= e < 2^32).
+    e: u32,
+    /// Byte length of the modulus, i.e. the fixed length of every signature.
+    modulus_len: usize,
+};
+
+/// The category of a private key, used to select the CertificateVerify
+/// signature scheme independently of the (large) `Key` payload.
+pub const Category = enum { ecdsa_p256, ecdsa_p384, ed25519, rsa };
+
+/// The category of this key.
+pub fn category(pk: *const PrivateKey) Category {
+    return switch (pk.key) {
+        .ecdsa_p256 => .ecdsa_p256,
+        .ecdsa_p384 => .ecdsa_p384,
+        .ed25519 => .ed25519,
+        .rsa => .rsa,
+    };
+}
+
 /// Maximum length of a public key returned by `publicKeyBytes` (uncompressed
-/// SEC1 P-384 point).
+/// SEC1 P-384 point). RSA keys do not use `publicKeyBytes`; they are matched to
+/// a certificate via `matchesCertificatePublicKey`.
 pub const max_public_key_len = EcdsaP384.PublicKey.uncompressed_sec1_encoded_length;
 
-/// Maximum length of a signature produced by `sign` (DER-encoded ECDSA P-384).
-pub const max_signature_len = EcdsaP384.Signature.der_encoded_length_max;
+/// Maximum length of a signature produced by `sign`: the larger of a
+/// DER-encoded ECDSA P-384 signature and a maximum-size RSA signature.
+pub const max_signature_len = @max(EcdsaP384.Signature.der_encoded_length_max, rsa_max_modulus_bytes);
 
 pub const SignError = error{SignatureFailed};
 
+/// Options controlling a signing operation.
+pub const SignOptions = struct {
+    /// Cryptographically secure RNG used for the RSASSA-PSS salt and the
+    /// signing-time blinding factor. Required for RSA keys; ignored for the
+    /// deterministic ECDSA/Ed25519 schemes.
+    random: ?std.Random = null,
+    /// TEST/KAT USE ONLY: force the PSS salt instead of sampling it from
+    /// `random`. MUST be null in production — a fixed or attacker-known salt
+    /// removes the randomization RSASSA-PSS depends on. When set, its length
+    /// must equal the scheme's salt length.
+    pss_salt_override: ?[]const u8 = null,
+};
+
 /// Signs `msg` for a TLS 1.3 CertificateVerify, writing the wire-format
-/// signature into `out` and returning the written slice. ECDSA signatures are
-/// DER-encoded (r, s); Ed25519 signatures are the raw 64-byte encoding. ECDSA
-/// signing is deterministic (RFC 6979) to avoid dependence on nonce quality and
-/// to keep the operation constant-time.
-pub fn sign(pk: *const PrivateKey, msg: []const u8, out: []u8) SignError![]const u8 {
+/// signature into `out` and returning the written slice.
+///
+/// `scheme` selects the concrete algorithm; it must be one this key can
+/// produce. For ECDSA/Ed25519 keys it equals the key's only scheme and the
+/// signature is deterministic (ECDSA is RFC 6979, keeping the operation
+/// constant-time and independent of nonce quality; Ed25519 is the raw 64-byte
+/// encoding). For an RSA key `scheme` selects the RSASSA-PSS hash
+/// (`rsa_pss_rsae_sha256`/`_sha384`/`_sha512`) and `sign_options.random` must
+/// be a CSPRNG (see `signRsaPss`).
+pub fn sign(
+    pk: *const PrivateKey,
+    msg: []const u8,
+    out: []u8,
+    scheme: tls.SignatureScheme,
+    sign_options: SignOptions,
+) SignError![]const u8 {
     switch (pk.key) {
         .ecdsa_p256 => |kp| {
             const signature = kp.sign(msg, null) catch return error.SignatureFailed;
@@ -74,6 +150,231 @@ pub fn sign(pk: *const PrivateKey, msg: []const u8, out: []u8) SignError![]const
             @memcpy(out[0..encoded.len], &encoded);
             return out[0..encoded.len];
         },
+        .rsa => |*rsa_key| return switch (scheme) {
+            .rsa_pss_rsae_sha256 => signRsaPss(rsa_key, crypto.hash.sha2.Sha256, 32, msg, out, sign_options),
+            .rsa_pss_rsae_sha384 => signRsaPss(rsa_key, crypto.hash.sha2.Sha384, 48, msg, out, sign_options),
+            .rsa_pss_rsae_sha512 => signRsaPss(rsa_key, crypto.hash.sha2.Sha512, 64, msg, out, sign_options),
+            else => error.SignatureFailed,
+        },
+    }
+}
+
+/// Produces an RSASSA-PSS signature over `msg` per RFC 8017 §8.1.1 / §9.1.1,
+/// writing `key.modulus_len` big-endian bytes into `out`.
+///
+/// Correctness: EMSA-PSS-ENCODE builds the encoded message `EM`, then the
+/// signature is `s = EM^d mod n`, output fixed-length big-endian.
+///
+/// Constant-time + side-channel defense:
+///   * The core modexp `blinded^d mod n` uses `ff.Modulus.pow`, which is
+///     constant-time with respect to the secret exponent `d` (fixed-window with
+///     `cmov` table lookups).
+///   * Base blinding: a random `r` coprime to `n` is sampled from `random`, and
+///     the signature is computed as `s = ((EM · r^e)^d · r^-1) mod n`. `r^e`
+///     uses the public exponent, and the multiplications by `r^e`/`r^-1` are
+///     constant-time field operations. Blinding decorrelates the secret modexp
+///     input from the (attacker-known) message, defeating timing/DPA analysis
+///     of `d`, and — combined with the self-check below — fault attacks. The
+///     unblinding inverse is `r^-1 = r^(e·d − 2) mod n` (valid because
+///     `r^(e·d−1) ≡ 1 (mod n)` for `r` coprime to `n`), computed with the same
+///     constant-time secret-exponent `powWithEncodedExponent`; this avoids a
+///     separate, harder-to-harden modular-inversion routine.
+///   * EMSA-PSS-ENCODE and MGF1 branch only on public lengths, never on secret
+///     bytes.
+///   * Verify-after-sign: `s^e mod n` is recomputed with the public exponent
+///     and compared against `EM`; a mismatch (blinding slip, fault, or a
+///     non-coprime `r`) fails closed with `error.SignatureFailed` rather than
+///     emitting a signature that could leak the key.
+///
+/// The PSS salt is `sLen` bytes drawn from `sign_options.random` (a CSPRNG),
+/// unless `sign_options.pss_salt_override` forces it for known-answer tests.
+fn signRsaPss(
+    key: *const RsaKey,
+    comptime Hash: type,
+    comptime salt_len: usize,
+    msg: []const u8,
+    out: []u8,
+    sign_options: SignOptions,
+) SignError![]const u8 {
+    const hash_len = Hash.digest_length;
+    const random = sign_options.random orelse return error.SignatureFailed;
+
+    const modulus_len = key.modulus_len;
+    const mod_bits = key.n.bits();
+    // emBits = modBits - 1; emLen = ceil(emBits/8).
+    const em_bits = mod_bits - 1;
+    const em_len = std.math.divCeil(usize, em_bits, 8) catch return error.SignatureFailed;
+    if (em_len > modulus_len or modulus_len > rsa_max_modulus_bytes) return error.SignatureFailed;
+
+    // Determine the PSS salt.
+    var salt: [salt_len]u8 = undefined;
+    if (sign_options.pss_salt_override) |forced| {
+        if (forced.len != salt_len) return error.SignatureFailed;
+        @memcpy(&salt, forced);
+    } else {
+        random.bytes(&salt);
+    }
+
+    // --- EMSA-PSS-ENCODE (RFC 8017 §9.1.1) --------------------------------
+    // 3. If emLen < hLen + sLen + 2, encoding error.
+    if (em_len < hash_len + salt_len + 2) return error.SignatureFailed;
+
+    // 2. mHash = Hash(M).
+    var m_hash: [hash_len]u8 = undefined;
+    Hash.hash(msg, &m_hash, .{});
+
+    // 5. M' = (0x00) x8 || mHash || salt ;  6. H = Hash(M').
+    var h: [hash_len]u8 = undefined;
+    {
+        var hasher = Hash.init(.{});
+        hasher.update(&([_]u8{0} ** 8));
+        hasher.update(&m_hash);
+        hasher.update(&salt);
+        hasher.final(&h);
+    }
+
+    // 9-11. maskedDB = DB xor MGF1(H, emLen-hLen-1); then top bits cleared.
+    // EM = maskedDB || H || 0xbc, assembled directly in `em`.
+    var em: [rsa_max_modulus_bytes]u8 = undefined;
+    const db_len = em_len - hash_len - 1;
+    const db = em[0..db_len];
+    // DB = PS(0x00...) || 0x01 || salt.
+    @memset(db[0 .. db_len - salt_len - 1], 0x00);
+    db[db_len - salt_len - 1] = 0x01;
+    @memcpy(db[db_len - salt_len ..], &salt);
+    // maskedDB = DB xor dbMask.
+    mgf1Xor(Hash, &h, db);
+    // Clear the leftmost 8*emLen - emBits bits of the leftmost octet.
+    const clear_bits: u3 = @intCast(8 * em_len - em_bits);
+    if (clear_bits != 0) db[0] &= @as(u8, 0xff) >> clear_bits;
+    // H and the trailing 0xbc.
+    @memcpy(em[db_len..][0..hash_len], &h);
+    em[em_len - 1] = 0xbc;
+
+    // --- s = EM^d mod n, blinded ------------------------------------------
+    const signature = try rsaModExpBlinded(key, em[0..em_len], random);
+
+    // Fixed-length big-endian output (the modulus octet length).
+    signature.toBytes(out[0..modulus_len], .big) catch return error.SignatureFailed;
+    return out[0..modulus_len];
+}
+
+/// Computes `s = EM^d mod n` using base blinding and a verify-after-sign check.
+/// See `signRsaPss` for the constant-time / blinding rationale.
+fn rsaModExpBlinded(key: *const RsaKey, em: []const u8, random: std.Random) SignError!RsaFe {
+    const n = key.n;
+
+    // EM as a field element. PSS guarantees EM < 2^emBits <= n, so this is
+    // canonical.
+    const m = RsaFe.fromBytes(n, em, .big) catch return error.SignatureFailed;
+
+    // Public exponent as a minimal big-endian byte string.
+    var e_full: [4]u8 = undefined;
+    std.mem.writeInt(u32, &e_full, key.e, .big);
+    var e_off: usize = 0;
+    while (e_off < e_full.len - 1 and e_full[e_off] == 0) e_off += 1;
+    const e_bytes = e_full[e_off..];
+
+    // Sample a blinding factor r in [2, n) and compute r^e mod n (public exp).
+    const r = sampleBlindingFactor(key, random);
+    const r_pow_e = n.powWithEncodedPublicExponent(r, e_bytes, .big) catch return error.SignatureFailed;
+
+    // blinded = EM * r^e ; s_blinded = blinded^d = EM^d * r  (mod n).
+    const blinded = n.mul(m, r_pow_e);
+    const s_blinded = n.pow(blinded, key.d) catch return error.SignatureFailed;
+
+    // r^-1 = r^(e*d - 2) mod n (constant-time secret exponent).
+    const r_inv = rsaBlindingInverse(key, r) catch return error.SignatureFailed;
+    const s = n.mul(s_blinded, r_inv);
+
+    // Verify-after-sign: s^e mod n must equal EM.
+    const check = n.powWithEncodedPublicExponent(s, e_bytes, .big) catch return error.SignatureFailed;
+    if (!check.eql(m)) return error.SignatureFailed;
+
+    return s;
+}
+
+/// Samples a blinding factor `r` uniformly in `[2, n)` from `random`. Values of
+/// `r` that share a factor with `n` (astronomically unlikely) still produce a
+/// correct signature or are caught by the verify-after-sign check.
+fn sampleBlindingFactor(key: *const RsaKey, random: std.Random) RsaFe {
+    const n = key.n;
+    const modulus_len = key.modulus_len;
+    // Number of unused high bits in the top modulus octet; masking them keeps
+    // the candidate below 2^modBits so rejection succeeds within a couple of
+    // tries regardless of how tightly the modulus fills its top octet.
+    const top_free_bits: u3 = @intCast(modulus_len * 8 - n.bits());
+    const one = n.one();
+    var buf: [rsa_max_modulus_bytes]u8 = undefined;
+    while (true) {
+        random.bytes(buf[0..modulus_len]);
+        if (top_free_bits != 0) buf[0] &= @as(u8, 0xff) >> top_free_bits;
+        const candidate = RsaFe.fromBytes(n, buf[0..modulus_len], .big) catch continue;
+        if (candidate.isZero()) continue;
+        if (candidate.eql(one)) continue;
+        return candidate;
+    }
+}
+
+/// Computes `r^-1 mod n` as `r^(e*d - 2) mod n`, using the constant-time
+/// secret-exponent modexp. Correct because `r^(e*d - 1) ≡ 1 (mod n)` for any
+/// `r` coprime to `n` (as `e*d ≡ 1 (mod λ(n))` for a valid RSA key).
+fn rsaBlindingInverse(key: *const RsaKey, r: RsaFe) SignError!RsaFe {
+    const modulus_len = key.modulus_len;
+    // d in little-endian, then ed = d * e, then ed - 2, all little-endian so the
+    // carry/borrow propagate from index 0 upward. Four extra bytes absorb the
+    // <=32-bit multiplier's carry; the buffer is zero-filled beyond that so the
+    // fixed exponent length leaks nothing about the value.
+    var d_le: [rsa_max_modulus_bytes]u8 = undefined;
+    key.d.toBytes(d_le[0..modulus_len], .little) catch return error.SignatureFailed;
+
+    const exp_len = modulus_len + 5;
+    var ed_le = [_]u8{0} ** (rsa_max_modulus_bytes + 8);
+    var carry: u64 = 0;
+    for (0..modulus_len) |i| {
+        const product = @as(u64, d_le[i]) * key.e + carry;
+        ed_le[i] = @truncate(product);
+        carry = product >> 8;
+    }
+    var idx = modulus_len;
+    while (carry != 0) : (idx += 1) {
+        ed_le[idx] = @truncate(carry);
+        carry >>= 8;
+    }
+    // Subtract 2 (e*d >= 3 for any valid RSA key, so no total underflow).
+    var borrow_from: usize = 0;
+    var to_sub: u8 = 2;
+    while (true) {
+        if (ed_le[borrow_from] >= to_sub) {
+            ed_le[borrow_from] -= to_sub;
+            break;
+        }
+        ed_le[borrow_from] = ed_le[borrow_from] -% to_sub;
+        borrow_from += 1;
+        to_sub = 1;
+    }
+
+    return key.n.powWithEncodedExponent(r, ed_le[0..exp_len], .little) catch error.SignatureFailed;
+}
+
+/// XORs `out` in place with `MGF1(seed, out.len)` (RFC 8017 §B.2.1), the mask
+/// generation function used by RSASSA-PSS. Runs in time dependent only on the
+/// public `out.len`.
+fn mgf1Xor(comptime Hash: type, seed: []const u8, out: []u8) void {
+    const hash_len = Hash.digest_length;
+    var counter: u32 = 0;
+    var i: usize = 0;
+    while (i < out.len) : (counter += 1) {
+        var digest: [hash_len]u8 = undefined;
+        var hasher = Hash.init(.{});
+        hasher.update(seed);
+        var counter_bytes: [4]u8 = undefined;
+        std.mem.writeInt(u32, &counter_bytes, counter, .big);
+        hasher.update(&counter_bytes);
+        hasher.final(&digest);
+        const chunk = @min(hash_len, out.len - i);
+        for (0..chunk) |j| out[i + j] ^= digest[j];
+        i += chunk;
     }
 }
 
@@ -84,8 +385,9 @@ pub const ParseError = error{
     InvalidPemBase64,
     /// The DER structure did not match any supported private-key layout.
     MalformedPrivateKey,
-    /// The key algorithm is recognised but not supported by this phase
-    /// (for example RSA), or is entirely unknown.
+    /// The key algorithm is recognised but not supported (for example an RSA
+    /// modulus larger than `rsa_max_modulus_bits`, a multi-prime RSA key), or
+    /// is entirely unknown.
     UnsupportedPrivateKey,
     /// The named curve of an EC key is not supported.
     UnsupportedCurve,
@@ -103,8 +405,8 @@ const oid_prime256v1 = &[_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07 };
 const oid_secp384r1 = &[_]u8{ 0x2B, 0x81, 0x04, 0x00, 0x22 };
 
 /// Maximum size of a DER private key we will decode. Comfortably larger than
-/// any EC or Ed25519 key, and large enough to hold an RSA key we only need to
-/// classify before rejecting.
+/// any EC or Ed25519 key, and large enough to hold a PKCS#1/PKCS#8 RSA key up
+/// to `rsa_max_modulus_bits`.
 const max_der_len = 4096;
 
 /// Parse a PEM-wrapped private key. The first `-----BEGIN <label>-----` block
@@ -121,7 +423,7 @@ pub fn fromPem(pem: []const u8) ParseError!PrivateKey {
     else if (mem.eql(u8, label, "EC PRIVATE KEY"))
         .sec1
     else if (mem.eql(u8, label, "RSA PRIVATE KEY"))
-        return error.UnsupportedPrivateKey
+        .pkcs1_rsa
     else
         return error.UnsupportedPrivateKey;
 
@@ -140,15 +442,16 @@ pub fn fromPem(pem: []const u8) ParseError!PrivateKey {
 }
 
 /// Parse a DER-encoded private key. `kind` selects the top-level layout
-/// (PKCS#8 `PrivateKeyInfo` vs SEC1 `ECPrivateKey`).
+/// (PKCS#8 `PrivateKeyInfo`, SEC1 `ECPrivateKey`, or PKCS#1 `RSAPrivateKey`).
 pub fn fromDer(bytes: []const u8, kind: Kind) ParseError!PrivateKey {
     return switch (kind) {
         .pkcs8 => parsePkcs8(bytes),
         .sec1 => parseSec1(bytes, null),
+        .pkcs1_rsa => parsePkcs1Rsa(bytes),
     };
 }
 
-pub const Kind = enum { pkcs8, sec1 };
+pub const Kind = enum { pkcs8, sec1, pkcs1_rsa };
 
 fn parsePkcs8(bytes: []const u8) ParseError!PrivateKey {
     // PrivateKeyInfo ::= SEQUENCE {
@@ -179,8 +482,75 @@ fn parsePkcs8(bytes: []const u8) ParseError!PrivateKey {
         if (seed.len != Ed25519.KeyPair.seed_length) return error.MalformedPrivateKey;
         return ed25519FromSeed(seed[0..Ed25519.KeyPair.seed_length].*);
     }
-    if (mem.eql(u8, alg_oid_bytes, oid_rsa_encryption)) return error.UnsupportedPrivateKey;
+    if (mem.eql(u8, alg_oid_bytes, oid_rsa_encryption)) {
+        // privateKey ::= OCTET STRING wrapping a PKCS#1 RSAPrivateKey.
+        return parsePkcs1Rsa(bytes[private_key.slice.start..private_key.slice.end]);
+    }
     return error.UnsupportedPrivateKey;
+}
+
+/// Parse a PKCS#1 `RSAPrivateKey` (RFC 8017 Appendix A.1.2):
+///
+///   RSAPrivateKey ::= SEQUENCE {
+///     version, modulus, publicExponent, privateExponent,
+///     prime1, prime2, exponent1, exponent2, coefficient }
+///
+/// The two-prime `version` (0) is required; the CRT members are validated for
+/// structure but not retained (see `RsaKey`). Signing uses only n, e, d.
+fn parsePkcs1Rsa(bytes: []const u8) ParseError!PrivateKey {
+    const seq = try element(bytes, 0, .sequence, .constructed);
+
+    const version = try element(bytes, seq.slice.start, .integer, .primitive);
+    // version 0 = two-prime; a nonzero version means multi-prime, unsupported.
+    if (!isZeroInteger(bytes, version)) return error.UnsupportedPrivateKey;
+
+    const modulus_el = try element(bytes, version.slice.end, .integer, .primitive);
+    const public_exp_el = try element(bytes, modulus_el.slice.end, .integer, .primitive);
+    const private_exp_el = try element(bytes, public_exp_el.slice.end, .integer, .primitive);
+    // Remaining CRT members: prime1, prime2, exponent1, exponent2, coefficient.
+    // Structurally validate each is a well-formed INTEGER within bounds.
+    var idx = private_exp_el.slice.end;
+    inline for (0..5) |_| {
+        const crt_el = try element(bytes, idx, .integer, .primitive);
+        idx = crt_el.slice.end;
+    }
+
+    const modulus_bytes = trimIntegerLeadingZeros(bytes[modulus_el.slice.start..modulus_el.slice.end]);
+    const public_exp_bytes = trimIntegerLeadingZeros(bytes[public_exp_el.slice.start..public_exp_el.slice.end]);
+    const private_exp_bytes = trimIntegerLeadingZeros(bytes[private_exp_el.slice.start..private_exp_el.slice.end]);
+
+    // Reject a modulus wider than the supported field before it reaches the
+    // fixed-size finite-field decoder (which would otherwise return Overflow).
+    if (modulus_bytes.len > rsa_max_modulus_bytes) return error.UnsupportedPrivateKey;
+    const n = RsaModulus.fromBytes(modulus_bytes, .big) catch return error.MalformedPrivateKey;
+    const mod_bits = n.bits();
+    if (mod_bits < 512) return error.MalformedPrivateKey;
+    const modulus_len = std.math.divCeil(usize, mod_bits, 8) catch return error.MalformedPrivateKey;
+
+    // Public exponent: odd, 3 <= e < 2^32.
+    if (public_exp_bytes.len == 0 or public_exp_bytes.len > 4) return error.MalformedPrivateKey;
+    var e: u32 = 0;
+    for (public_exp_bytes) |b| e = (e << 8) | b;
+    if (e < 3 or e & 1 == 0) return error.MalformedPrivateKey;
+
+    // Private exponent d, reduced into the field: 0 < d < n.
+    const d = RsaFe.fromBytes(n, private_exp_bytes, .big) catch return error.MalformedPrivateKey;
+    if (d.isZero()) return error.MalformedPrivateKey;
+
+    return .{
+        .scheme = .rsa_pss_rsae_sha256,
+        .key = .{ .rsa = .{ .n = n, .d = d, .e = e, .modulus_len = modulus_len } },
+    };
+}
+
+/// Returns `int_bytes` with any leading 0x00 padding octets removed. DER
+/// INTEGERs are big-endian two's complement, so a positive value whose top bit
+/// is set carries one leading 0x00; unsigned RSA integers may also be
+/// zero-padded by some encoders.
+fn trimIntegerLeadingZeros(int_bytes: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i < int_bytes.len and int_bytes[i] == 0) i += 1;
+    return int_bytes[i..];
 }
 
 const Curve = enum { p256, p384 };
@@ -252,7 +622,7 @@ fn ecdsaFromScalar(
     return switch (tag_template) {
         .ecdsa_p256 => .{ .scheme = scheme, .key = .{ .ecdsa_p256 = key_pair } },
         .ecdsa_p384 => .{ .scheme = scheme, .key = .{ .ecdsa_p384 = key_pair } },
-        .ed25519 => unreachable,
+        .ed25519, .rsa => unreachable,
     };
 }
 
@@ -310,5 +680,39 @@ pub fn publicKeyBytes(pk: *const PrivateKey, buf: []u8) []const u8 {
             @memcpy(buf[0..raw.len], &raw);
             break :blk buf[0..raw.len];
         },
+        // RSA public keys are not a single fixed-length point; certificate
+        // matching for RSA goes through `matchesCertificatePublicKey`, which
+        // compares the modulus and exponent directly.
+        .rsa => unreachable,
     };
+}
+
+/// Returns whether this private key corresponds to the public key in `parsed`.
+///
+/// For ECDSA/Ed25519 the raw public-key encodings are compared; for RSA the
+/// certificate's `RSAPublicKey` modulus and exponent are compared against this
+/// key's, avoiding any dependence on canonical DER re-encoding.
+pub fn matchesCertificatePublicKey(pk: *const PrivateKey, parsed: Certificate.Parsed) bool {
+    switch (pk.key) {
+        .ecdsa_p256, .ecdsa_p384, .ed25519 => {
+            var buf: [max_public_key_len]u8 = undefined;
+            return mem.eql(u8, pk.publicKeyBytes(&buf), parsed.pubKey());
+        },
+        .rsa => |*rsa_key| {
+            if (parsed.pub_key_algo != .rsaEncryption) return false;
+            const cert_key = Certificate.rsa.PublicKey.parseDer(parsed.pubKey()) catch return false;
+            // Compare exponent by value.
+            const cert_exp = trimIntegerLeadingZeros(cert_key.exponent);
+            if (cert_exp.len == 0 or cert_exp.len > 4) return false;
+            var cert_e: u32 = 0;
+            for (cert_exp) |b| cert_e = (cert_e << 8) | b;
+            if (cert_e != rsa_key.e) return false;
+            // Compare modulus by value (both minimal big-endian).
+            const cert_mod = trimIntegerLeadingZeros(cert_key.modulus);
+            if (cert_mod.len != rsa_key.modulus_len) return false;
+            var key_mod: [rsa_max_modulus_bytes]u8 = undefined;
+            rsa_key.n.toBytes(key_mod[0..rsa_key.modulus_len], .big) catch return false;
+            return mem.eql(u8, cert_mod, key_mod[0..rsa_key.modulus_len]);
+        },
+    }
 }

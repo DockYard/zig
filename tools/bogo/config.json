@@ -6,7 +6,6 @@
     "*P-521*": "P-521 unsupported (see above).",
     "CheckECDSACurve-TLS12": "P-521 curve check over TLS 1.2 (out of scope on both counts).",
     "*Ed25519*TLS12*": "Ed25519 over TLS 1.2 (server is TLS 1.3-only).",
-    "*RSA_PSS*TLS13*Server*": "RSA-PSS server signatures require an RSA server certificate (S5b).",
     "Server-Verify-*": "Client-certificate authentication (server verifies the client cert): out of S5a scope.",
     "Server-VerifyDefault-*": "Client-certificate authentication: out of S5a scope.",
 
@@ -21,7 +20,7 @@
 
   "_scope_notes": {
     "This object is ignored by the runner (unknown JSON keys are dropped) and documents why the large UNIMPLEMENTED bucket is honest rather than a silent drop.": "",
-    "rsa-server-certs": "The runner's DEFAULT server credential is RSA-2048. Our server signs only ECDSA/Ed25519, so PrivateKey.fromPem rejects the RSA key and the shim exits 89 (UNIMPLEMENTED) before connecting. RSA server certificates are the S5b phase. This gates the bulk (~800) of adversarial TLS 1.3 server tests, whose cert is incidental (e.g. BadFinished-Server-TLS13); those bad-path behaviors are covered by the fork's own Server_test.zig.",
+    "rsa-server-certs": "IMPLEMENTED in S5b: the runner's DEFAULT server credential is RSA-2048, and the server now signs RSASSA-PSS (rsa_pss_rsae_sha256/384/512), so those ~800 adversarial TLS 1.3 server cases (e.g. BadFinished-Server-TLS13) now RUN instead of reporting UNIMPLEMENTED. The RSA-PSS server-signature cases previously disabled here are likewise enabled.",
     "tls-1.2-and-below": "Server is TLS 1.3-only. When the runner's client offers only <= TLS 1.2 the server replies protocol_version; the shim cannot detect this before the handshake, so such tests are excluded by the '*TLS13*' run scope (see run.sh) rather than per-name.",
     "resumption-tickets": "Session resumption / tickets: the shim exits 89 on -resume-count>0.",
     "early-data-0rtt": "0-RTT / early data: out of scope; reported UNIMPLEMENTED.",
