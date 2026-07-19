@@ -635,6 +635,21 @@ pub fn flush(
     }
 }
 
+/// Whether `handle` refers to a file owned by `comp.link_inputs` — a
+/// precompiled input (object, archive, or shared library) spliced into the link
+/// line and opened once for the Compilation's entire lifetime. The MachO linker
+/// borrows these handles in `file_handles` while classifying inputs, but must
+/// not close them: the object-input flush re-reads them on every warm rebuild.
+/// Two distinct open files never share a descriptor, so comparing the raw
+/// handle uniquely identifies a borrowed input.
+fn linkInputOwnsHandle(comp: *Compilation, handle: File.Handle) bool {
+    for (comp.link_inputs) |input| {
+        const path_and_file = input.pathAndFile() orelse continue;
+        if (path_and_file[1].handle == handle.handle) return true;
+    }
+    return false;
+}
+
 fn resetObjectInputFlushState(self: *MachO) !void {
     const comp = self.base.comp;
     const gpa = comp.gpa;
@@ -642,7 +657,19 @@ fn resetObjectInputFlushState(self: *MachO) !void {
 
     assert(self.zig_object == null);
 
+    // Close only the file handles this linker opened itself for the previous
+    // object-input flush. Handles that belong to `comp.link_inputs` — the
+    // precompiled inputs spliced into the link line (e.g. Zap's concurrency
+    // kernel object, added once via `addLinkObjectFile`) — are owned by the
+    // Compilation and opened a single time for its whole lifetime. This flush
+    // re-classifies them on every warm rebuild, so they MUST stay open across
+    // this reset. Closing one freed a descriptor whose number the freshly
+    // emitted `<name>_zcu.o` immediately reused at `openObjectInput`, so the
+    // stale kernel handle then read the ZCU object's bytes — making the ZCU's
+    // own symbols (`_main`, the runtime atomics) appear defined twice and the
+    // link fail with a duplicate-symbol diagnostic misattributed to the kernel.
     for (self.file_handles.items) |handle| {
+        if (linkInputOwnsHandle(comp, handle)) continue;
         handle.close(io);
     }
     self.file_handles.clearRetainingCapacity();
