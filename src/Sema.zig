@@ -1161,6 +1161,18 @@ fn analyzeBodyInner(
             }, inst });
         }
 
+        // ZAP DIAGNOSTIC GUARD: a malformed ZIR body (an error-sentinel
+        // instruction index emitted by a front-end bug) would otherwise die
+        // as a bare index-out-of-bounds with no attribution — name the file
+        // and index so the producing emission can be found.
+        if (@intFromEnum(inst) >= tags.len) {
+            const oob_file_index = block.src_base_inst.resolveFile(&zcu.intern_pool);
+            const oob_file = zcu.fileByIndex(oob_file_index);
+            std.debug.panic("Sema: ZIR instruction index {d} out of bounds (len {d}) in {f} while analyzing {f} (body index {d} of {d})", .{
+                @intFromEnum(inst), tags.len, oob_file.path.fmt(zcu.comp),
+                zcu.fmtAnalUnit(sema.owner), i, body.len,
+            });
+        }
         const air_ref: Air.Inst.Ref = inst: switch (tags[@intFromEnum(inst)]) {
             // zig fmt: off
             .alloc                        => try sema.zirAlloc(block, inst),
