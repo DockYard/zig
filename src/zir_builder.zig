@@ -2142,6 +2142,21 @@ pub const FuncBody = struct {
 
     /// Add an integer literal instruction. Returns a Ref to the result.
     pub fn addInt(self: *FuncBody, value: i64) !Zir.Inst.Ref {
+        // ZIR `.int` payloads are UNSIGNED by contract — AstGen never emits
+        // a negative `.int`; a negative literal is `negate(int(magnitude))`.
+        // Bit-casting a negative through the unsigned payload produced a
+        // huge positive comptime_int: silently-never-matching switch case
+        // values (a Zap `case n { -1 -> … }` arm could never fire).
+        if (value < 0) {
+            // `-value` would overflow for i64-MIN; the magnitude of MIN is
+            // exactly `1 << 63`, representable unsigned.
+            const magnitude: u64 = if (value == std.math.minInt(i64))
+                @as(u64, 1) << 63
+            else
+                @intCast(-value);
+            const magnitude_ref = try self.emitBodyInst(.int, Builder.encodeInt(magnitude));
+            return self.addNegate(magnitude_ref);
+        }
         return self.emitBodyInst(.int, Builder.encodeInt(@bitCast(value)));
     }
 
