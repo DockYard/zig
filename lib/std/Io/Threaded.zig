@@ -18900,3 +18900,38 @@ pub fn closeFd(fd: posix.fd_t) void {
         else => recoverableOsBugDetected(), // unexpected failure
     }
 }
+
+test "P0-13 copyCanon: an over-long canonname yields no canonical name, never an OOB write (I2, I3)" {
+    // A getaddrinfo-returned canonname is attacker-influenced and arbitrarily
+    // long; copyCanon used to @memcpy it into the fixed
+    // `canonical_name_buffer` unchecked (stack smash in optimized builds,
+    // safety panic in checked ones). The fixed contract: an over-long
+    // canonname yields NO canonical name (typed), and not one byte is
+    // written out of bounds.
+    var buf: [HostName.max_len]u8 = undefined;
+    const oversized = "a." ** 150; // 300 bytes — exceeds the buffer
+    try std.testing.expectEqual(@as(?HostName, null), copyCanon(&buf, oversized));
+}
+
+test "P0-13 lookupHostsReader: a 33-line hosts fixture caps at max_results, typed truncation (I4, I5)" {
+    // Thirty-three matching lines — one more than the 32-deep queue that
+    // used to self-deadlock a resolve-then-drain consumer. The producer
+    // stops deterministically at the caller's max_results; truncation is a
+    // typed outcome (I5), and no insertion past the cap is ever attempted,
+    // so an undrained queue can never block the producer (I4).
+    const t = &std.testing.io_instance;
+    const input = comptime blk: {
+        var s: []const u8 = "";
+        for (1..34) |i| s = s ++ std.fmt.comptimePrint("10.0.0.{d} many.test\n", .{i});
+        break :blk s;
+    };
+    var reader: Io.Reader = .fixed(input);
+    var buffer: [9]HostName.LookupResult = undefined; // max_results + the canonical-name slot
+    var queue: Io.Queue(HostName.LookupResult) = .init(&buffer);
+    var producer: HostName.ResultProducer = .init(&queue, 8);
+    const host_name = try HostName.init("many.test");
+    try t.lookupHostsReader(host_name, &producer, .{ .port = 80 }, &reader);
+    const summary = producer.summary();
+    try std.testing.expectEqual(8, summary.addresses);
+    try std.testing.expect(summary.truncated);
+}

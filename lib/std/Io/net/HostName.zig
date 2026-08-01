@@ -77,8 +77,10 @@ test validate {
     try validate("a.b.c.d.e.f.g");
     try validate("127.0.0.1"); // Also a valid hostname
     try validate("a" ** 63 ++ ".com"); // Label exactly 63 chars (valid)
-    try validate("a." ** 127 ++ "a"); // Total length 255 (valid)
-    try validate("a." ** 127 ++ "a."); // Total length 255 + trailing dot (valid)
+    // P0-13 (I1): the textual contract is 253 bytes excluding at most one
+    // trailing root dot — the wire form then never exceeds 255 octets.
+    try validate("a." ** 126 ++ "a"); // Textual length 253 — the maximum (valid)
+    try validate("a." ** 126 ++ "a."); // Textual length 253 + trailing root dot (valid)
 
     // Invalid hostnames
     try std.testing.expectError(error.InvalidHostName, validate(""));
@@ -95,6 +97,13 @@ test validate {
     try std.testing.expectError(error.InvalidHostName, validate("a" ** 64 ++ ".com")); // Label length 64 (too long)
     try std.testing.expectError(error.NameTooLong, validate("a." ** 127 ++ "ab")); // Total length 256 (too long)
     try std.testing.expectError(error.NameTooLong, validate("a." ** 127 ++ "ab.")); // Total length 256 + trailing dot (too long)
+    // P0-13 (I1, I3): 254/255-byte names were accepted before the remediation,
+    // but their wire form exceeds 255 octets — they must fail typed
+    // (`error.NameTooLong`), identically in every optimize mode.
+    try std.testing.expectError(error.NameTooLong, validate("a." ** 126 ++ "aa")); // Textual length 254 (too long)
+    try std.testing.expectError(error.NameTooLong, validate("a." ** 126 ++ "aa.")); // Textual length 254 + root dot (too long)
+    try std.testing.expectError(error.NameTooLong, validate("a." ** 127 ++ "a")); // Textual length 255 (too long)
+    try std.testing.expectError(error.NameTooLong, validate("a." ** 127 ++ "a.")); // Textual length 255 + root dot (too long)
 }
 
 pub fn init(bytes: []const u8) ValidateError!HostName {
@@ -506,4 +515,167 @@ test ResolvConf {
 
     try rc.parse(std.testing.io, &reader);
     try std.testing.expectEqual(3, rc.nameservers().len);
+}
+
+fn testResolvConf() ResolvConf {
+    return .{
+        .nameservers_buffer = undefined,
+        .nameservers_len = 0,
+        .search_buffer = undefined,
+        .search_len = 0,
+        .ndots = 1,
+        .timeout_seconds = 5,
+        .attempts = 2,
+    };
+}
+
+test "P0-13 ResolvConf: out-of-range numeric options clamp, never fault (I10)" {
+    // `attempts:0` reached `std.time.ns_per_s / rc.attempts` in the pure-DNS
+    // backend — a division-by-zero panic in checked builds, UB in optimized
+    // ones. The documented policy is resolv.conf(5)-style clamping:
+    // attempts [1, 10], timeout [1, 60], ndots [0, 15] — out-of-range
+    // numerics clamp, never fault.
+    {
+        var reader: Io.Reader = .fixed("options attempts:0 timeout:0 ndots:0\n");
+        var rc = testResolvConf();
+        try rc.parse(std.testing.io, &reader);
+        try std.testing.expectEqual(1, rc.attempts);
+        try std.testing.expectEqual(1, rc.timeout_seconds);
+        try std.testing.expectEqual(0, rc.ndots);
+    }
+    {
+        var reader: Io.Reader = .fixed("options attempts:99 timeout:99 ndots:99\n");
+        var rc = testResolvConf();
+        try rc.parse(std.testing.io, &reader);
+        try std.testing.expectEqual(10, rc.attempts);
+        try std.testing.expectEqual(60, rc.timeout_seconds);
+        try std.testing.expectEqual(15, rc.ndots);
+    }
+}
+
+// Declared LAST among the P0-13 parse tests: against the unfixed code this
+// test panics (Debug/ReleaseSafe) or silently overwrites the stack
+// (ReleaseFast/ReleaseSmall) instead of failing an assertion — that mode-
+// dependent memory corruption IS the defect under test. After the fix it
+// passes identically in every optimize mode.
+test "P0-13 ResolvConf: an oversized search directive is ignored whole, never memcpy'd (I2, I10)" {
+    // A search/domain line longer than `max_len` used to be @memcpy'd into
+    // the fixed `search_buffer` with no length check. The documented policy:
+    // the WHOLE directive is ignored — `search_len` stays 0, no write
+    // occurs, and parse succeeds.
+    const input = "search " ++ "a." ** 150 ++ "\n"; // a 300-byte domain
+    var reader: Io.Reader = .fixed(input);
+    var rc = testResolvConf();
+    try rc.parse(std.testing.io, &reader);
+    try std.testing.expectEqual(0, rc.search_len);
+}
+
+test "P0-13: one hostname length contract, single-sourced constants (I1)" {
+    // The textual contract — 253 bytes excluding at most one trailing root
+    // dot (254 with it), the wire form never exceeding 255 octets — is
+    // defined ONCE here; validate/init/expand, canonical_name_buffer sizing,
+    // the DNS query writer, and the libc/windows backends all derive from
+    // these constants. No seam restates the number.
+    try std.testing.expectEqual(253, max_len);
+    try std.testing.expectEqual(254, max_len_with_root_dot);
+    try std.testing.expectEqual(255, wire_max_len);
+}
+
+test "P0-13 normalize: the single root-dot-stripping validator (I1, I3)" {
+    const plain = try normalize("example.com");
+    try std.testing.expectEqualStrings("example.com", plain.name);
+    try std.testing.expect(!plain.had_root_dot);
+
+    const rooted = try normalize("example.com.");
+    try std.testing.expectEqualStrings("example.com", rooted.name);
+    try std.testing.expect(rooted.had_root_dot);
+
+    // The boundary matrix — the same outcomes `validate` must give.
+    try std.testing.expectEqual(253, (try normalize("a." ** 126 ++ "a")).name.len);
+    try std.testing.expectEqual(253, (try normalize("a." ** 126 ++ "a.")).name.len);
+    try std.testing.expectError(error.NameTooLong, normalize("a." ** 126 ++ "aa")); // 254
+    try std.testing.expectError(error.NameTooLong, normalize("a." ** 126 ++ "aa.")); // 254 + dot
+    try std.testing.expectError(error.NameTooLong, normalize("a." ** 127 ++ "a")); // 255
+    try std.testing.expectError(error.NameTooLong, normalize("a." ** 127 ++ "a.")); // 255 + dot
+    try std.testing.expectError(error.NameTooLong, normalize("a." ** 127 ++ "ab")); // 256
+    try std.testing.expectError(error.NameTooLong, normalize("a." ** 127 ++ "ab.")); // 256 + dot
+    try std.testing.expectError(error.InvalidHostName, normalize(""));
+    try std.testing.expectError(error.InvalidHostName, normalize("a" ** 64 ++ ".com"));
+}
+
+test "P0-13 appendSearchDomain: checked suffix append, oversized candidates skipped (I2)" {
+    // The search-suffix candidate builder reserves the '.' separator and the
+    // suffix bytes BEFORE writing and reports no-fit as `null` (the candidate
+    // is skipped, falling through to the bare-name lookup) — a maximal
+    // 253-byte name plus any suffix can never overflow the destination, in
+    // any optimize mode.
+    var buf: [max_len]u8 = undefined;
+    const fitted = appendSearchDomain(&buf, "host", "example.org");
+    try std.testing.expectEqualStrings("host.example.org", fitted.?);
+    const maximal = "a." ** 126 ++ "a"; // textual length 253
+    try std.testing.expectEqual(@as(?[]const u8, null), appendSearchDomain(&buf, maximal, "example.org"));
+}
+
+test "P0-13 lookup: typed LookupSummary with caller-chosen max_results (I4, I5, I6)" {
+    // The producer cap is threaded through lookup and enforced BEFORE every
+    // insertion in every backend; truncation is a typed outcome, never a
+    // silent discard and never a block on an undrained queue. Loopback is
+    // answered by every backend without network access.
+    var buffer: [9]LookupResult = undefined; // max_results + the canonical-name slot
+    var queue: Io.Queue(LookupResult) = .init(&buffer);
+    const host_name = try init("localhost");
+    const summary = try host_name.lookup(std.testing.io, &queue, .{
+        .port = 80,
+        .max_results = 8,
+    });
+    try std.testing.expect(summary.addresses >= 1);
+    try std.testing.expect(summary.addresses <= 8);
+    try std.testing.expect(!summary.truncated);
+    // The stream is closed exactly once by lookup (I6): the buffered results
+    // drain, then Closed.
+    var drained: usize = 0;
+    while (queue.getOneUncancelable(std.testing.io)) |_| {
+        drained += 1;
+    } else |err| switch (err) {
+        error.Closed => {},
+    }
+    try std.testing.expectEqual(summary.addresses, drained);
+}
+
+test "P0-13 ResultProducer: caps at max_results, reports truncation, never over-inserts (I4, I5)" {
+    // The generic capped-insert mechanic every backend wraps its result
+    // insertion in. Forty records offered with max_results 8: exactly 8
+    // addresses enter the queue and the rest count as truncation. With queue
+    // capacity max_results + 1 (the canonical-name slot) the producer NEVER
+    // blocks — no ninth address insertion is ever attempted — which is what
+    // makes a >capacity DNS answer unable to deadlock an undrained queue.
+    const io = std.Io.failing;
+    var buffer: [9]LookupResult = undefined;
+    var queue: Io.Queue(LookupResult) = .init(&buffer);
+    var producer: ResultProducer = .init(&queue, 8);
+
+    var i: u8 = 0;
+    while (i < 40) : (i += 1) {
+        try producer.putAddress(io, .{ .ip4 = .{ .bytes = .{ 192, 0, 2, i }, .port = 80 } });
+    }
+    // The +1 slot always fits the single canonical name, even at the cap.
+    try producer.putCanonicalName(io, try init("example.com"));
+
+    const summary = producer.summary();
+    try std.testing.expectEqual(8, summary.addresses);
+    try std.testing.expect(summary.truncated);
+
+    queue.close(io); // the caller's deferred close (I6), exactly once
+    var addresses: usize = 0;
+    var canonical_names: usize = 0;
+    while (queue.getOneUncancelable(io)) |result| {
+        switch (result) {
+            .address => addresses += 1,
+            .canonical_name => canonical_names += 1,
+        }
+    } else |err| switch (err) {
+        error.Closed => {},
+    }
+    try std.testing.expectEqual(8, addresses);
+    try std.testing.expectEqual(1, canonical_names);
 }
