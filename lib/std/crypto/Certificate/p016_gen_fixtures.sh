@@ -173,6 +173,38 @@ csr dupleaf.key "/CN=dup.example" dupleaf.csr
 printf '%s\nsubjectAltName=DNS:dup.example\n' "$EE_EXTS" > ee_dup.ext
 issue dupleaf.csr dup_intermediate.pem dupint.key ee_dup.ext dup_leaf.pem
 
+# --- cross-signed clique corpus (path-search work-boundedness attack) ---------
+# 4+4 same-subject CA certificates: the A-side embeds key A and is signed by
+# key B; the B-side embeds key B and is signed by key A. From the clique leaf
+# (signed by key A), EVERY unused opposite-side certificate is a
+# signature-valid issuer candidate at EVERY level of the path search — an
+# unbounded backtracking exploration attempts ~2.2k signature verifications
+# here, with growth exponential in the clique size. Depth bounds alone cannot
+# stop this (the clique fits inside max_intermediates): the search must be
+# WORK-BOUNDED (the caller's signature-verification budget) so the flight is
+# denied in bounded CPU.
+genkey cliquea.key
+genkey cliqueb.key
+printf 'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n' > clique_ca.ext
+# Issuer-name carriers: the -CA argument supplies the issuer NAME for the
+# issued certificate; the signature itself comes from -CAkey.
+openssl req -x509 -new -key cliquea.key -subj "/CN=P0-16 Clique CA" -days 7300 \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" -out clique_a_carrier.pem 2>/dev/null
+openssl req -x509 -new -key cliqueb.key -subj "/CN=P0-16 Clique CA" -days 7300 \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" -out clique_b_carrier.pem 2>/dev/null
+for i in 1 2 3 4; do
+    csr cliquea.key "/CN=P0-16 Clique CA" "clique_a$i.csr"
+    issue "clique_a$i.csr" clique_b_carrier.pem cliqueb.key clique_ca.ext "clique_a$i.pem"
+    csr cliqueb.key "/CN=P0-16 Clique CA" "clique_b$i.csr"
+    issue "clique_b$i.csr" clique_a_carrier.pem cliquea.key clique_ca.ext "clique_b$i.pem"
+done
+genkey cliqueleaf.key
+csr cliqueleaf.key "/CN=clique-victim.example" clique_leaf.csr
+printf '%s\nsubjectAltName=DNS:clique-victim.example\n' "$EE_EXTS" > ee_clique.ext
+issue clique_leaf.csr clique_a_carrier.pem cliquea.key ee_clique.ext clique_leaf.pem
+
 # --- DER conversions -----------------------------------------------------------
 for name in root_ca intermediate attacker_ee forged_victim good_victim \
     no_bc_intermediate no_bc_leaf no_kcs_ca no_kcs_leaf \
@@ -180,7 +212,9 @@ for name in root_ca intermediate attacker_ee forged_victim good_victim \
     nc_intermediate nc_ok_leaf nc_outside_leaf nc_excluded_leaf \
     crit_unknown_leaf noncrit_unknown_leaf \
     ip_leaf ip6_leaf dns_quad_leaf cn_quad_leaf wildcard_leaf \
-    rootdup_a rootdup_b dup_intermediate dup_leaf; do
+    rootdup_a rootdup_b dup_intermediate dup_leaf \
+    clique_a1 clique_a2 clique_a3 clique_a4 \
+    clique_b1 clique_b2 clique_b3 clique_b4 clique_leaf; do
     der "$name.pem" "$name.der"
 done
 
@@ -197,6 +231,8 @@ names = [
     "crit_unknown_leaf", "noncrit_unknown_leaf",
     "ip_leaf", "ip6_leaf", "dns_quad_leaf", "cn_quad_leaf", "wildcard_leaf",
     "rootdup_a", "rootdup_b", "dup_intermediate", "dup_leaf",
+    "clique_a1", "clique_a2", "clique_a3", "clique_a4",
+    "clique_b1", "clique_b2", "clique_b3", "clique_b4", "clique_leaf",
 ]
 
 lines = []
@@ -207,6 +243,9 @@ lines.append("// The audited attack chain: root_ca -> intermediate -> attacker_e
 lines.append("// CA:FALSE end-entity cert) -> forged_victim (issuer = attacker_ee, SAN dNSName")
 lines.append("// victim.example). Every adjacent signature edge verifies; no edge asks whether")
 lines.append("// the issuer is a CA. good_victim is the legitimate control (intermediate-issued).")
+lines.append("// The clique_* corpus is the work-boundedness attack: 4+4 same-subject CAs,")
+lines.append("// A-side signed by key B and B-side by key A, so every unused opposite-side")
+lines.append("// certificate is a signature-valid issuer candidate at every search level.")
 for name in names:
     with open(f"{name}.der", "rb") as f:
         data = f.read()

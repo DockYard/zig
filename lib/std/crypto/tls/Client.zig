@@ -203,6 +203,7 @@ pub const InitError = error{
     CertificateUnsupportedCriticalExtension,
     CertificatePurposeMismatch,
     CertificateIssuerNotFound,
+    CertificateVerificationBudgetExceeded,
     CertificatePlatformTrustDenied,
     TlsCertificateNotVerified,
     TlsBadSignatureScheme,
@@ -721,13 +722,20 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                                     // typed denial. Presented intermediates
                                     // are never anchors; every CA in the
                                     // constructed path carries BC CA:TRUE,
-                                    // keyCertSign, and a bounded pathLen.
-                                    var path = try Certificate.verifyPath(ca.gpa, leaf, presented[1..], ca.bundle, .{
+                                    // keyCertSign, and a bounded pathLen. The
+                                    // caller-supplied buffer keeps the
+                                    // verification hot path allocation-free,
+                                    // and the default signature-verification
+                                    // budget bounds attacker-controlled
+                                    // search work.
+                                    const max_intermediates = 8;
+                                    var path_buffer: [max_intermediates + 2]Certificate.Parsed = undefined;
+                                    _ = try Certificate.verifyPath(&path_buffer, leaf, presented[1..], ca.bundle, .{
                                         .now_sec = now_sec,
                                         .required_eku = .server_auth,
                                         .allowed_signature_algorithms = &allowed_signature_algorithms,
+                                        .max_intermediates = max_intermediates,
                                     });
-                                    path.deinit(ca.gpa);
                                 }
                                 // The platform-authoritative gate (macOS
                                 // SecTrust): when requested, the platform

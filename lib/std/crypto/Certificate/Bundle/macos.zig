@@ -253,7 +253,7 @@ pub fn evaluatePlatformTrust(
     // The SSL policy for the TYPED identity: a DNS name is passed through
     // byte-identically; an IP identity is formatted as its address string so
     // the platform evaluates it as an IP policy (no DNS hostname synthesis).
-    var hostname_buf: [64]u8 = undefined;
+    var hostname_buf: [max_dns_name_text_len + 1]u8 = undefined;
     const hostname_z: [:0]const u8 = switch (identity) {
         .dns => |name| nameZ(&hostname_buf, name) orelse return error.CertificatePlatformTrustDenied,
         .ip => |ip| ipNameZ(&hostname_buf, ip),
@@ -277,6 +277,15 @@ pub fn evaluatePlatformTrust(
 }
 
 const max_platform_chain_len = 16;
+
+/// RFC 1035 §2.3.4 / §3.1: a fully-qualified domain name is at most 253
+/// octets in text form (labels of at most 63 octets, dot-separated). The
+/// SecTrust hostname buffer must hold a full-length DNS identity plus the
+/// NUL terminator — a shorter buffer silently converts legal 64…253-byte
+/// identities into `CertificatePlatformTrustDenied` on the authoritative
+/// platform path. (The IP-identity form needs at most 39 bytes + NUL — the
+/// v6 eight-group hex form — so this bound covers both.)
+const max_dns_name_text_len = 253;
 
 /// The full DER bytes of a certificate within its containing buffer.
 fn certDerBytes(cert: Certificate) ?[]const u8 {
@@ -364,5 +373,70 @@ test "P0-16 T12/D5: macOS platform trust is evaluated through the SecTrust seam 
     try std.testing.expectError(
         error.CertificatePlatformTrustDenied,
         evaluatePlatformTrust(&presented, .{ .ip = .{ .v4 = .{ 127, 0, 0, 1 } } }),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P0-16 F1-sec: the SecTrust hostname buffer must fit a FULL-LENGTH DNS
+// identity. The original 64-byte buffer made `nameZ` return null for every
+// legal 64…253-byte name, which the .dns arm converted to
+// CertificatePlatformTrustDenied — the authoritative macOS path wrongly
+// denied full-length DNS identities. These pins keep the bound at the RFC
+// 1035 maximum (253 octets + NUL) so it cannot regress.
+// ---------------------------------------------------------------------------
+
+test "P0-16 F1-sec: nameZ accepts full-length DNS identities (64…253 bytes) and the SecTrust buffer cannot truncate them" {
+    // Build a maximal RFC 1035 name: labels of 63, 63, 63, and 61 octets —
+    // 253 bytes of text total.
+    var full_name_buf: [max_dns_name_text_len]u8 = undefined;
+    var name_len: usize = 0;
+    for ([_]usize{ 63, 63, 63, 61 }) |label_len| {
+        if (name_len != 0) {
+            full_name_buf[name_len] = '.';
+            name_len += 1;
+        }
+        @memset(full_name_buf[name_len..][0..label_len], 'a');
+        name_len += label_len;
+    }
+    try std.testing.expectEqual(@as(usize, max_dns_name_text_len), name_len);
+    const full_name = full_name_buf[0..name_len];
+
+    // The buffer contract is the one evaluatePlatformTrust uses.
+    var hostname_buf: [max_dns_name_text_len + 1]u8 = undefined;
+
+    // A full-length (253-byte) identity is accepted, byte-identical.
+    const full_z = nameZ(&hostname_buf, full_name) orelse
+        return error.TestFullLengthDnsNameRejected;
+    try std.testing.expectEqualStrings(full_name, full_z);
+
+    // The regression pin: a >=64-byte identity must be accepted (the
+    // original 64-byte buffer denied every one of these).
+    const long_name = full_name[0..100];
+    const long_z = nameZ(&hostname_buf, long_name) orelse
+        return error.TestLongDnsNameRejected;
+    try std.testing.expectEqualStrings(long_name, long_z);
+
+    // Beyond the RFC maximum is the ONLY length-based rejection.
+    var oversized_buf: [max_dns_name_text_len + 1]u8 = undefined;
+    @memset(&oversized_buf, 'b');
+    try std.testing.expectEqual(@as(?[:0]const u8, null), nameZ(&hostname_buf, &oversized_buf));
+
+    // …and an embedded NUL is rejected (never a truncated C string).
+    var nul_name_buf: [64]u8 = @splat('c');
+    nul_name_buf[10] = 0;
+    try std.testing.expectEqual(@as(?[:0]const u8, null), nameZ(&hostname_buf, &nul_name_buf));
+
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+
+    // Through the authoritative seam itself: a full-length identity reaches
+    // SecPolicyCreateSSL — the verdict is the platform's typed denial of the
+    // untrusted test chain, never a nameZ truncation denial and never a
+    // crash or overflow.
+    const p016 = @import("../p016_test_fixtures.zig");
+    const leaf: Certificate = .{ .buffer = &p016.forged_victim_der, .index = 0 };
+    const presented = [_]Certificate{leaf};
+    try std.testing.expectError(
+        error.CertificatePlatformTrustDenied,
+        evaluatePlatformTrust(&presented, .{ .dns = full_name }),
     );
 }

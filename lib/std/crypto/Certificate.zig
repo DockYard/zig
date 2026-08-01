@@ -691,6 +691,22 @@ pub fn parse(cert: Certificate) ParseError!Parsed {
                 .key_usage => key_usage = try parseKeyUsage(cert, ext_bytes_elem, is_critical),
                 .ext_key_usage => extended_key_usage = try parseExtendedKeyUsage(cert_bytes, ext_bytes_elem, is_critical),
                 .name_constraints => name_constraints_slice = ext_bytes_elem.slice,
+                // RECOGNIZED but deliberately UNPROCESSED extensions
+                // (certificate_policies, crl_distribution_points,
+                // authority_key_identifier, info_access, …) are NOT counted
+                // against `unsupported_critical_extension_count` even when
+                // critical. Reviewed rationale (P0-16 critic adjudication):
+                // RFC 5280 §4.2's fail-closed mandate covers extensions the
+                // verifier does not RECOGNIZE; every extension landing here
+                // is recognized, and its semantics are either (a) certificate
+                // POLICY processing — optional under RFC 5280 §6.1 and not
+                // claimed by this builder (matching the OpenSSL-default, Go,
+                // and Rustls/webpki posture, so counting them fail-closed
+                // would deny real WebPKI chains browsers accept), or (b)
+                // revocation metadata, which is out of scope by design (no
+                // CRL/OCSP processing exists to honor). Name Constraints —
+                // the one recognized extension whose criticality is
+                // load-bearing for THIS builder — IS processed above.
                 else => continue,
             }
         }
@@ -856,6 +872,25 @@ pub fn verify(subject: Certificate, issuer: Certificate, now_sec: i64) !void {
 // backtracking search), so a valid path is found when one exists — never
 // first-match behavior.
 //
+// The exploration is WORK-BOUNDED, not merely depth-bounded: signature
+// verification is the search's only superlinear-cost operation, so the
+// caller budgets the total number of verification attempts
+// (`VerifyPathOptions.max_signature_verifications`). A peer flight
+// engineered to maximize search work — a cross-signed clique of
+// same-subject intermediates, where every candidate at every level is
+// signature-valid — exhausts the budget with the typed denial
+// `CertificateVerificationBudgetExceeded` instead of unbounded CPU. Cheap
+// policy gates (algorithm allowlist, validity, unsupported-critical count,
+// Basic Constraints, Key Usage, EKU, Name Constraints) run BEFORE the
+// signature gate on every candidate, so policy-rejected candidates never
+// consume the budget; a sane chain (cross-signed / duplicate-subject
+// corpora included) completes in well under twice its depth.
+//
+// The search performs ZERO heap allocation: the caller supplies the bounded
+// path buffer (`max_intermediates + 2` entries — the leaf, every allowed
+// intermediate, and one anchor; the depth check runs before any append, so
+// this capacity can never be exceeded) and the returned path borrows it.
+//
 // Trust-anchor exemption (RFC 5280 §6): an anchor's authority comes from its
 // store membership, so the BC/KU/EKU CA checks apply to PRESENTED
 // intermediates, not to anchors. The anchor's signature edge, validity,
@@ -872,6 +907,13 @@ pub const VerifyPathError = error{
     /// basicConstraints pathLenConstraint was exceeded at some hop, or the
     /// chain exceeds the caller's `max_intermediates` search bound.
     CertificatePathLenExceeded,
+    /// The caller's signature-verification work budget
+    /// (`VerifyPathOptions.max_signature_verifications`) was exhausted
+    /// before a complete path could be constructed — a presented-certificate
+    /// flood engineered to maximize path-search work (a cross-signed clique
+    /// of same-subject intermediates) dies here, bounded in CPU regardless
+    /// of the attacker's fanout.
+    CertificateVerificationBudgetExceeded,
     /// A Name Constraints permitted-subtree violation or excluded-subtree
     /// hit, in dNSName or iPAddress form.
     CertificateNameConstraintViolation,
@@ -883,7 +925,6 @@ pub const VerifyPathError = error{
     CertificatePurposeMismatch,
     /// No issuer candidate — presented or anchor — could continue the path.
     CertificateIssuerNotFound,
-    OutOfMemory,
 } || Parsed.VerifyError;
 
 pub const VerifyPathOptions = struct {
@@ -901,18 +942,27 @@ pub const VerifyPathOptions = struct {
     /// Depth bound for the search (number of intermediates between leaf and
     /// anchor). Exceeding it is denial, bounding the exhaustive exploration.
     max_intermediates: u32 = 8,
+    /// Work bound for the search: the maximum number of candidate SIGNATURE
+    /// VERIFICATIONS attempted across the entire exploration. Signature
+    /// verification is the only superlinear-cost operation in path building
+    /// — a peer presenting a cross-signed clique of same-subject
+    /// intermediates can otherwise force a number of verifications
+    /// exponential in the presented fanout. Cheap policy gates (Basic
+    /// Constraints, Key Usage, EKU, the unsupported-critical count) run
+    /// BEFORE the signature gate and do not consume the budget. Exhaustion
+    /// is the typed denial `CertificateVerificationBudgetExceeded`. The
+    /// default accommodates any sane chain at well over twice its maximum
+    /// depth (cross-signed and duplicate-subject corpora included) while
+    /// capping attacker-controlled work at 64 verifications.
+    max_signature_verifications: u32 = 64,
 };
 
 /// A constructed, policy-valid certification path. `certs` is LEAF-FIRST
 /// through the trust anchor (the last element) — the constructed path is the
-/// evidence of authorization, not a boolean.
+/// evidence of authorization, not a boolean. The slice BORROWS the caller's
+/// `path_buffer`; it is invalidated when that buffer goes out of scope.
 pub const Path = struct {
     certs: []Parsed,
-
-    pub fn deinit(path: *Path, gpa: mem.Allocator) void {
-        gpa.free(path.certs);
-        path.* = undefined;
-    }
 };
 
 /// Build a policy-valid RFC 5280 certification path from `leaf` to a trust
@@ -920,15 +970,22 @@ pub const Path = struct {
 /// intermediates — NEVER trusted as anchors) and `anchors` (the trust store)
 /// as the only candidate pools. Returns the constructed path on success, or
 /// a typed denial: the FIRST failure encountered across the exhaustive,
-/// depth-bounded exploration of every duplicate-subject / cross-signed
-/// candidate.
+/// depth-bounded, work-budgeted exploration of every duplicate-subject /
+/// cross-signed candidate.
+///
+/// `path_buffer` is the search's only working storage — the handshake hot
+/// path performs ZERO heap allocation. It must hold at least
+/// `options.max_intermediates + 2` entries (the leaf, every allowed
+/// intermediate, and one anchor); the depth check runs before any append,
+/// so a correctly-sized buffer can never overflow.
 pub fn verifyPath(
-    gpa: mem.Allocator,
+    path_buffer: []Parsed,
     leaf: Parsed,
     presented: []const Parsed,
     anchors: *const Bundle,
     options: VerifyPathOptions,
 ) VerifyPathError!Path {
+    std.debug.assert(path_buffer.len >= @as(usize, options.max_intermediates) +| 2);
     // ---- Leaf policy (checked once, before any search) ----
     try requireAllowedAlgorithm(leaf, options);
     try requireValidity(leaf, options.now_sec);
@@ -951,28 +1008,37 @@ pub fn verifyPath(
         .anchors = anchors,
         .presented = presented,
         .options = options,
-        .path = .empty,
+        .path = .initBuffer(path_buffer),
+        .signature_verifications_remaining = options.max_signature_verifications,
     };
-    defer search.path.deinit(gpa);
-    try search.path.append(gpa, leaf);
+    search.path.appendAssumeCapacity(leaf);
 
-    extendPath(gpa, &search) catch |err| {
+    extendPath(&search) catch |err| {
+        // Budget exhaustion is not a candidate-local failure: no further
+        // branch can pass the signature gate, so the typed budget denial is
+        // the verdict — never masked by an earlier recorded candidate error.
+        if (err == error.CertificateVerificationBudgetExceeded) return err;
         // The whole exploration failed: surface the FIRST failure
         // encountered (the most specific denial), falling back to the dead-
         // end error when no candidate even matched an issuer name.
         return if (search.first_error) |first| first else err;
     };
 
-    return .{ .certs = try search.path.toOwnedSlice(gpa) };
+    return .{ .certs = search.path.items };
 }
 
 const PathSearch = struct {
     anchors: *const Bundle,
     presented: []const Parsed,
     options: VerifyPathOptions,
-    /// The partially-constructed path, leaf-first. The last element is the
+    /// The partially-constructed path, leaf-first, backed by the caller's
+    /// bounded buffer (never allocates). The last element is the
     /// certificate whose issuer is currently being sought.
     path: std.ArrayList(Parsed),
+    /// The caller's remaining signature-verification work budget
+    /// (`VerifyPathOptions.max_signature_verifications`), consumed once per
+    /// candidate that reaches the signature gate.
+    signature_verifications_remaining: u32,
     first_error: ?VerifyPathError = null,
 
     fn record(search: *PathSearch, err: VerifyPathError) void {
@@ -994,7 +1060,7 @@ const PathSearch = struct {
 /// anchor, never at a wire-presented copy), then presented intermediates —
 /// trying every candidate and recursing until one branch constructs a
 /// complete path or all candidates are exhausted.
-fn extendPath(gpa: mem.Allocator, search: *PathSearch) VerifyPathError!void {
+fn extendPath(search: *PathSearch) VerifyPathError!void {
     const current = search.path.items[search.path.items.len - 1];
 
     if (search.path.items.len - 1 > search.options.max_intermediates) {
@@ -1019,10 +1085,12 @@ fn extendPath(gpa: mem.Allocator, search: *PathSearch) VerifyPathError!void {
         // ensuring that parsing will succeed here.
         const anchor = anchor_cert.parse() catch unreachable;
         tryIssuerCandidate(search, current, anchor, true) catch |err| {
+            // A dead work budget dooms every remaining branch — abort.
+            if (err == error.CertificateVerificationBudgetExceeded) return err;
             search.record(err);
             continue;
         };
-        try search.path.append(gpa, anchor);
+        search.path.appendAssumeCapacity(anchor);
         return;
     }
 
@@ -1033,12 +1101,14 @@ fn extendPath(gpa: mem.Allocator, search: *PathSearch) VerifyPathError!void {
         if (!mem.eql(u8, candidate.subject(), current.issuer())) continue;
         any_candidate = true;
         tryIssuerCandidate(search, current, candidate, false) catch |err| {
+            if (err == error.CertificateVerificationBudgetExceeded) return err;
             search.record(err);
             continue;
         };
-        try search.path.append(gpa, candidate);
-        extendPath(gpa, search) catch |err| {
+        search.path.appendAssumeCapacity(candidate);
+        extendPath(search) catch |err| {
             _ = search.path.pop();
+            if (err == error.CertificateVerificationBudgetExceeded) return err;
             search.record(err);
             continue;
         };
@@ -1049,20 +1119,27 @@ fn extendPath(gpa: mem.Allocator, search: *PathSearch) VerifyPathError!void {
     return search.first_error orelse error.CertificateIssuerNotFound;
 }
 
-/// Check one issuer candidate for `current`: the signature edge plus every
-/// per-hop policy requirement. `is_anchor` selects the RFC 5280 trust-anchor
-/// exemption from the CA-extension checks.
+/// Check one issuer candidate for `current`: every per-hop policy
+/// requirement plus the signature edge. `is_anchor` selects the RFC 5280
+/// trust-anchor exemption from the CA-extension checks.
+///
+/// The CHEAP policy gates run FIRST — a candidate failing policy is
+/// rejected at ~zero cost — and the signature verification, the search's
+/// only superlinear-cost operation, is the LAST gate before recursion,
+/// budgeted by the caller (`max_signature_verifications`) so a flight
+/// engineered to maximize verification work dies with the typed
+/// `CertificateVerificationBudgetExceeded` denial. The reordering changes
+/// no authorization outcome: a candidate is usable only when EVERY gate
+/// passes, so checking policy before the signature edge cannot admit an
+/// issuer the old order would have rejected.
 fn tryIssuerCandidate(
-    search: *const PathSearch,
+    search: *PathSearch,
     current: Parsed,
     issuer: Parsed,
     is_anchor: bool,
 ) VerifyPathError!void {
     try requireAllowedAlgorithm(issuer, search.options);
     try requireValidity(issuer, search.options.now_sec);
-    // The signature edge is a NECESSARY input to the hop — verified first so
-    // policy is only ever applied to an issuer that actually signed.
-    try current.verify(issuer, search.options.now_sec);
 
     if (issuer.unsupported_critical_extension_count != 0)
         return error.CertificateUnsupportedCriticalExtension;
@@ -1106,6 +1183,15 @@ fn tryIssuerCandidate(
             };
         }
     }
+
+    // The signature edge is a NECESSARY input to the hop — and the search's
+    // only expensive gate, so it runs LAST and consumes the caller's work
+    // budget: a cross-signed clique of same-subject intermediates exhausts
+    // the budget here with a typed denial instead of unbounded CPU.
+    if (search.signature_verifications_remaining == 0)
+        return error.CertificateVerificationBudgetExceeded;
+    search.signature_verifications_remaining -= 1;
+    try current.verify(issuer, search.options.now_sec);
 }
 
 fn requireAllowedAlgorithm(cert: Parsed, options: VerifyPathOptions) VerifyPathError!void {    for (options.allowed_signature_algorithms) |allowed| {
@@ -2242,9 +2328,10 @@ test "P0-16 T1: verifyPath REJECTS the audited CA:FALSE-issuer forgery (path-bas
 
     // Every edge verifies (pinned above), yet the path is invalid: the
     // forged leaf's issuer is not a CA.
+    var path_buffer: [10]Parsed = undefined;
     try std.testing.expectError(
         error.CertificateNotCa,
-        verifyPath(gpa, forged, &presented, &anchors, p016VerifyPathOptions(now)),
+        verifyPath(&path_buffer, forged, &presented, &anchors, p016VerifyPathOptions(now)),
     );
 }
 
@@ -2258,8 +2345,8 @@ test "P0-16 T1 control: verifyPath ACCEPTS the legitimate chain and returns the 
     const presented = [_]Parsed{intermediate};
     const now: i64 = @intCast(good.validity.not_before + 86400);
 
-    var path = try verifyPath(gpa, good, &presented, &anchors, p016VerifyPathOptions(now));
-    defer path.deinit(gpa);
+    var path_buffer: [10]Parsed = undefined;
+    const path = try verifyPath(&path_buffer, good, &presented, &anchors, p016VerifyPathOptions(now));
     // Leaf-first through the anchor — the CONSTRUCTED path is the evidence.
     try std.testing.expectEqual(@as(usize, 3), path.certs.len);
 }
@@ -2274,9 +2361,10 @@ test "P0-16 T2: an issuer with Basic Constraints ABSENT (v3) can never act as a 
     const presented = [_]Parsed{no_bc};
     const now: i64 = @intCast(leaf.validity.not_before + 86400);
 
+    var path_buffer: [10]Parsed = undefined;
     try std.testing.expectError(
         error.CertificateNotCa,
-        verifyPath(gpa, leaf, &presented, &anchors, p016VerifyPathOptions(now)),
+        verifyPath(&path_buffer, leaf, &presented, &anchors, p016VerifyPathOptions(now)),
     );
 }
 
@@ -2290,9 +2378,10 @@ test "P0-16 T3: a CA without keyCertSign Key Usage is rejected as an issuer" {
     const presented = [_]Parsed{no_kcs};
     const now: i64 = @intCast(leaf.validity.not_before + 86400);
 
+    var path_buffer: [10]Parsed = undefined;
     try std.testing.expectError(
         error.CertificateKeyUsageViolation,
-        verifyPath(gpa, leaf, &presented, &anchors, p016VerifyPathOptions(now)),
+        verifyPath(&path_buffer, leaf, &presented, &anchors, p016VerifyPathOptions(now)),
     );
 }
 
@@ -2307,9 +2396,10 @@ test "P0-16 T2: basicConstraints pathLenConstraint is enforced — a pathlen:0 C
     const presented = [_]Parsed{ sub_ca, pathlen0_ca };
     const now: i64 = @intCast(leaf.validity.not_before + 86400);
 
+    var path_buffer: [10]Parsed = undefined;
     try std.testing.expectError(
         error.CertificatePathLenExceeded,
-        verifyPath(gpa, leaf, &presented, &anchors, p016VerifyPathOptions(now)),
+        verifyPath(&path_buffer, leaf, &presented, &anchors, p016VerifyPathOptions(now)),
     );
 }
 
@@ -2324,17 +2414,17 @@ test "P0-16 T4: a leaf whose EKU lacks the required purpose is rejected (serverA
     const now: i64 = @intCast(eku_client.validity.not_before + 86400);
 
     // clientAuth-only leaf, serverAuth required -> typed purpose mismatch.
+    var path_buffer: [10]Parsed = undefined;
     try std.testing.expectError(
         error.CertificatePurposeMismatch,
-        verifyPath(gpa, eku_client, &presented, &anchors, p016VerifyPathOptions(now)),
+        verifyPath(&path_buffer, eku_client, &presented, &anchors, p016VerifyPathOptions(now)),
     );
 
     // …but it IS valid for the clientAuth purpose — the parameter is the
     // caller's policy, not a hardcoded constant.
     var client_options = p016VerifyPathOptions(now);
     client_options.required_eku = .client_auth;
-    var path = try verifyPath(gpa, eku_client, &presented, &anchors, client_options);
-    defer path.deinit(gpa);
+    const path = try verifyPath(&path_buffer, eku_client, &presented, &anchors, client_options);
     try std.testing.expectEqual(@as(usize, 3), path.certs.len);
 }
 
@@ -2348,23 +2438,23 @@ test "P0-16 T5: Name Constraints are enforced — permitted-subtree violation an
 
     const outside = try parse(p016Cert(&p016.nc_outside_leaf_der));
     const now_outside: i64 = @intCast(outside.validity.not_before + 86400);
+    var path_buffer: [10]Parsed = undefined;
     try std.testing.expectError(
         error.CertificateNameConstraintViolation,
-        verifyPath(gpa, outside, &presented, &anchors, p016VerifyPathOptions(now_outside)),
+        verifyPath(&path_buffer, outside, &presented, &anchors, p016VerifyPathOptions(now_outside)),
     );
 
     const excluded = try parse(p016Cert(&p016.nc_excluded_leaf_der));
     const now_excluded: i64 = @intCast(excluded.validity.not_before + 86400);
     try std.testing.expectError(
         error.CertificateNameConstraintViolation,
-        verifyPath(gpa, excluded, &presented, &anchors, p016VerifyPathOptions(now_excluded)),
+        verifyPath(&path_buffer, excluded, &presented, &anchors, p016VerifyPathOptions(now_excluded)),
     );
 
     // Control: a leaf inside the permitted subtree validates.
     const ok = try parse(p016Cert(&p016.nc_ok_leaf_der));
     const now_ok: i64 = @intCast(ok.validity.not_before + 86400);
-    var path = try verifyPath(gpa, ok, &presented, &anchors, p016VerifyPathOptions(now_ok));
-    defer path.deinit(gpa);
+    const path = try verifyPath(&path_buffer, ok, &presented, &anchors, p016VerifyPathOptions(now_ok));
     try std.testing.expectEqual(@as(usize, 3), path.certs.len);
 }
 
@@ -2378,16 +2468,16 @@ test "P0-16 T6/D3: an unrecognized CRITICAL extension anywhere in the path fails
 
     const crit_unknown = try parse(p016Cert(&p016.crit_unknown_leaf_der));
     const now_crit: i64 = @intCast(crit_unknown.validity.not_before + 86400);
+    var path_buffer: [10]Parsed = undefined;
     try std.testing.expectError(
         error.CertificateUnsupportedCriticalExtension,
-        verifyPath(gpa, crit_unknown, &presented, &anchors, p016VerifyPathOptions(now_crit)),
+        verifyPath(&path_buffer, crit_unknown, &presented, &anchors, p016VerifyPathOptions(now_crit)),
     );
 
     // The SAME unrecognized OID marked non-critical must NOT fail closed.
     const noncrit_unknown = try parse(p016Cert(&p016.noncrit_unknown_leaf_der));
     const now_noncrit: i64 = @intCast(noncrit_unknown.validity.not_before + 86400);
-    var path = try verifyPath(gpa, noncrit_unknown, &presented, &anchors, p016VerifyPathOptions(now_noncrit));
-    defer path.deinit(gpa);
+    const path = try verifyPath(&path_buffer, noncrit_unknown, &presented, &anchors, p016VerifyPathOptions(now_noncrit));
     try std.testing.expectEqual(@as(usize, 3), path.certs.len);
 }
 
@@ -2410,8 +2500,8 @@ test "P0-16 T7/D4: ALL duplicate-subject anchor candidates are explored — a pa
     const presented = [_]Parsed{dup_intermediate};
     const now: i64 = @intCast(leaf.validity.not_before + 86400);
 
-    var path = try verifyPath(gpa, leaf, &presented, &anchors, p016VerifyPathOptions(now));
-    defer path.deinit(gpa);
+    var path_buffer: [10]Parsed = undefined;
+    const path = try verifyPath(&path_buffer, leaf, &presented, &anchors, p016VerifyPathOptions(now));
     try std.testing.expectEqual(@as(usize, 3), path.certs.len);
 }
 
@@ -2425,15 +2515,16 @@ test "P0-16 T8: validity is enforced at every hop — a not-yet-valid or expired
     const presented = [_]Parsed{intermediate};
 
     const before_validity: i64 = @intCast(good.validity.not_before - 100);
+    var path_buffer: [10]Parsed = undefined;
     try std.testing.expectError(
         error.CertificateNotYetValid,
-        verifyPath(gpa, good, &presented, &anchors, p016VerifyPathOptions(before_validity)),
+        verifyPath(&path_buffer, good, &presented, &anchors, p016VerifyPathOptions(before_validity)),
     );
 
     const after_validity: i64 = @intCast(good.validity.not_after + 100);
     try std.testing.expectError(
         error.CertificateExpired,
-        verifyPath(gpa, good, &presented, &anchors, p016VerifyPathOptions(after_validity)),
+        verifyPath(&path_buffer, good, &presented, &anchors, p016VerifyPathOptions(after_validity)),
     );
 }
 
@@ -2453,9 +2544,10 @@ test "P0-16 T9: the signature-algorithm policy is the caller's parameter — an 
     const rsa_only = [_]Algorithm{.sha256WithRSAEncryption};
     var options = p016VerifyPathOptions(now);
     options.allowed_signature_algorithms = &rsa_only;
+    var path_buffer: [10]Parsed = undefined;
     try std.testing.expectError(
         error.CertificateSignatureAlgorithmUnsupported,
-        verifyPath(gpa, good, &presented, &anchors, options),
+        verifyPath(&path_buffer, good, &presented, &anchors, options),
     );
 }
 
@@ -2471,9 +2563,50 @@ test "P0-16: presented intermediates are NEVER anchors — an anchor arriving ov
     const presented = [_]Parsed{ intermediate, root };
     const now: i64 = @intCast(good.validity.not_before + 86400);
 
+    var path_buffer: [10]Parsed = undefined;
     try std.testing.expectError(
         error.CertificateIssuerNotFound,
-        verifyPath(gpa, good, &presented, &anchors, p016VerifyPathOptions(now)),
+        verifyPath(&path_buffer, good, &presented, &anchors, p016VerifyPathOptions(now)),
+    );
+}
+
+test "P0-16 F1-perf: the path search is WORK-BOUNDED — a cross-signed clique exhausts the signature-verification budget with a typed denial in bounded CPU" {
+    const gpa = std.testing.allocator;
+    // No anchor shares the clique subject: the search can never terminate
+    // successfully, so it must explore until the work budget stops it.
+    var anchors: Bundle = .empty;
+    defer anchors.deinit(gpa);
+
+    const leaf = try parse(p016Cert(&p016.clique_leaf_der));
+    // 4+4 same-subject CAs: the A-side embeds key A (signed by key B), the
+    // B-side embeds key B (signed by key A). The leaf is signed by key A, so
+    // EVERY unused opposite-side certificate is a signature-valid issuer
+    // candidate at EVERY level — 4·4·3·3·2·2·1·1 complete explorations, ~2.2k
+    // signature verifications, growing exponentially with the clique size.
+    // The clique fits inside the default depth bound, so depth alone cannot
+    // stop it; the critic measured this attack class at 26.3s CPU for one
+    // handshake. The budget denies it after 64 verifications.
+    const clique_ders = [_][]const u8{
+        &p016.clique_a1_der, &p016.clique_a2_der, &p016.clique_a3_der, &p016.clique_a4_der,
+        &p016.clique_b1_der, &p016.clique_b2_der, &p016.clique_b3_der, &p016.clique_b4_der,
+    };
+    var presented_buf: [clique_ders.len]Parsed = undefined;
+    for (&clique_ders, 0..) |der_bytes, i| presented_buf[i] = try parse(p016Cert(der_bytes));
+    const now: i64 = @intCast(leaf.validity.not_before + 86400);
+
+    var path_buffer: [10]Parsed = undefined;
+    try std.testing.expectError(
+        error.CertificateVerificationBudgetExceeded,
+        verifyPath(&path_buffer, leaf, &presented_buf, &anchors, p016VerifyPathOptions(now)),
+    );
+
+    // The budget is the CALLER's parameter: zero permits no verification at
+    // all, so the typed denial fires before the first signature gate.
+    var zero_budget_options = p016VerifyPathOptions(now);
+    zero_budget_options.max_signature_verifications = 0;
+    try std.testing.expectError(
+        error.CertificateVerificationBudgetExceeded,
+        verifyPath(&path_buffer, leaf, &presented_buf, &anchors, zero_budget_options),
     );
 }
 
