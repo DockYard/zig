@@ -17,19 +17,45 @@ const Stream = Io.net.Stream;
 /// Externally managed memory. Already checked to be valid.
 bytes: []const u8,
 
-pub const max_len = 255;
+/// The ONE DNS textual hostname contract (RFC 1035 §2.3.4): a hostname is at
+/// most 253 bytes in textual form, excluding at most one trailing root dot.
+/// A wire-form name is the textual form plus one length octet per label and
+/// the root-label terminator — 255 octets exactly for a 253-byte textual
+/// name — so 253 textual bytes is the largest name whose wire form is legal.
+pub const max_len = 253;
+/// Maximum textual length including the single optional trailing root dot.
+pub const max_len_with_root_dot = max_len + 1;
+/// Maximum wire-form length in octets (RFC 1035 §2.3.4).
+pub const wire_max_len = 255;
 
 pub const ValidateError = error{
     NameTooLong,
     InvalidHostName,
 };
 
-/// Validates a hostname according to [RFC 1123](https://www.rfc-editor.org/rfc/rfc1123)
-pub fn validate(bytes: []const u8) ValidateError!void {
+/// The result of `normalize`: the validated name and whether the input
+/// carried the single optional trailing root dot.
+pub const Normalized = struct {
+    /// The validated textual name with the trailing root dot (if any)
+    /// stripped. Never longer than `max_len`.
+    name: []const u8,
+    /// Whether the input ended in the root dot (an explicit request for
+    /// global scope — resolver search domains must be suppressed).
+    had_root_dot: bool,
+};
+
+/// The single normalization entry point for the textual hostname contract:
+/// strips at most one trailing root dot, then validates the remainder against
+/// [RFC 1123](https://www.rfc-editor.org/rfc/rfc1123) with the RFC 1035
+/// length bound. Every constructor and backend consumes this — no seam
+/// restates the numbers.
+pub fn normalize(bytes: []const u8) ValidateError!Normalized {
     if (bytes.len == 0) return error.InvalidHostName;
 
-    // Ignore trailing dot (FQDN). It doesn't count toward our length.
-    const end = if (bytes[bytes.len - 1] == '.') bytes.len - 1 else bytes.len;
+    // Ignore one trailing dot (FQDN root dot). It doesn't count toward our
+    // length; a second trailing dot is an empty final label (invalid below).
+    const had_root_dot = bytes[bytes.len - 1] == '.';
+    const end = if (had_root_dot) bytes.len - 1 else bytes.len;
 
     // The accepted maximum length of a hostname, including labels and dots.
     if (end > max_len) return error.NameTooLong;
@@ -62,6 +88,15 @@ pub fn validate(bytes: []const u8) ValidateError!void {
     // Validate the final label
     if (label_len == 0 or label_len > 63) return error.InvalidHostName;
     if (!std.ascii.isAlphanumeric(bytes[end - 1])) return error.InvalidHostName;
+
+    return .{ .name = bytes[0..end], .had_root_dot = had_root_dot };
+}
+
+/// Validates a hostname according to [RFC 1123](https://www.rfc-editor.org/rfc/rfc1123)
+/// and the RFC 1035 length contract (`max_len`, excluding at most one
+/// trailing root dot).
+pub fn validate(bytes: []const u8) ValidateError!void {
+    _ = try normalize(bytes);
 }
 
 test validate {
@@ -137,7 +172,95 @@ pub const LookupOptions = struct {
     /// `null` means either.
     canonical_name_buffer: ?*[max_len]u8 = null,
     family: ?IpAddress.Family = null,
+    /// Maximum number of address results the lookup produces into the queue.
+    /// The producer stops deterministically at this limit — before every
+    /// insertion, in every backend — and reports the truncation in the
+    /// returned `LookupSummary`. Must be at least 1. With a queue capacity of
+    /// at least `max_results + 1` (the canonical-name slot) the producer
+    /// never blocks, so an undrained queue cannot deadlock the lookup.
+    ///
+    /// Backend entry points that receive a `ResultProducer` read the cap from
+    /// the producer instead; this field is what the lookup seeds it with. The
+    /// default exists for that internal plumbing — callers with a policy
+    /// should set this deliberately.
+    max_results: usize = default_max_results,
 };
+
+/// The conventional producer bound when the caller has no policy of its own.
+pub const default_max_results: usize = 16;
+
+/// The typed outcome of a `lookup`: how many address results were produced,
+/// and whether more existed than `LookupOptions.max_results` retained.
+/// Truncation is a deterministic, typed outcome — never a silent discard and
+/// never a block on an undrained queue.
+pub const LookupSummary = struct {
+    /// Number of `LookupResult.address` values produced into the queue.
+    addresses: usize,
+    /// True when more address results existed than the caller's
+    /// `max_results` — production stopped at the cap.
+    truncated: bool,
+};
+
+/// The generic capped-insert mechanic every lookup backend wraps its result
+/// insertion in: at most `max_results` address insertions are ever attempted,
+/// so with a queue capacity of at least `max_results + 1` (the single
+/// canonical-name slot always fits) the producer NEVER blocks on an undrained
+/// queue. Production past the cap is not attempted; it counts as truncation.
+pub const ResultProducer = struct {
+    queue: *Io.Queue(LookupResult),
+    max_results: usize,
+    addresses: usize = 0,
+    truncated: bool = false,
+
+    pub fn init(queue: *Io.Queue(LookupResult), max_results: usize) ResultProducer {
+        assert(max_results >= 1);
+        return .{ .queue = queue, .max_results = max_results };
+    }
+
+    pub const PutError = Io.QueueClosedError || Io.Cancelable;
+
+    /// Inserts one address result, or — at the cap — attempts no insertion
+    /// and records the truncation instead.
+    pub fn putAddress(producer: *ResultProducer, io: Io, address: IpAddress) PutError!void {
+        if (producer.addresses == producer.max_results) {
+            producer.truncated = true;
+            return;
+        }
+        try producer.queue.putOne(io, .{ .address = address });
+        producer.addresses += 1;
+    }
+
+    /// Inserts the single canonical-name result. Uncapped (the `+1` slot of
+    /// the capacity contract is reserved for it).
+    pub fn putCanonicalName(producer: *ResultProducer, io: Io, name: HostName) PutError!void {
+        try producer.queue.putOne(io, .{ .canonical_name = name });
+    }
+
+    /// Whether the address cap has been reached (further `putAddress` calls
+    /// only record truncation).
+    pub fn atCapacity(producer: *const ResultProducer) bool {
+        return producer.addresses == producer.max_results;
+    }
+
+    /// The typed production outcome.
+    pub fn summary(producer: *const ResultProducer) LookupSummary {
+        return .{ .addresses = producer.addresses, .truncated = producer.truncated };
+    }
+};
+
+/// Checked search-domain candidate builder: appends `search_domain` to `name`
+/// in `buffer`, reserving the '.' separator BEFORE writing. Returns the
+/// constructed candidate, or `null` when the combined length exceeds the
+/// textual contract — the candidate must then be skipped, falling through to
+/// the bare-name lookup. No fixed-buffer arithmetic can overflow, in any
+/// optimize mode.
+pub fn appendSearchDomain(buffer: *[max_len]u8, name: []const u8, search_domain: []const u8) ?[]const u8 {
+    if (name.len + 1 + search_domain.len > max_len) return null;
+    @memcpy(buffer[0..name.len], name);
+    buffer[name.len] = '.';
+    @memcpy(buffer[name.len + 1 ..][0..search_domain.len], search_domain);
+    return buffer[0 .. name.len + 1 + search_domain.len];
+}
 
 pub const LookupError = error{
     UnknownHostName,
@@ -156,12 +279,16 @@ pub const LookupResult = union(enum) {
     canonical_name: HostName,
 };
 
-/// Adds any number of `LookupResult.address` into `resolved`, and exactly one
-/// `LookupResult.canonical_name`.
+/// Adds up to `options.max_results` `LookupResult.address` values into
+/// `resolved`, and exactly one `LookupResult.canonical_name` when a
+/// canonical-name buffer was requested.
 ///
-/// Guaranteed not to block if provided queue has capacity at least 16.
+/// Guaranteed not to block if the provided queue has capacity at least
+/// `options.max_results + 1` (the canonical-name slot): the producer never
+/// inserts beyond the cap, so it can never wait on an undrained queue.
 ///
-/// Closes `resolved` before return, even on error.
+/// Closes `resolved` before return, even on error — exactly once, on every
+/// outcome (success, truncation, backend error, cancellation).
 ///
 /// Asserts `resolved` is not closed until this call returns.
 pub fn lookup(
@@ -169,7 +296,7 @@ pub fn lookup(
     io: Io,
     resolved: *Io.Queue(LookupResult),
     options: LookupOptions,
-) LookupError!void {
+) LookupError!LookupSummary {
     return io.vtable.netLookup(io.userdata, host_name, resolved, options);
 }
 
@@ -346,12 +473,17 @@ pub fn connectMany(
 ) LookupError!void {
     defer results.close(io);
 
+    // The connect fan-out bound: at most this many addresses are produced,
+    // and the queue depth derives from it (+ the canonical-name slot) so the
+    // producer can never block on the undrained queue.
+    const max_results = 32;
     var canonical_name_buffer: [max_len]u8 = undefined;
-    var lookup_buffer: [32]HostName.LookupResult = undefined;
+    var lookup_buffer: [max_results + 1]HostName.LookupResult = undefined;
     var lookup_queue: Io.Queue(LookupResult) = .init(&lookup_buffer);
     var lookup_future = io.async(lookup, .{ host_name, io, &lookup_queue, .{
         .port = port,
         .canonical_name_buffer = &canonical_name_buffer,
+        .max_results = max_results,
     } });
     defer lookup_future.cancel(io) catch {};
 
@@ -365,7 +497,8 @@ pub fn connectMany(
         error.Canceled => |e| return e,
         error.Closed => {
             try group.await(io);
-            return lookup_future.await(io);
+            _ = try lookup_future.await(io);
+            return;
         },
     }
 }
@@ -454,10 +587,14 @@ pub const ResolvConf = struct {
                         error.Overflow => 255,
                         error.InvalidCharacter => continue,
                     };
+                    // Documented resolv.conf(5)-style clamp policy: an
+                    // out-of-range numeric clamps into range, never faults.
+                    // `attempts` and `timeout` clamp UP to 1 — a zero would
+                    // otherwise reach a division or degenerate the deadline.
                     switch (std.meta.stringToEnum(Option, name) orelse continue) {
                         .ndots => rc.ndots = @min(value, 15),
-                        .attempts => rc.attempts = @min(value, 10),
-                        .timeout => rc.timeout_seconds = @min(value, 60),
+                        .attempts => rc.attempts = @max(1, @min(value, 10)),
+                        .timeout => rc.timeout_seconds = @max(1, @min(value, 60)),
                     }
                 },
                 .nameserver => {
@@ -466,8 +603,13 @@ pub const ResolvConf = struct {
                 },
                 .domain, .search => {
                     const rest = line_it.rest();
-                    @memcpy(rc.search_buffer[0..rest.len], rest);
-                    rc.search_len = rest.len;
+                    // Documented policy: a search/domain directive longer than
+                    // the textual contract is IGNORED as a whole directive —
+                    // never a partial copy into the fixed buffer.
+                    if (rest.len <= max_len) {
+                        @memcpy(rc.search_buffer[0..rest.len], rest);
+                        rc.search_len = rest.len;
+                    }
                 },
             }
         } else |err| switch (err) {

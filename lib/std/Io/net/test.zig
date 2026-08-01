@@ -127,9 +127,12 @@ test "resolve DNS" {
         var results_buffer: [32]net.HostName.LookupResult = undefined;
         var results: Io.Queue(net.HostName.LookupResult) = .init(&results_buffer);
 
-        net.HostName.lookup(try .init("localhost"), io, &results, .{
+        _ = net.HostName.lookup(try .init("localhost"), io, &results, .{
             .port = 80,
             .canonical_name_buffer = &canonical_name_buffer,
+            // Queue capacity is max_results + 1 (the canonical-name slot) —
+            // the producer then never blocks.
+            .max_results = results_buffer.len - 1,
         }) catch |err| switch (err) {
             error.NetworkDown => return error.SkipZigTest,
             else => |e| return e,
@@ -161,9 +164,12 @@ test "resolve DNS" {
         var results_buffer: [16]net.HostName.LookupResult = undefined;
         var results: Io.Queue(net.HostName.LookupResult) = .init(&results_buffer);
 
-        net.HostName.lookup(try .init("example.com"), io, &results, .{
+        _ = net.HostName.lookup(try .init("example.com"), io, &results, .{
             .port = 80,
             .canonical_name_buffer = &canonical_name_buffer,
+            // Queue capacity is max_results + 1 (the canonical-name slot) —
+            // the producer then never blocks.
+            .max_results = results_buffer.len - 1,
         }) catch |err| switch (err) {
             error.UnknownHostName => return error.SkipZigTest,
             error.NameServerFailure => return error.SkipZigTest,
