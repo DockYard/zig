@@ -290,7 +290,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server 
                     .session_id = session_id_buf[0..session_id_len],
                     .cipher_suite = selected_cipher,
                     .key_share = .{ .retry = hrr_group },
-                });
+                }) catch return error.TlsConfigInvalid;
                 p.transcript_hash.update(hrr);
                 writeCleartextRecord(output, .handshake, hrr) catch |err| return err;
                 // Middlebox-compatibility ChangeCipherSpec belongs to the *first*
@@ -347,7 +347,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server 
                 .session_id = session_id_buf[0..session_id_len],
                 .cipher_suite = selected_cipher,
                 .key_share = .{ .share = .{ .group = selected_group, .key = server_key_exchange } },
-            });
+            }) catch return error.TlsConfigInvalid;
             p.transcript_hash.update(sh);
             writeCleartextRecord(output, .handshake, sh) catch |err| return err;
 
@@ -387,55 +387,77 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server 
             // Negotiate ALPN using server preference over the client's list.
             const selected_alpn: ?[]const u8 = selectAlpn(hello1.alpn, options.alpn_protocols);
 
-            var flight_buf: [64 * 1024]u8 = undefined;
-            if (certChainByteLen(options.cert_chain)) |total| {
-                if (total + 512 > flight_buf.len) return error.TlsConfigInvalid;
-            } else return error.TlsConfigInvalid;
+            // Derive the exact capacity the flight needs from the ACTUAL
+            // configuration — per-certificate DER bytes, the widest configured
+            // ALPN protocol, the largest signature the leaf key can produce,
+            // and this suite's Finished width — BEFORE staging anything. A
+            // configuration whose flight cannot fit the staging buffer is a
+            // typed configuration error: no append, transcript update,
+            // encryption, or final slice ever touches the buffer for it. The
+            // checked Appender below is the independent second line of
+            // defense, so even a wrong precomputation fails closed instead of
+            // crossing the destination.
+            var flight_buf: [flight_staging_capacity]u8 = undefined;
+            {
+                var widest_alpn_len: usize = 0;
+                for (options.alpn_protocols) |proto| widest_alpn_len = @max(widest_alpn_len, proto.len);
+                const required_flight_len = requiredFlightCapacityForChain(
+                    P,
+                    options.cert_chain,
+                    widest_alpn_len,
+                    options.private_key.maxSignatureLen(),
+                ) catch return error.TlsConfigInvalid;
+                if (required_flight_len > flight_buf.len) return error.TlsConfigInvalid;
+            }
             var flight: Appender = .{ .buf = &flight_buf };
 
             // EncryptedExtensions. Carries the negotiated ALPN protocol when
             // one was selected; otherwise an empty extensions block.
             {
                 const start = flight.len;
-                flight.u8v(@intFromEnum(tls.HandshakeType.encrypted_extensions));
+                flight.u8v(@intFromEnum(tls.HandshakeType.encrypted_extensions)) catch return error.TlsConfigInvalid;
                 const len_at = flight.len;
-                flight.u24v(0); // handshake body length placeholder
+                flight.u24v(0) catch return error.TlsConfigInvalid; // handshake body length placeholder
                 const body_start = flight.len;
                 const ext_len_at = flight.len;
-                flight.u16v(0); // extensions length placeholder
+                flight.u16v(0) catch return error.TlsConfigInvalid; // extensions length placeholder
                 const ext_start = flight.len;
                 if (selected_alpn) |proto| {
-                    flight.u16v(@intFromEnum(tls.ExtensionType.application_layer_protocol_negotiation));
-                    flight.u16v(@intCast(2 + 1 + proto.len)); // extension_data length
-                    flight.u16v(@intCast(1 + proto.len)); // ProtocolNameList length
-                    flight.u8v(@intCast(proto.len));
-                    flight.bytes(proto);
+                    flight.u16v(@intFromEnum(tls.ExtensionType.application_layer_protocol_negotiation)) catch return error.TlsConfigInvalid;
+                    // Representability of proto.len in the u8/u16 wire fields
+                    // is proven by the capacity derivation above (the widest
+                    // configured protocol is <= 255 and the selected protocol
+                    // is one of the configured ones).
+                    flight.u16v(@intCast(2 + 1 + proto.len)) catch return error.TlsConfigInvalid; // extension_data length
+                    flight.u16v(@intCast(1 + proto.len)) catch return error.TlsConfigInvalid; // ProtocolNameList length
+                    flight.u8v(@intCast(proto.len)) catch return error.TlsConfigInvalid;
+                    flight.bytes(proto) catch return error.TlsConfigInvalid;
                 }
-                writeU16At(flight.buf, ext_len_at, @intCast(flight.len - ext_start));
-                writeU24At(flight.buf, len_at, @intCast(flight.len - body_start));
+                flight.writeU16At(ext_len_at, @intCast(flight.len - ext_start));
+                flight.writeU24At(len_at, @intCast(flight.len - body_start));
                 p.transcript_hash.update(flight.buf[start..flight.len]);
             }
 
             // Certificate.
             {
                 const start = flight.len;
-                flight.u8v(@intFromEnum(tls.HandshakeType.certificate));
+                flight.u8v(@intFromEnum(tls.HandshakeType.certificate)) catch return error.TlsConfigInvalid;
                 const len_at = flight.len;
-                flight.u24v(0); // placeholder
+                flight.u24v(0) catch return error.TlsConfigInvalid; // placeholder
                 const body_start = flight.len;
-                flight.u8v(0); // certificate_request_context (empty)
+                flight.u8v(0) catch return error.TlsConfigInvalid; // certificate_request_context (empty)
                 const list_len_at = flight.len;
-                flight.u24v(0); // certificate_list length placeholder
+                flight.u24v(0) catch return error.TlsConfigInvalid; // certificate_list length placeholder
                 const list_start = flight.len;
                 for (options.cert_chain) |cert| {
-                    if (cert.buffer.len < cert.index) return error.TlsConfigInvalid;
                     const der_cert = cert.buffer[cert.index..];
-                    flight.u24v(@intCast(der_cert.len));
-                    flight.bytes(der_cert);
-                    flight.u16v(0); // per-certificate extensions (empty)
+                    // u24 representability proven by the capacity derivation.
+                    flight.u24v(@intCast(der_cert.len)) catch return error.TlsConfigInvalid;
+                    flight.bytes(der_cert) catch return error.TlsConfigInvalid;
+                    flight.u16v(0) catch return error.TlsConfigInvalid; // per-certificate extensions (empty)
                 }
-                writeU24At(flight.buf, list_len_at, @intCast(flight.len - list_start));
-                writeU24At(flight.buf, len_at, @intCast(flight.len - body_start));
+                flight.writeU24At(list_len_at, @intCast(flight.len - list_start));
+                flight.writeU24At(len_at, @intCast(flight.len - body_start));
                 p.transcript_hash.update(flight.buf[start..flight.len]);
             }
 
@@ -444,9 +466,11 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server 
                 const th = p.transcript_hash.peek();
                 var sign_input_buf: [64 + 34 + P.Hash.digest_length]u8 = undefined;
                 var si: Appender = .{ .buf = &sign_input_buf };
-                si.bytes(" " ** 64);
-                si.bytes("TLS 1.3, server CertificateVerify\x00");
-                si.bytes(&th);
+                // The buffer is EXACTLY the sum of these three compile-time-sized
+                // appends, so capacity exhaustion is impossible here.
+                si.bytes(" " ** 64) catch unreachable;
+                si.bytes("TLS 1.3, server CertificateVerify\x00") catch unreachable;
+                si.bytes(&th) catch unreachable;
                 var sig_buf: [PrivateKey.max_signature_len]u8 = undefined;
                 // Sign from a local working copy of the private key and scrub it
                 // on block exit (after the signature is emitted below), so no
@@ -458,14 +482,14 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server 
                     return error.TlsSignatureFailed;
 
                 const start = flight.len;
-                flight.u8v(@intFromEnum(tls.HandshakeType.certificate_verify));
+                flight.u8v(@intFromEnum(tls.HandshakeType.certificate_verify)) catch return error.TlsConfigInvalid;
                 const len_at = flight.len;
-                flight.u24v(0); // placeholder
+                flight.u24v(0) catch return error.TlsConfigInvalid; // placeholder
                 const body_start = flight.len;
-                flight.u16v(@intFromEnum(cert_scheme));
-                flight.u16v(@intCast(sig.len));
-                flight.bytes(sig);
-                writeU24At(flight.buf, len_at, @intCast(flight.len - body_start));
+                flight.u16v(@intFromEnum(cert_scheme)) catch return error.TlsConfigInvalid;
+                flight.u16v(@intCast(sig.len)) catch return error.TlsConfigInvalid;
+                flight.bytes(sig) catch return error.TlsConfigInvalid;
+                flight.writeU24At(len_at, @intCast(flight.len - body_start));
                 p.transcript_hash.update(flight.buf[start..flight.len]);
             }
 
@@ -474,9 +498,9 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server 
                 const th = p.transcript_hash.peek();
                 const verify_data = tls.hmac(P.Hmac, &th, pv.server_finished_key);
                 const start = flight.len;
-                flight.u8v(@intFromEnum(tls.HandshakeType.finished));
-                flight.u24v(verify_data.len);
-                flight.bytes(&verify_data);
+                flight.u8v(@intFromEnum(tls.HandshakeType.finished)) catch return error.TlsConfigInvalid;
+                flight.u24v(verify_data.len) catch return error.TlsConfigInvalid;
+                flight.bytes(&verify_data) catch return error.TlsConfigInvalid;
                 p.transcript_hash.update(flight.buf[start..flight.len]);
             }
 
@@ -566,16 +590,103 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server 
     }
 }
 
-/// Total bytes the certificate chain contributes to the Certificate message
-/// (each entry: 3-byte length + DER + 2-byte extensions), or null if a
-/// certificate is malformed.
-fn certChainByteLen(cert_chain: []const Certificate) ?usize {
-    var total: usize = 0;
-    for (cert_chain) |cert| {
-        if (cert.buffer.len < cert.index) return null;
-        total += (cert.buffer.len - cert.index) + 3 + 2;
+/// Capacity of the stack buffer the encrypted server flight
+/// (EncryptedExtensions + Certificate + CertificateVerify + Finished) is
+/// staged in during `init`. `sendEncryptedFlight` splits the result across as
+/// many records as necessary.
+pub const flight_staging_capacity = 64 * 1024;
+
+/// Wire overhead of one Certificate chain entry: the u24 certificate length
+/// plus the u16 (empty) per-certificate extensions block.
+const per_certificate_entry_overhead = 3 + 2;
+
+/// The running state of the ONE shared flight-capacity derivation. The
+/// composition — matching the flight construction field-for-field — is:
+///   EncryptedExtensions  1(type) + 3(length) + 2(extensions length),
+///                        plus 7 + max_alpn_len when ALPN is configured
+///                        (extension type(2) + extension length(2) +
+///                        list length(2) + name length(1) + name)
+///   Certificate          1 + 3 + 1(context) + 3(list length),
+///                        plus per entry: 3(length) + der + 2(extensions)
+///   CertificateVerify    1 + 3 + 2(scheme) + 2(signature length) + signature
+///   Finished             1 + 3 + verify_data (the suite's hash width)
+///
+/// Fed entry-by-entry so construction (`init`) derives from the certificate
+/// chain directly without materializing a per-entry length array, and
+/// admission feeds a length slice (`requiredFlightCapacity`) — the SAME
+/// arithmetic in both directions. Wire-width representability is checked,
+/// never truncated: an ALPN protocol wider than its u8 length field or a
+/// certificate wider than its u24 length field is a typed
+/// `error.TlsConfigInvalid`; all size arithmetic is overflow-checked
+/// (`error.Overflow`), never wrapping.
+const FlightCapacity = struct {
+    total: usize,
+
+    /// EncryptedExtensions + Certificate header, with the widest configured
+    /// ALPN protocol (0 when none is configured).
+    fn init(max_alpn_len: usize) error{TlsConfigInvalid}!FlightCapacity {
+        if (max_alpn_len > 255) return error.TlsConfigInvalid;
+        var total: usize = 6;
+        if (max_alpn_len > 0) total += 7 + max_alpn_len;
+        total += 8;
+        return .{ .total = total };
     }
-    return total;
+
+    /// One certificate chain entry: u24 length + DER + u16 extensions.
+    fn addCertificate(fc: *FlightCapacity, der_len: usize) error{ TlsConfigInvalid, Overflow }!void {
+        if (der_len > std.math.maxInt(u24)) return error.TlsConfigInvalid;
+        fc.total = std.math.add(usize, fc.total, der_len + per_certificate_entry_overhead) catch
+            return error.Overflow;
+    }
+
+    /// CertificateVerify + Finished: the largest signature the leaf key can
+    /// produce (`max_signature_len`, see `PrivateKey.maxSignatureLen`) and the
+    /// suite's verify_data width.
+    fn finish(fc: FlightCapacity, comptime P: type, max_signature_len: usize) error{Overflow}!usize {
+        var total = std.math.add(usize, fc.total, 8) catch return error.Overflow;
+        total = std.math.add(usize, total, max_signature_len) catch return error.Overflow;
+        total += 4 + P.Hash.digest_length;
+        return total;
+    }
+};
+
+/// The exact byte length of the server flight for a configuration — the
+/// slice-fed form of the shared derivation (see `FlightCapacity`), used by
+/// admission-time policy to reject a configuration whose required capacity
+/// exceeds the staging buffer.
+///
+/// `cert_der_lens` holds the DER length of each chain entry (leaf first);
+/// `max_alpn_len` is the widest configured ALPN protocol (0 when none is
+/// configured); `max_signature_len` is the largest CertificateVerify
+/// signature the leaf key can produce (see `PrivateKey.maxSignatureLen`).
+pub fn requiredFlightCapacity(
+    comptime P: type,
+    cert_der_lens: []const usize,
+    max_alpn_len: usize,
+    max_signature_len: usize,
+) error{ TlsConfigInvalid, Overflow }!usize {
+    var fc = try FlightCapacity.init(max_alpn_len);
+    for (cert_der_lens) |der_len| try fc.addCertificate(der_len);
+    return fc.finish(P, max_signature_len);
+}
+
+/// The chain-fed form of the shared derivation (see `FlightCapacity`), used
+/// by `init` so the per-entry DER lengths are validated and accumulated in
+/// one pass over the certificate chain — no per-entry length array on the
+/// handshake stack frame. A malformed entry (`index` past `buffer`) is a
+/// typed `error.TlsConfigInvalid`.
+fn requiredFlightCapacityForChain(
+    comptime P: type,
+    cert_chain: []const Certificate,
+    max_alpn_len: usize,
+    max_signature_len: usize,
+) error{ TlsConfigInvalid, Overflow }!usize {
+    var fc = try FlightCapacity.init(max_alpn_len);
+    for (cert_chain) |cert| {
+        if (cert.buffer.len < cert.index) return error.TlsConfigInvalid;
+        try fc.addCertificate(cert.buffer.len - cert.index);
+    }
+    return fc.finish(P, max_signature_len);
 }
 
 /// Selects the CertificateVerify signature scheme for the leaf key, gated by
@@ -1001,46 +1112,46 @@ const ServerHelloParams = struct {
     },
 };
 
-fn buildServerHello(buf: []u8, params: ServerHelloParams) []u8 {
+fn buildServerHello(buf: []u8, params: ServerHelloParams) Appender.Error![]u8 {
     var a: Appender = .{ .buf = buf };
-    a.u8v(@intFromEnum(tls.HandshakeType.server_hello));
+    try a.u8v(@intFromEnum(tls.HandshakeType.server_hello));
     const len_at = a.len;
-    a.u24v(0); // placeholder
+    try a.u24v(0); // placeholder
     const body_start = a.len;
 
-    a.u16v(@intFromEnum(tls.ProtocolVersion.tls_1_2)); // legacy_version
-    a.bytes(params.random);
-    a.u8v(@intCast(params.session_id.len));
-    a.bytes(params.session_id);
-    a.u16v(@intFromEnum(params.cipher_suite));
-    a.u8v(@intFromEnum(tls.CompressionMethod.null)); // legacy_compression_method
+    try a.u16v(@intFromEnum(tls.ProtocolVersion.tls_1_2)); // legacy_version
+    try a.bytes(params.random);
+    try a.u8v(@intCast(params.session_id.len));
+    try a.bytes(params.session_id);
+    try a.u16v(@intFromEnum(params.cipher_suite));
+    try a.u8v(@intFromEnum(tls.CompressionMethod.null)); // legacy_compression_method
 
     const ext_len_at = a.len;
-    a.u16v(0); // extensions length placeholder
+    try a.u16v(0); // extensions length placeholder
     const ext_start = a.len;
 
     // supported_versions
-    a.u16v(@intFromEnum(tls.ExtensionType.supported_versions));
-    a.u16v(2);
-    a.u16v(@intFromEnum(tls.ProtocolVersion.tls_1_3));
+    try a.u16v(@intFromEnum(tls.ExtensionType.supported_versions));
+    try a.u16v(2);
+    try a.u16v(@intFromEnum(tls.ProtocolVersion.tls_1_3));
 
     // key_share
-    a.u16v(@intFromEnum(tls.ExtensionType.key_share));
+    try a.u16v(@intFromEnum(tls.ExtensionType.key_share));
     switch (params.key_share) {
         .share => |s| {
-            a.u16v(@intCast(2 + 2 + s.key.len));
-            a.u16v(@intFromEnum(s.group));
-            a.u16v(@intCast(s.key.len));
-            a.bytes(s.key);
+            try a.u16v(@intCast(2 + 2 + s.key.len));
+            try a.u16v(@intFromEnum(s.group));
+            try a.u16v(@intCast(s.key.len));
+            try a.bytes(s.key);
         },
         .retry => |group| {
-            a.u16v(2);
-            a.u16v(@intFromEnum(group));
+            try a.u16v(2);
+            try a.u16v(@intFromEnum(group));
         },
     }
 
-    writeU16At(a.buf, ext_len_at, @intCast(a.len - ext_start));
-    writeU24At(a.buf, len_at, @intCast(a.len - body_start));
+    a.writeU16At(ext_len_at, @intCast(a.len - ext_start));
+    a.writeU24At(len_at, @intCast(a.len - body_start));
     return a.buf[0..a.len];
 }
 
@@ -1058,11 +1169,14 @@ fn sendEncryptedFlight(
 ) Writer.Error!void {
     // One plaintext byte per record is the inner content type; the remaining
     // capacity, further bounded by the caller's send-fragment limit, is content.
-    const fragment_cap = @min(tls.max_ciphertext_inner_record_len - 1, max_fragment);
+    // The explicit usize annotations matter: @min against the comptime record
+    // bound otherwise infers u14, and `chunk_len + 1` overflows it when a full
+    // fragment is emitted (any flight larger than one record).
+    const fragment_cap: usize = @min(tls.max_ciphertext_inner_record_len - 1, max_fragment);
     var i: usize = 0;
     // Send at least one record even for an empty payload.
     while (true) {
-        const chunk_len = @min(cleartext.len - i, fragment_cap);
+        const chunk_len: usize = @min(cleartext.len - i, fragment_cap);
         var record_buf: [tls.max_ciphertext_record_len]u8 = undefined;
         var pt_buf: [tls.max_ciphertext_inner_record_len]u8 = undefined;
         @memcpy(pt_buf[0..chunk_len], cleartext[i..][0..chunk_len]);
@@ -1259,30 +1373,47 @@ const Appender = struct {
     buf: []u8,
     len: usize = 0,
 
-    fn bytes(a: *Appender, b: []const u8) void {
+    /// Every append validates the remaining capacity BEFORE any store; on
+    /// exhaustion the destination bytes (including any canaries past the
+    /// logical end) and `len` are left untouched, so an over-capacity write
+    /// can never cross the destination in ANY optimization mode.
+    const Error = error{Overflow};
+
+    fn bytes(a: *Appender, b: []const u8) Error!void {
+        if (b.len > a.buf.len - a.len) return error.Overflow;
         @memcpy(a.buf[a.len..][0..b.len], b);
         a.len += b.len;
     }
-    fn u8v(a: *Appender, v: u8) void {
+    fn u8v(a: *Appender, v: u8) Error!void {
+        if (a.buf.len - a.len < 1) return error.Overflow;
         a.buf[a.len] = v;
         a.len += 1;
     }
-    fn u16v(a: *Appender, v: u16) void {
+    fn u16v(a: *Appender, v: u16) Error!void {
+        if (a.buf.len - a.len < 2) return error.Overflow;
         mem.writeInt(u16, a.buf[a.len..][0..2], v, .big);
         a.len += 2;
     }
-    fn u24v(a: *Appender, v: u24) void {
+    fn u24v(a: *Appender, v: u24) Error!void {
+        if (a.buf.len - a.len < 3) return error.Overflow;
         mem.writeInt(u24, a.buf[a.len..][0..3], v, .big);
         a.len += 3;
     }
-};
 
-fn writeU16At(buf: []u8, at: usize, v: u16) void {
-    mem.writeInt(u16, buf[at..][0..2], v, .big);
-}
-fn writeU24At(buf: []u8, at: usize, v: u24) void {
-    mem.writeInt(u24, buf[at..][0..3], v, .big);
-}
+    /// Backpatches a u16 length at `at`. Infallible because `at` always
+    /// addresses the length placeholder of data ALREADY appended — it may only
+    /// touch bytes inside the written prefix.
+    fn writeU16At(a: *Appender, at: usize, v: u16) void {
+        assert(at + 2 <= a.len);
+        mem.writeInt(u16, a.buf[at..][0..2], v, .big);
+    }
+    /// Backpatches a u24 length at `at` (same written-prefix contract as
+    /// `writeU16At`).
+    fn writeU24At(a: *Appender, at: usize, v: u24) void {
+        assert(at + 3 <= a.len);
+        mem.writeInt(u24, a.buf[at..][0..3], v, .big);
+    }
+};
 
 // === Server key exchange =================================================
 
@@ -1837,9 +1968,9 @@ test "P0-17 Appender: guard page — an over-capacity append returns error.Overf
 }
 
 test "P0-17 requiredFlightCapacity: exact composition across suites, ALPN, and signature widths" {
-    const P256 = tls.HandshakeCipher.AES_128_GCM_SHA256.A;
-    const P384 = tls.HandshakeCipher.AES_256_GCM_SHA384.A;
-    const P512 = tls.HandshakeCipher.AEGIS_256_SHA512.A;
+    const P256 = @FieldType(tls.HandshakeCipher, "AES_128_GCM_SHA256").A;
+    const P384 = @FieldType(tls.HandshakeCipher, "AES_256_GCM_SHA384").A;
+    const P512 = @FieldType(tls.HandshakeCipher, "AEGIS_256_SHA512").A;
 
     // EE (6, no ALPN) + Certificate header (8) + per-entry (der + 5)
     // + CertificateVerify (1+3+2+2 + signature) + Finished (4 + hash).
@@ -1878,7 +2009,7 @@ test "P0-17 requiredFlightCapacity: exact composition across suites, ALPN, and s
 }
 
 test "P0-17 requiredFlightCapacity: wire-width representability is checked, never truncated by @intCast" {
-    const P256 = tls.HandshakeCipher.AES_128_GCM_SHA256.A;
+    const P256 = @FieldType(tls.HandshakeCipher, "AES_128_GCM_SHA256").A;
     // An ALPN protocol wider than the u8 wire field (255) is a typed config
     // error, never an @intCast trap (safe modes) or UB (optimized) at flight
     // time.
@@ -1891,7 +2022,7 @@ test "P0-17 requiredFlightCapacity: wire-width representability is checked, neve
 }
 
 test "P0-17 requiredFlightCapacity: arithmetic overflow returns error.Overflow, never wraps" {
-    const P256 = tls.HandshakeCipher.AES_128_GCM_SHA256.A;
+    const P256 = @FieldType(tls.HandshakeCipher, "AES_128_GCM_SHA256").A;
     try std.testing.expectError(error.Overflow, requiredFlightCapacity(P256, &.{100}, 0, std.math.maxInt(usize) - 10));
     try std.testing.expectError(error.Overflow, requiredFlightCapacity(P256, &.{ 0xFF_FFFF, 0xFF_FFFF, 0xFF_FFFF }, 0, std.math.maxInt(usize) - 100));
 }
