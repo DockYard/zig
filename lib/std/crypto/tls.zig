@@ -757,3 +757,8 @@ pub const Decoder = struct {
         return d.buf[d.idx..d.cap];
     }
 };
+
+test {
+    _ = Client;
+    _ = Server;
+}

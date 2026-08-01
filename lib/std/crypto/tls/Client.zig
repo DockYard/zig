@@ -1674,3 +1674,281 @@ else
         .AES_256_GCM_SHA384,
         .ECDHE_RSA_WITH_AES_256_GCM_SHA384,
     });
+
+// ---------------------------------------------------------------------------
+// P0-16 TLS path & reference-identity remediation — RED-FIRST corpus.
+//
+// The audited defects these tests pin (docs/security-remediation ledger
+// P0-16; fork Client.zig anchors):
+//
+//   D1/D9  The 631-683 adjacent-edge walk authorizes
+//          `.trust_chain_established` from per-edge `prev_cert.verify` plus
+//          a `Bundle.verify` short-circuit — signature-edge success treated
+//          as path validity, with `error.CertificateIssuerNotFound`
+//          swallowed to keep walking. A presented chain that terminates
+//          through a CA:FALSE "intermediate" is ACCEPTED (probe-verified
+//          end-to-end against the p016 fixtures pre-fix).
+//   D7     `server_name` (SNI) is emitted from the raw host bytes whenever
+//          `options.host` is `.explicit` — an IP literal goes on the wire,
+//          violating RFC 6066 ("Literal IPv4 and IPv6 addresses are not
+//          permitted in HostName").
+//   D8     `Options.host` is an untyped single string used as BOTH the SNI
+//          and the verification target — no DNS-vs-IP distinction exists.
+//
+// The tests below assert the REQUIRED post-remediation behavior through the
+// NEW typed API (`Options.host` = .no_verification | .dns | .ip), so they
+// are COMPILE RED until the remediation lands. The pre-fix runtime evidence
+// (the forged chain accepted end-to-end; the IP literal emitted as SNI) was
+// captured with the current API and is recorded in the commit message and
+// the P0-16 ledger entry.
+// ---------------------------------------------------------------------------
+
+const p016 = struct {
+    const fixtures = @import("../Certificate/p016_test_fixtures.zig");
+
+    fn be16(value: u16) [2]u8 {
+        return .{ @truncate(value >> 8), @truncate(value) };
+    }
+
+    fn be24(value: u24) [3]u8 {
+        return .{ @truncate(value >> 16), @truncate(value >> 8), @truncate(value) };
+    }
+
+    /// A canned server-side TLS 1.2 flight: ServerHello (ECDHE_RSA suite, no
+    /// supported_versions extension -> TLS 1.2) immediately followed by a
+    /// Certificate message carrying `cert_ders` in presented order (leaf
+    /// first). Enough to drive `Client.init` through the certificate
+    /// verification phase; the flight then ENDS, so a client that ACCEPTED
+    /// the chain dies on the truncated/garbage follow-up bytes with a
+    /// NON-certificate error, while a client that REJECTED it dies with a
+    /// typed certificate error.
+    fn serverFlight(comptime cert_ders: []const []const u8) []const u8 {
+        comptime {
+            var cert_entries: []const u8 = &.{};
+            for (cert_ders) |der_bytes| {
+                cert_entries = cert_entries ++ be24(der_bytes.len) ++ der_bytes;
+            }
+            const cert_list = be24(cert_entries.len) ++ cert_entries;
+            const certificate = [1]u8{@intFromEnum(tls.HandshakeType.certificate)} ++
+                be24(cert_list.len) ++ cert_list;
+            const server_hello_body = [2]u8{ 0x03, 0x03 } ++
+                [_]u8{0xa5} ** 32 ++ // not the HelloRetryRequest / DOWNGRD sentinel
+                [1]u8{0x00} ++ // legacy_session_id echo (length 0)
+                [2]u8{ 0xc0, 0x2f } ++ // ECDHE_RSA_WITH_AES_128_GCM_SHA256
+                [1]u8{0x00}; // legacy_compression_method = null (TLS 1.2)
+            const server_hello = [1]u8{@intFromEnum(tls.HandshakeType.server_hello)} ++
+                be24(server_hello_body.len) ++ server_hello_body;
+            return [3]u8{ @intFromEnum(tls.ContentType.handshake), 0x03, 0x03 } ++
+                be16(server_hello.len) ++ server_hello ++
+                [3]u8{ @intFromEnum(tls.ContentType.handshake), 0x03, 0x03 } ++
+                be16(certificate.len) ++ certificate;
+        }
+    }
+
+    fn addAnchor(anchors: *Certificate.Bundle, gpa: mem.Allocator, der_bytes: []const u8) Certificate.Bundle.ParseCertError!void {
+        const start: u32 = @intCast(anchors.bytes.items.len);
+        try anchors.bytes.appendSlice(gpa, der_bytes);
+        try anchors.parseCert(gpa, start, 0);
+    }
+
+    /// Drive `Client.init` over fixed in-memory buffers with the given
+    /// options. The input serves `server_bytes` followed by zeroes (a
+    /// truncated/garbage continuation); the output captures the ClientHello.
+    fn drive(
+        options: Options,
+        server_bytes: []const u8,
+        client_hello_out: []u8,
+    ) InitError!Client {
+        var input_buf: [min_buffer_len]u8 = @splat(0);
+        @memcpy(input_buf[0..server_bytes.len], server_bytes);
+        var input: Reader = .fixed(&input_buf);
+        var output: Writer = .fixed(client_hello_out);
+        return init(&input, &output, options);
+    }
+
+    fn entropy() [Options.entropy_len]u8 {
+        return @splat(0xAB);
+    }
+};
+
+test "P0-16 T1/D1: the TLS client REJECTS the audited forged chain with a typed certificate error — never trust_chain_established" {
+    const gpa = std.testing.allocator;
+    var anchors: Certificate.Bundle = .empty;
+    defer anchors.deinit(gpa);
+    try p016.addAnchor(&anchors, gpa, &p016.fixtures.root_ca_der);
+
+    // The exact audited chain: trusted root -> legitimate intermediate ->
+    // attacker CA:FALSE end-entity -> forged victim leaf (SAN dNSName
+    // victim.example). Pre-fix probe evidence: every edge verifies and the
+    // walk reaches the trusted root — the handshake proceeds PAST
+    // certificate verification and dies on the truncated flight with a
+    // NON-certificate error. Post-remediation it must die HERE, with the
+    // typed path error.
+    const flight = comptime p016.serverFlight(&.{
+        &p016.fixtures.forged_victim_der,
+        &p016.fixtures.attacker_ee_der,
+        &p016.fixtures.intermediate_der,
+    });
+
+    var lock: std.Io.RwLock = .init;
+    const forged_leaf = try Certificate.parse(.{ .buffer = &p016.fixtures.forged_victim_der, .index = 0 });
+    const now: i64 = @intCast(forged_leaf.validity.not_before + 86400);
+    const entropy = p016.entropy();
+    var read_buf: [min_buffer_len]u8 = undefined;
+    var write_buf: [min_buffer_len]u8 = undefined;
+    var client_hello: [min_buffer_len]u8 = undefined;
+
+    const result = p016.drive(.{
+        .host = .{ .dns = "victim.example" },
+        .ca = .{ .bundle = .{
+            .gpa = gpa,
+            .io = std.testing.io,
+            .lock = &lock,
+            .bundle = &anchors,
+        } },
+        .write_buffer = &write_buf,
+        .read_buffer = &read_buf,
+        .entropy = &entropy,
+        .realtime_now = .{ .nanoseconds = now * std.time.ns_per_s },
+    }, flight, &client_hello);
+
+    try std.testing.expectError(error.CertificateNotCa, result);
+}
+
+test "P0-16 T1 control: the legitimate chain is ACCEPTED past certificate verification (the handshake then dies on the truncated flight, NOT on a certificate error)" {
+    const gpa = std.testing.allocator;
+    var anchors: Certificate.Bundle = .empty;
+    defer anchors.deinit(gpa);
+    try p016.addAnchor(&anchors, gpa, &p016.fixtures.root_ca_der);
+
+    const flight = comptime p016.serverFlight(&.{
+        &p016.fixtures.good_victim_der,
+        &p016.fixtures.intermediate_der,
+    });
+
+    var lock: std.Io.RwLock = .init;
+    const good_leaf = try Certificate.parse(.{ .buffer = &p016.fixtures.good_victim_der, .index = 0 });
+    const now: i64 = @intCast(good_leaf.validity.not_before + 86400);
+    const entropy = p016.entropy();
+    var read_buf: [min_buffer_len]u8 = undefined;
+    var write_buf: [min_buffer_len]u8 = undefined;
+    var client_hello: [min_buffer_len]u8 = undefined;
+
+    const result = p016.drive(.{
+        .host = .{ .dns = "victim.example" },
+        .ca = .{ .bundle = .{
+            .gpa = gpa,
+            .io = std.testing.io,
+            .lock = &lock,
+            .bundle = &anchors,
+        } },
+        .write_buffer = &write_buf,
+        .read_buffer = &read_buf,
+        .entropy = &entropy,
+        .realtime_now = .{ .nanoseconds = now * std.time.ns_per_s },
+    }, flight, &client_hello);
+
+    if (result) |_| {
+        // A fully successful handshake is impossible (the flight is
+        // truncated before the key exchange) — but never object to one.
+        return;
+    } else |err| switch (err) {
+        // A certificate error here means the VALID chain was rejected —
+        // the remediation over-denies.
+        error.CertificateNotCa,
+        error.CertificateKeyUsageViolation,
+        error.CertificatePathLenExceeded,
+        error.CertificateNameConstraintViolation,
+        error.CertificateUnsupportedCriticalExtension,
+        error.CertificatePurposeMismatch,
+        error.CertificateHostMismatch,
+        error.CertificateIssuerMismatch,
+        error.CertificateIssuerNotFound,
+        error.CertificateSignatureInvalid,
+        error.CertificateExpired,
+        error.CertificateNotYetValid,
+        => return error.TestValidChainRejected,
+        // Anything else is the expected truncated-flight death AFTER the
+        // chain was accepted.
+        else => {},
+    }
+}
+
+/// Walk a captured ClientHello (one cleartext handshake record) and return
+/// the `server_name` extension payload if present.
+fn p016FindServerName(client_hello: []const u8) ?[]const u8 {
+    // record: content_type(1) legacy_version(2) length(2)
+    var i: usize = 5;
+    // handshake: msg_type(1) length(3)
+    if (client_hello.len < i + 4) return null;
+    if (client_hello[i] != @intFromEnum(tls.HandshakeType.client_hello)) return null;
+    i += 4;
+    // client_hello body: legacy_version(2) random(32) session_id<1..32>
+    if (client_hello.len < i + 2 + 32 + 1) return null;
+    i += 2 + 32;
+    const session_id_len = client_hello[i];
+    i += 1 + session_id_len;
+    if (client_hello.len < i + 2) return null;
+    const cipher_suites_len = std.mem.readInt(u16, client_hello[i..][0..2], .big);
+    i += 2 + cipher_suites_len;
+    if (client_hello.len < i + 1) return null;
+    const compression_len = client_hello[i];
+    i += 1 + compression_len;
+    if (client_hello.len < i + 2) return null;
+    const extensions_end = i + 2 + std.mem.readInt(u16, client_hello[i..][0..2], .big);
+    i += 2;
+    while (i + 4 <= extensions_end and i + 4 <= client_hello.len) {
+        const ext_type = std.mem.readInt(u16, client_hello[i..][0..2], .big);
+        const ext_len = std.mem.readInt(u16, client_hello[i + 2 ..][0..2], .big);
+        i += 4;
+        if (i + ext_len > client_hello.len) return null;
+        if (ext_type == @intFromEnum(tls.ExtensionType.server_name)) {
+            return client_hello[i..][0..ext_len];
+        }
+        i += ext_len;
+    }
+    return null;
+}
+
+test "P0-16 T11/D7: SNI is emitted ONLY for a DNS identity — byte-identical to the verified name" {
+    const entropy = p016.entropy();
+    var read_buf: [min_buffer_len]u8 = undefined;
+    var write_buf: [min_buffer_len]u8 = undefined;
+    var client_hello_buf: [min_buffer_len]u8 = undefined;
+
+    _ = p016.drive(.{
+        .host = .{ .dns = "p016-sni-check.example" },
+        .ca = .no_verification,
+        .write_buffer = &write_buf,
+        .read_buffer = &read_buf,
+        .entropy = &entropy,
+        .realtime_now = .zero,
+    }, &.{}, &client_hello_buf) catch {};
+
+    // server_name present, carrying EXACTLY the verified DNS name:
+    // server_name_list<2> = [ name_type(1) host_name<2> ]
+    const sni = p016FindServerName(&client_hello_buf) orelse
+        return error.TestServerNameExtensionMissing;
+    if (sni.len != 2 + 1 + 2 + "p016-sni-check.example".len)
+        return error.TestServerNameMalformed;
+    const name = sni[5..];
+    try std.testing.expectEqualStrings("p016-sni-check.example", name);
+}
+
+test "P0-16 T11/D7: an IP identity emits NO server_name extension (RFC 6066 — literal addresses are not permitted in HostName)" {
+    const entropy = p016.entropy();
+    var read_buf: [min_buffer_len]u8 = undefined;
+    var write_buf: [min_buffer_len]u8 = undefined;
+    var client_hello_buf: [min_buffer_len]u8 = undefined;
+
+    _ = p016.drive(.{
+        .host = .{ .ip = .{ .v4 = .{ 127, 0, 0, 1 } } },
+        .ca = .no_verification,
+        .write_buffer = &write_buf,
+        .read_buffer = &read_buf,
+        .entropy = &entropy,
+        .realtime_now = .zero,
+    }, &.{}, &client_hello_buf) catch {};
+
+    try std.testing.expectEqual(@as(?[]const u8, null), p016FindServerName(&client_hello_buf));
+}

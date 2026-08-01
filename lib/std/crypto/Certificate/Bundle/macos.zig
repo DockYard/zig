@@ -1,3 +1,4 @@
+const builtin = @import("builtin");
 const std = @import("std");
 const Io = std.Io;
 const assert = std.debug.assert;
@@ -127,3 +128,56 @@ const X509CertHeader = extern struct {
     subject_key_identifier: u32,
     public_key_hash: u32,
 };
+
+// ---------------------------------------------------------------------------
+// P0-16 TLS path remediation — macOS platform-trust seam (RED-FIRST).
+//
+// D5: `rescanMac` parses the SystemRootCertificates / System keychain X509
+// records DIRECTLY — keychain PRESENCE is treated as trust-anchor
+// membership. Never Trust settings, user/admin/system/managed trust
+// domains, and non-TLS-only trust overrides are all bypassed; no
+// SecPolicyCreateSSL / SecTrustEvaluate exists anywhere in the fork.
+//
+// The remediation requires an AUTHORITATIVE platform path: a SecTrust built
+// from the COMPLETE presented peer chain, evaluated under
+// SecPolicyCreateSSL for the TYPED reference identity, whose verdict is
+// final — a platform denial is never overridden by manual cryptographic
+// success, and SecTrust construction or evaluation failure is itself a
+// denial (never a silent accept, never a fallback to raw keychain
+// presence).
+//
+// This test is COMPILE RED until `evaluatePlatformTrust` exists.
+// ---------------------------------------------------------------------------
+
+test "P0-16 T12/D5: macOS platform trust is evaluated through the SecTrust seam — construction/evaluation failure is denial, never silent accept" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const p016 = @import("../p016_test_fixtures.zig");
+    const Certificate = std.crypto.Certificate;
+
+    const leaf: Certificate = .{ .buffer = &p016.forged_victim_der, .index = 0 };
+    const attacker: Certificate = .{ .buffer = &p016.attacker_ee_der, .index = 0 };
+    const intermediate: Certificate = .{ .buffer = &p016.intermediate_der, .index = 0 };
+    const presented = [_]Certificate{ leaf, attacker, intermediate };
+
+    // The audited forged chain, evaluated for a DNS identity: the platform
+    // does not trust the test root, so the ONLY acceptable outcome is a
+    // typed denial — raw keychain presence must never have been the policy,
+    // and evaluation failure is itself denial.
+    const result = evaluatePlatformTrust(&presented, .{ .dns = "victim.example" });
+    try std.testing.expectError(error.CertificatePlatformTrustDenied, result);
+
+    // An empty presented chain cannot even construct a SecTrust — that is a
+    // denial, never a silent accept.
+    try std.testing.expectError(
+        error.CertificatePlatformTrustDenied,
+        evaluatePlatformTrust(&.{}, .{ .dns = "victim.example" }),
+    );
+
+    // The typed identity is threaded into SecPolicyCreateSSL: an IP identity
+    // is evaluated as an IP policy (no DNS hostname synthesis).
+    try std.testing.expectError(
+        error.CertificatePlatformTrustDenied,
+        evaluatePlatformTrust(&presented, .{ .ip = .{ .v4 = .{ 127, 0, 0, 1 } } }),
+    );
+}

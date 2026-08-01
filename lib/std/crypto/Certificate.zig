@@ -9,6 +9,8 @@ pub const Chain = switch (builtin.os.tag) {
 
 pub const Version = enum { v1, v2, v3 };
 
+
+
 pub const Algorithm = enum {
     sha1WithRSAEncryption,
     sha224WithRSAEncryption,
@@ -1299,3 +1301,454 @@ pub const rsa = struct {
         return res;
     }
 };
+
+// ---------------------------------------------------------------------------
+// P0-16 TLS path & reference-identity remediation — RED-FIRST corpus.
+//
+// The audited defects these tests pin (docs/security-remediation ledger
+// P0-16, forks paths Certificate.zig / Certificate/Bundle.zig):
+//
+//   D1  `Parsed.verify` checks only issuer-name equality + validity +
+//       signature — never Basic Constraints CA:TRUE, keyCertSign, or path
+//       length — so a presented chain that terminates through a CA:FALSE
+//       "intermediate" (a perfectly valid end-entity certificate the
+//       attacker legitimately owns) authenticates a FORGED victim leaf.
+//       Pre-fix probe evidence (p016 fixtures, current code): every edge
+//       of  root_ca -> intermediate -> attacker_ee -> forged_victim  verifies
+//       and `Bundle.verify(intermediate)` against the trusted root accepts.
+//   D2  `parse` decodes only subject_alt_name: Basic Constraints, Key
+//       Usage, Extended Key Usage, and Name Constraints are never parsed.
+//   D3  The critical boolean is read only to be skipped, and unrecognized
+//       extension OIDs are silently `continue`d regardless of criticality —
+//       unsupported CRITICAL extensions must fail closed (RFC 5280 §4.2).
+//   D4  `Bundle.parseCert` keeps only the FIRST certificate per subject
+//       name; `Bundle.verify` tries exactly one candidate — duplicate-
+//       subject / cross-signed anchors false-deny, and the behavior is
+//       first-match instead of exhaustive path exploration.
+//   D6  `verifyHostName` matches only dNSName SANs and falls back to CN;
+//       iPAddress SANs are ignored, so an IP literal can match a dNSName
+//       SAN carrying the dotted-quad string (untyped identity).
+//
+// The tests below assert the REQUIRED post-remediation behavior. Tests
+// referencing the new API surface (the Parsed extension model,
+// `verifyPath`, `verifyReferenceIdentity`, `ReferenceIdentity`,
+// `Bundle.findAll`) are COMPILE RED until the remediation lands; tests
+// using only today's primitives (the D1 edge-verification demonstration)
+// pin the pre-conditions of the attack itself.
+// ---------------------------------------------------------------------------
+
+const p016 = @import("Certificate/p016_test_fixtures.zig");
+
+fn p016Cert(der_bytes: []const u8) Certificate {
+    return .{ .buffer = der_bytes, .index = 0 };
+}
+
+/// The shared signature-algorithm policy for the corpus: modern algorithms
+/// only. Passed BY THE CALLER — the path builder is a generic mechanism and
+/// carries no hardcoded allowlist of its own.
+const p016_allowed_algorithms = [_]Algorithm{
+    .sha256WithRSAEncryption,
+    .sha384WithRSAEncryption,
+    .sha512WithRSAEncryption,
+    .ecdsa_with_SHA256,
+    .ecdsa_with_SHA384,
+    .curveEd25519,
+};
+
+fn p016VerifyPathOptions(now_sec: i64) VerifyPathOptions {
+    return .{
+        .now_sec = now_sec,
+        .required_eku = .server_auth,
+        .allowed_signature_algorithms = &p016_allowed_algorithms,
+    };
+}
+
+/// Add a DER certificate to an anchor bundle (test-local; `now_sec = 0` so
+/// nothing is dropped as expired).
+fn p016AddAnchor(anchors: *Bundle, gpa: mem.Allocator, der_bytes: []const u8) Bundle.ParseCertError!void {
+    const start: u32 = @intCast(anchors.bytes.items.len);
+    try anchors.bytes.appendSlice(gpa, der_bytes);
+    try anchors.parseCert(gpa, start, 0);
+}
+
+fn p016Anchors(gpa: mem.Allocator, anchor_ders: []const []const u8) Bundle.ParseCertError!Bundle {
+    var anchors: Bundle = .empty;
+    errdefer anchors.deinit(gpa);
+    for (anchor_ders) |der_bytes| try p016AddAnchor(&anchors, gpa, der_bytes);
+    return anchors;
+}
+
+test "P0-16 D2/D3: Parsed decodes Basic Constraints, Key Usage, Extended Key Usage, Name Constraints, and records unsupported CRITICAL extensions" {
+    // Basic Constraints (D2): a critical CA:TRUE,pathlen:1 intermediate.
+    const intermediate = try parse(p016Cert(&p016.intermediate_der));
+    const intermediate_bc = intermediate.basic_constraints orelse
+        return error.TestBasicConstraintsNotParsed;
+    try std.testing.expect(intermediate_bc.is_ca);
+    try std.testing.expect(intermediate_bc.critical);
+    try std.testing.expectEqual(@as(?u32, 1), intermediate_bc.path_len_constraint);
+
+    // The attacker's perfectly-valid END-ENTITY cert: CA:FALSE.
+    const attacker = try parse(p016Cert(&p016.attacker_ee_der));
+    const attacker_bc = attacker.basic_constraints orelse
+        return error.TestBasicConstraintsNotParsed;
+    try std.testing.expect(!attacker_bc.is_ca);
+
+    // A v3 certificate with BC ABSENT parses as null (never implicitly a CA).
+    const no_bc = try parse(p016Cert(&p016.no_bc_intermediate_der));
+    try std.testing.expectEqual(@as(?BasicConstraints, null), no_bc.basic_constraints);
+
+    // Key Usage (D2): the root carries critical keyCertSign.
+    const root = try parse(p016Cert(&p016.root_ca_der));
+    const root_ku = root.key_usage orelse return error.TestKeyUsageNotParsed;
+    try std.testing.expect(root_ku.critical);
+    try std.testing.expect(root_ku.key_cert_sign);
+
+    // Extended Key Usage (D2): the attacker leaf is serverAuth-only.
+    const attacker_eku = attacker.extended_key_usage orelse
+        return error.TestExtendedKeyUsageNotParsed;
+    try std.testing.expect(attacker_eku.server_auth);
+    try std.testing.expect(!attacker_eku.client_auth);
+
+    // Name Constraints (D2): decoded enough to be enforceable (raw slice,
+    // same allocation-free style as subject_alt_name_slice).
+    const nc = try parse(p016Cert(&p016.nc_intermediate_der));
+    try std.testing.expect(nc.name_constraints_slice.end > nc.name_constraints_slice.start);
+
+    // Critical-extension policy (D3): an unrecognized CRITICAL extension is
+    // RECORDED (fail-closed input), an unrecognized non-critical one is not.
+    const crit_unknown = try parse(p016Cert(&p016.crit_unknown_leaf_der));
+    try std.testing.expect(crit_unknown.unsupported_critical_extension_count >= 1);
+    const noncrit_unknown = try parse(p016Cert(&p016.noncrit_unknown_leaf_der));
+    try std.testing.expectEqual(@as(u32, 0), noncrit_unknown.unsupported_critical_extension_count);
+    try std.testing.expectEqual(@as(u32, 0), attacker.unsupported_critical_extension_count);
+}
+
+test "P0-16 D1: the audited forgery's edges ALL verify with today's primitives — signature-edge success is why the old walk accepted it" {
+    // This test uses ONLY the pre-remediation primitives and pins the attack
+    // pre-conditions: issuer-name equality, validity, and every signature in
+    //  root_ca -> intermediate -> attacker_ee (CA:FALSE) -> forged_victim
+    // verifies. The remediation must make these facts IRRELEVANT to the
+    // authorization decision (path-based, never edge-based).
+    const gpa = std.testing.allocator;
+    var anchors = try p016Anchors(gpa, &.{&p016.root_ca_der});
+    defer anchors.deinit(gpa);
+
+    const forged = try parse(p016Cert(&p016.forged_victim_der));
+    const attacker = try parse(p016Cert(&p016.attacker_ee_der));
+    const intermediate = try parse(p016Cert(&p016.intermediate_der));
+    const now: i64 = @intCast(forged.validity.not_before + 86400);
+
+    // The SAN the attacker chose matches the victim host.
+    try forged.verifyHostName("victim.example");
+    // Every adjacent edge verifies — including the edge issued by the
+    // CA:FALSE end-entity, because `verify` never asks whether the issuer
+    // is a CA.
+    try forged.verify(attacker, now);
+    try attacker.verify(intermediate, now);
+    // …and the walk's short-circuit accepts the intermediate against the
+    // trusted root. These three accepts ARE the audit's D1 demonstration.
+    try anchors.verify(intermediate, now);
+}
+
+test "P0-16 T1: verifyPath REJECTS the audited CA:FALSE-issuer forgery (path-based authorization, never edge-based)" {
+    const gpa = std.testing.allocator;
+    var anchors = try p016Anchors(gpa, &.{&p016.root_ca_der});
+    defer anchors.deinit(gpa);
+
+    const forged = try parse(p016Cert(&p016.forged_victim_der));
+    const attacker = try parse(p016Cert(&p016.attacker_ee_der));
+    const intermediate = try parse(p016Cert(&p016.intermediate_der));
+    const presented = [_]Parsed{ attacker, intermediate };
+    const now: i64 = @intCast(forged.validity.not_before + 86400);
+
+    // Every edge verifies (pinned above), yet the path is invalid: the
+    // forged leaf's issuer is not a CA.
+    try std.testing.expectError(
+        error.CertificateNotCa,
+        verifyPath(gpa, forged, &presented, &anchors, p016VerifyPathOptions(now)),
+    );
+}
+
+test "P0-16 T1 control: verifyPath ACCEPTS the legitimate chain and returns the constructed path, not a bool" {
+    const gpa = std.testing.allocator;
+    var anchors = try p016Anchors(gpa, &.{&p016.root_ca_der});
+    defer anchors.deinit(gpa);
+
+    const good = try parse(p016Cert(&p016.good_victim_der));
+    const intermediate = try parse(p016Cert(&p016.intermediate_der));
+    const presented = [_]Parsed{intermediate};
+    const now: i64 = @intCast(good.validity.not_before + 86400);
+
+    var path = try verifyPath(gpa, good, &presented, &anchors, p016VerifyPathOptions(now));
+    defer path.deinit(gpa);
+    // Leaf-first through the anchor — the CONSTRUCTED path is the evidence.
+    try std.testing.expectEqual(@as(usize, 3), path.certs.len);
+}
+
+test "P0-16 T2: an issuer with Basic Constraints ABSENT (v3) can never act as a CA" {
+    const gpa = std.testing.allocator;
+    var anchors = try p016Anchors(gpa, &.{&p016.root_ca_der});
+    defer anchors.deinit(gpa);
+
+    const leaf = try parse(p016Cert(&p016.no_bc_leaf_der));
+    const no_bc = try parse(p016Cert(&p016.no_bc_intermediate_der));
+    const presented = [_]Parsed{no_bc};
+    const now: i64 = @intCast(leaf.validity.not_before + 86400);
+
+    try std.testing.expectError(
+        error.CertificateNotCa,
+        verifyPath(gpa, leaf, &presented, &anchors, p016VerifyPathOptions(now)),
+    );
+}
+
+test "P0-16 T3: a CA without keyCertSign Key Usage is rejected as an issuer" {
+    const gpa = std.testing.allocator;
+    var anchors = try p016Anchors(gpa, &.{&p016.root_ca_der});
+    defer anchors.deinit(gpa);
+
+    const leaf = try parse(p016Cert(&p016.no_kcs_leaf_der));
+    const no_kcs = try parse(p016Cert(&p016.no_kcs_ca_der));
+    const presented = [_]Parsed{no_kcs};
+    const now: i64 = @intCast(leaf.validity.not_before + 86400);
+
+    try std.testing.expectError(
+        error.CertificateKeyUsageViolation,
+        verifyPath(gpa, leaf, &presented, &anchors, p016VerifyPathOptions(now)),
+    );
+}
+
+test "P0-16 T2: basicConstraints pathLenConstraint is enforced — a pathlen:0 CA cannot issue a subordinate CA" {
+    const gpa = std.testing.allocator;
+    var anchors = try p016Anchors(gpa, &.{&p016.root_ca_der});
+    defer anchors.deinit(gpa);
+
+    const leaf = try parse(p016Cert(&p016.pathlen0_leaf_der));
+    const sub_ca = try parse(p016Cert(&p016.pathlen0_subca_der));
+    const pathlen0_ca = try parse(p016Cert(&p016.pathlen0_ca_der));
+    const presented = [_]Parsed{ sub_ca, pathlen0_ca };
+    const now: i64 = @intCast(leaf.validity.not_before + 86400);
+
+    try std.testing.expectError(
+        error.CertificatePathLenExceeded,
+        verifyPath(gpa, leaf, &presented, &anchors, p016VerifyPathOptions(now)),
+    );
+}
+
+test "P0-16 T4: a leaf whose EKU lacks the required purpose is rejected (serverAuth is required for TLS clients)" {
+    const gpa = std.testing.allocator;
+    var anchors = try p016Anchors(gpa, &.{&p016.root_ca_der});
+    defer anchors.deinit(gpa);
+
+    const eku_client = try parse(p016Cert(&p016.eku_client_leaf_der));
+    const intermediate = try parse(p016Cert(&p016.intermediate_der));
+    const presented = [_]Parsed{intermediate};
+    const now: i64 = @intCast(eku_client.validity.not_before + 86400);
+
+    // clientAuth-only leaf, serverAuth required -> typed purpose mismatch.
+    try std.testing.expectError(
+        error.CertificatePurposeMismatch,
+        verifyPath(gpa, eku_client, &presented, &anchors, p016VerifyPathOptions(now)),
+    );
+
+    // …but it IS valid for the clientAuth purpose — the parameter is the
+    // caller's policy, not a hardcoded constant.
+    var client_options = p016VerifyPathOptions(now);
+    client_options.required_eku = .client_auth;
+    var path = try verifyPath(gpa, eku_client, &presented, &anchors, client_options);
+    defer path.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 3), path.certs.len);
+}
+
+test "P0-16 T5: Name Constraints are enforced — permitted-subtree violation and excluded-subtree hit both deny" {
+    const gpa = std.testing.allocator;
+    var anchors = try p016Anchors(gpa, &.{&p016.root_ca_der});
+    defer anchors.deinit(gpa);
+
+    const nc_intermediate = try parse(p016Cert(&p016.nc_intermediate_der));
+    const presented = [_]Parsed{nc_intermediate};
+
+    const outside = try parse(p016Cert(&p016.nc_outside_leaf_der));
+    const now_outside: i64 = @intCast(outside.validity.not_before + 86400);
+    try std.testing.expectError(
+        error.CertificateNameConstraintViolation,
+        verifyPath(gpa, outside, &presented, &anchors, p016VerifyPathOptions(now_outside)),
+    );
+
+    const excluded = try parse(p016Cert(&p016.nc_excluded_leaf_der));
+    const now_excluded: i64 = @intCast(excluded.validity.not_before + 86400);
+    try std.testing.expectError(
+        error.CertificateNameConstraintViolation,
+        verifyPath(gpa, excluded, &presented, &anchors, p016VerifyPathOptions(now_excluded)),
+    );
+
+    // Control: a leaf inside the permitted subtree validates.
+    const ok = try parse(p016Cert(&p016.nc_ok_leaf_der));
+    const now_ok: i64 = @intCast(ok.validity.not_before + 86400);
+    var path = try verifyPath(gpa, ok, &presented, &anchors, p016VerifyPathOptions(now_ok));
+    defer path.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 3), path.certs.len);
+}
+
+test "P0-16 T6/D3: an unrecognized CRITICAL extension anywhere in the path fails closed; non-critical is tolerated" {
+    const gpa = std.testing.allocator;
+    var anchors = try p016Anchors(gpa, &.{&p016.root_ca_der});
+    defer anchors.deinit(gpa);
+
+    const intermediate = try parse(p016Cert(&p016.intermediate_der));
+    const presented = [_]Parsed{intermediate};
+
+    const crit_unknown = try parse(p016Cert(&p016.crit_unknown_leaf_der));
+    const now_crit: i64 = @intCast(crit_unknown.validity.not_before + 86400);
+    try std.testing.expectError(
+        error.CertificateUnsupportedCriticalExtension,
+        verifyPath(gpa, crit_unknown, &presented, &anchors, p016VerifyPathOptions(now_crit)),
+    );
+
+    // The SAME unrecognized OID marked non-critical must NOT fail closed.
+    const noncrit_unknown = try parse(p016Cert(&p016.noncrit_unknown_leaf_der));
+    const now_noncrit: i64 = @intCast(noncrit_unknown.validity.not_before + 86400);
+    var path = try verifyPath(gpa, noncrit_unknown, &presented, &anchors, p016VerifyPathOptions(now_noncrit));
+    defer path.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 3), path.certs.len);
+}
+
+test "P0-16 T7/D4: ALL duplicate-subject anchor candidates are explored — a path through the second candidate is found (never first-match)" {
+    const gpa = std.testing.allocator;
+    // rootdup_a is inserted FIRST and shares its subject name with
+    // rootdup_b; only rootdup_b's key signed the intermediate. A first-match
+    // store false-denies this chain.
+    var anchors = try p016Anchors(gpa, &.{ &p016.rootdup_a_der, &p016.rootdup_b_der });
+    defer anchors.deinit(gpa);
+
+    const dup_intermediate = try parse(p016Cert(&p016.dup_intermediate_der));
+    // The multi-candidate store API: every certificate whose subject matches,
+    // never just the first.
+    var candidate_buf: [8]u32 = undefined;
+    const candidates = anchors.findAll(dup_intermediate.issuer(), &candidate_buf);
+    try std.testing.expectEqual(@as(usize, 2), candidates.len);
+
+    const leaf = try parse(p016Cert(&p016.dup_leaf_der));
+    const presented = [_]Parsed{dup_intermediate};
+    const now: i64 = @intCast(leaf.validity.not_before + 86400);
+
+    var path = try verifyPath(gpa, leaf, &presented, &anchors, p016VerifyPathOptions(now));
+    defer path.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 3), path.certs.len);
+}
+
+test "P0-16 T8: validity is enforced at every hop — a not-yet-valid or expired chain is denied" {
+    const gpa = std.testing.allocator;
+    var anchors = try p016Anchors(gpa, &.{&p016.root_ca_der});
+    defer anchors.deinit(gpa);
+
+    const good = try parse(p016Cert(&p016.good_victim_der));
+    const intermediate = try parse(p016Cert(&p016.intermediate_der));
+    const presented = [_]Parsed{intermediate};
+
+    const before_validity: i64 = @intCast(good.validity.not_before - 100);
+    try std.testing.expectError(
+        error.CertificateNotYetValid,
+        verifyPath(gpa, good, &presented, &anchors, p016VerifyPathOptions(before_validity)),
+    );
+
+    const after_validity: i64 = @intCast(good.validity.not_after + 100);
+    try std.testing.expectError(
+        error.CertificateExpired,
+        verifyPath(gpa, good, &presented, &anchors, p016VerifyPathOptions(after_validity)),
+    );
+}
+
+test "P0-16 T9: the signature-algorithm policy is the caller's parameter — an allowlist that excludes the chain's algorithm denies" {
+    const gpa = std.testing.allocator;
+    var anchors = try p016Anchors(gpa, &.{&p016.root_ca_der});
+    defer anchors.deinit(gpa);
+
+    const good = try parse(p016Cert(&p016.good_victim_der));
+    const intermediate = try parse(p016Cert(&p016.intermediate_der));
+    const presented = [_]Parsed{intermediate};
+    const now: i64 = @intCast(good.validity.not_before + 86400);
+
+    // The chain is ecdsa_with_SHA256 throughout; an RSA-only allowlist (the
+    // caller's policy choice) must deny it — the same generic mechanism that
+    // excludes md5-class algorithms.
+    const rsa_only = [_]Algorithm{.sha256WithRSAEncryption};
+    var options = p016VerifyPathOptions(now);
+    options.allowed_signature_algorithms = &rsa_only;
+    try std.testing.expectError(
+        error.CertificateSignatureAlgorithmUnsupported,
+        verifyPath(gpa, good, &presented, &anchors, options),
+    );
+}
+
+test "P0-16: presented intermediates are NEVER anchors — an anchor arriving over the wire does not authorize" {
+    const gpa = std.testing.allocator;
+    var anchors: Bundle = .empty; // NO anchors at all
+    defer anchors.deinit(gpa);
+
+    const good = try parse(p016Cert(&p016.good_victim_der));
+    const intermediate = try parse(p016Cert(&p016.intermediate_der));
+    const root = try parse(p016Cert(&p016.root_ca_der));
+    // The peer presents the root itself: wire bytes are never trust anchors.
+    const presented = [_]Parsed{ intermediate, root };
+    const now: i64 = @intCast(good.validity.not_before + 86400);
+
+    try std.testing.expectError(
+        error.CertificateIssuerNotFound,
+        verifyPath(gpa, good, &presented, &anchors, p016VerifyPathOptions(now)),
+    );
+}
+
+test "P0-16 T10/D6: typed reference identity — an IP identity matches ONLY exact same-length binary iPAddress SANs" {
+    const v4_identity: ReferenceIdentity = .{ .ip = .{ .v4 = .{ 127, 0, 0, 1 } } };
+    const v6_identity: ReferenceIdentity = .{ .ip = .{ .v6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } } };
+
+    // Exact 4-byte iPAddress SAN: accept.
+    const ip_leaf = try parse(p016Cert(&p016.ip_leaf_der));
+    try ip_leaf.verifyReferenceIdentity(v4_identity);
+
+    // Exact 16-byte iPAddress SAN: accept.
+    const ip6_leaf = try parse(p016Cert(&p016.ip6_leaf_der));
+    try ip6_leaf.verifyReferenceIdentity(v6_identity);
+
+    // Cross-family and wrong-value IP identities: reject.
+    try std.testing.expectError(error.CertificateHostMismatch, ip_leaf.verifyReferenceIdentity(v6_identity));
+    try std.testing.expectError(error.CertificateHostMismatch, ip6_leaf.verifyReferenceIdentity(v4_identity));
+    const wrong_v4: ReferenceIdentity = .{ .ip = .{ .v4 = .{ 127, 0, 0, 2 } } };
+    try std.testing.expectError(error.CertificateHostMismatch, ip_leaf.verifyReferenceIdentity(wrong_v4));
+
+    // D6: an IP literal present only as a dNSName SAN string must NOT
+    // satisfy an IP identity — the namespaces are disjoint.
+    const dns_quad = try parse(p016Cert(&p016.dns_quad_leaf_der));
+    try std.testing.expectError(error.CertificateHostMismatch, dns_quad.verifyReferenceIdentity(v4_identity));
+
+    // …and present only as the CN must NOT either (no CN fallback for IP).
+    const cn_quad = try parse(p016Cert(&p016.cn_quad_leaf_der));
+    try std.testing.expectError(error.CertificateHostMismatch, cn_quad.verifyReferenceIdentity(v4_identity));
+}
+
+test "P0-16 T10: typed reference identity — a DNS identity uses RFC 6125 dNSName SAN matching, CN fallback only when SAN absent" {
+    const good = try parse(p016Cert(&p016.good_victim_der));
+    try good.verifyReferenceIdentity(.{ .dns = "victim.example" });
+    // Case-insensitive exact match.
+    try good.verifyReferenceIdentity(.{ .dns = "VICTIM.example" });
+    try std.testing.expectError(
+        error.CertificateHostMismatch,
+        good.verifyReferenceIdentity(.{ .dns = "www.victim.example" }),
+    );
+
+    // Single-label leftmost wildcard.
+    const wildcard = try parse(p016Cert(&p016.wildcard_leaf_der));
+    try wildcard.verifyReferenceIdentity(.{ .dns = "www.example.com" });
+    try std.testing.expectError(
+        error.CertificateHostMismatch,
+        wildcard.verifyReferenceIdentity(.{ .dns = "deep.www.example.com" }),
+    );
+
+    // CN fallback applies ONLY when the SAN extension is absent.
+    const cn_quad = try parse(p016Cert(&p016.cn_quad_leaf_der));
+    try cn_quad.verifyReferenceIdentity(.{ .dns = "127.0.0.1" });
+    try std.testing.expectError(
+        error.CertificateHostMismatch,
+        cn_quad.verifyReferenceIdentity(.{ .dns = "other.example" }),
+    );
+}

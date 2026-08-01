@@ -332,6 +332,10 @@ const MapContext = struct {
     }
 };
 
+test {
+    _ = @import("Bundle/macos.zig");
+}
+
 test "addCertsFromDirPath compiles and accepts an empty directory" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
