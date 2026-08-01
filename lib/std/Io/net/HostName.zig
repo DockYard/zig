@@ -255,7 +255,11 @@ pub const ResultProducer = struct {
 /// the bare-name lookup. No fixed-buffer arithmetic can overflow, in any
 /// optimize mode.
 pub fn appendSearchDomain(buffer: *[max_len]u8, name: []const u8, search_domain: []const u8) ?[]const u8 {
-    if (name.len + 1 + search_domain.len > max_len) return null;
+    // Overflow-safe guard: budget-compare against the remaining space
+    // instead of summing untrusted lengths — a near-maxInt `name.len` or
+    // `search_domain.len` must reject, never wrap the addition.
+    if (name.len >= max_len) return null; // the '.' separator must also fit
+    if (search_domain.len > max_len - 1 - name.len) return null;
     @memcpy(buffer[0..name.len], name);
     buffer[name.len] = '.';
     @memcpy(buffer[name.len + 1 ..][0..search_domain.len], search_domain);
