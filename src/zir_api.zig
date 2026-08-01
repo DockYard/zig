@@ -7738,3 +7738,583 @@ test "zir_api: three-struct anytype chain (caller -> wrapper -> inner)" {
     }
     try std.testing.expectEqual(@as(i32, 0), update_result);
 }
+
+// ---------------------------------------------------------------------------
+// P0-08: typed declaration mechanics + synthetic-source injection rejection
+//
+// These tests pin the generic typed declaration C-ABI that replaces every
+// text-based synthetic source emission: union_decl / enum_decl triples,
+// comptime container declarations, calling-convention function declarations,
+// typed const declarations, and callconv-aware function-pointer types.
+// Field and declaration names cross the C-ABI only as length-delimited byte
+// strings stored in ZIR string_bytes — they are NEVER re-lexed as source,
+// so bytes that would be syntax in Zig source (quotes, newlines, braces)
+// remain inert data end to end.
+//
+// RED STATE: the typed exports do not exist yet; this section fails to
+// compile until the implementation lands. Every construct here is generic
+// declaration mechanics — no consumer-name knowledge.
+// ---------------------------------------------------------------------------
+
+/// The adversarial payload class: bytes that, if ever reinterpreted as
+/// source text, terminate the quoted identifier and inject new declarations
+/// (`pwnedDecl` fn, `Pwned` const). Through the typed path these bytes are
+/// an ordinary field name stored in the ZIR string table.
+const p008_adversarial_field_name =
+    "x\",\n};\nfn pwnedDecl() void {}\npub const Pwned = struct {\n@\"z";
+
+/// Enum-field variant of the same payload class.
+const p008_adversarial_enum_field =
+    "be\"ta\n};fn pwnedEnumDecl() void {}\nconst PwnedE = struct {\n@\"q";
+
+/// C-ABI calling-convention contract for `zir_builder_begin_func_ex` and
+/// `zir_builder_emit_func_ptr_type_ex`: 0 selects the default (identical to
+/// the non-Ex entry points); any other value is
+/// `@intFromEnum(std.builtin.CallingConvention) + 1`.
+const p008_callconv_c: u32 = @as(u32, @intFromEnum(std.builtin.CallingConvention.c)) + 1;
+
+const P008Tmp = struct {
+    ctx: *ZirContext,
+    orig_dir: Dir,
+    output_path: []const u8,
+    allocator: Allocator,
+
+    fn restore(self: *P008Tmp, io: Io) void {
+        std.process.setCurrentDir(io, self.orig_dir) catch {};
+        self.orig_dir.close(io);
+        self.allocator.free(self.output_path);
+    }
+};
+
+fn p008Setup(allocator: Allocator, io: Io, tmp: *std.testing.TmpDir, root_name: []const u8) !P008Tmp {
+    try tmp.dir.createDirPath(io, "local-cache");
+    try tmp.dir.createDirPath(io, "global-cache");
+
+    const zig_lib_dir = try testRepoLibDir(allocator, io);
+    defer allocator.free(zig_lib_dir);
+
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(tmp_path);
+
+    const cwd = Dir.cwd();
+    const tmp_dir = try cwd.openDir(io, tmp_path, .{});
+    const orig_dir = try cwd.openDir(io, ".", .{});
+    errdefer orig_dir.close(io);
+    try std.process.setCurrentDir(io, tmp_dir);
+
+    const local_cache_dir = try std.fs.path.join(allocator, &.{ tmp_path, "local-cache" });
+    defer allocator.free(local_cache_dir);
+    const global_cache_dir = try std.fs.path.join(allocator, &.{ tmp_path, "global-cache" });
+    defer allocator.free(global_cache_dir);
+    const output_path = try std.fs.path.join(allocator, &.{ tmp_path, "p008-bin" });
+
+    const ctx = try createImpl(
+        zig_lib_dir,
+        local_cache_dir,
+        global_cache_dir,
+        output_path,
+        root_name,
+        0, // exe
+        0, // debug
+        false,
+        true,
+        null,
+        null,
+        false,
+        .default,
+        .default,
+    );
+    errdefer zir_compilation_destroy(ctx);
+
+    return .{
+        .ctx = ctx,
+        .orig_dir = orig_dir,
+        .output_path = output_path,
+        .allocator = allocator,
+    };
+}
+
+/// Emit `std.debug.assert(condition);` into an internal-builder body. A
+/// comptime-known-false condition fails the compilation; a runtime-false
+/// condition traps the produced binary — either way the assertion is load
+/// bearing.
+fn p008EmitStdAssert(body: *zir_builder.FuncBody, condition: Zir.Inst.Ref) !void {
+    const std_mod = try body.addImport("std");
+    const debug_ns = try body.addFieldPtrLoad(std_mod, "debug");
+    const assert_fn = try body.addFieldPtrLoad(debug_ns, "assert");
+    _ = try body.addCallRef(assert_fn, &.{condition});
+}
+
+fn p008RunExpectExit0(allocator: Allocator, io: Io, exe_path: []const u8) !void {
+    const result = std.process.run(allocator, io, .{
+        .argv = &.{exe_path},
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch return error.Unexpected;
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    switch (result.term) {
+        .exited => |code| {
+            if (code != 0) {
+                std.debug.print(
+                    "P0-08: typed-declaration binary exited {d}\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n",
+                    .{ code, result.stdout, result.stderr },
+                );
+                return error.TestUnexpectedResult;
+            }
+        },
+        else => {
+            std.debug.print(
+                "P0-08: typed-declaration binary did not exit cleanly\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n",
+                .{ result.stdout, result.stderr },
+            );
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
+test "P0-08 typed union_decl: nominal union resolves through inject_struct" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var env = try p008Setup(allocator, io, &tmp, "p008_union_roundtrip");
+    defer env.restore(io);
+    defer zir_compilation_destroy(env.ctx);
+    const ctx = env.ctx;
+
+    // Synthetic module built ENTIRELY through the typed C-ABI:
+    //   pub const Choice = union(enum) { safe: i64, risky: i64 };
+    const module_builder = zir_builder_create() orelse return error.Unexpected;
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_union_decl(module_builder, "Choice".ptr, "Choice".len));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_union_decl_field_static(module_builder, "safe".ptr, "safe".len, @intFromEnum(Zir.Inst.Ref.i64_type)));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_union_decl_field_static(module_builder, "risky".ptr, "risky".len, @intFromEnum(Zir.Inst.Ref.i64_type)));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_union_decl(module_builder));
+    // inject_struct consumes module_builder.
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_inject_struct(module_builder, ctx, "P008UnionMod"));
+
+    // Root: pub fn main() void { construct + read back through the import }
+    var builder = try zir_builder.Builder.init(allocator);
+    defer builder.deinit();
+    const main_body = try builder.beginFunction("main", .void);
+    const mod_ref = try main_body.addImport("P008UnionMod");
+    const choice_ref = try main_body.addFieldPtrLoad(mod_ref, "Choice");
+    const forty_one = try main_body.addInt(41);
+    const safe_name = try main_body.addStr("safe");
+    const value = try main_body.addUnionInit(choice_ref, safe_name, forty_one);
+    const payload = try main_body.addFieldPtrLoad(value, "safe");
+    const matches = try main_body.addBinOp(.cmp_eq, payload, forty_one);
+    try p008EmitStdAssert(main_body, matches);
+    try main_body.addRetImplicit();
+    try builder.endFunction(main_body);
+    const fzir = try builder.finalize();
+    try addZirFromFinalized(ctx, fzir);
+
+    const update_result = zir_compilation_update(ctx);
+    if (update_result != 0) zir_compilation_print_errors(ctx);
+    try std.testing.expectEqual(@as(i32, 0), update_result);
+
+    try p008RunExpectExit0(allocator, io, env.output_path);
+}
+
+test "P0-08 typed union_decl: adversarial field-name bytes are data, never re-lexed" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var env = try p008Setup(allocator, io, &tmp, "p008_union_adversarial");
+    defer env.restore(io);
+    defer zir_compilation_destroy(env.ctx);
+    const ctx = env.ctx;
+
+    //   pub const Choice = union(enum) { safe: i64, <payload bytes>: i64 };
+    // The payload name carries quote/newline/brace bytes that would inject
+    // `pwnedDecl` + `Pwned` declarations if it were ever reinterpreted as
+    // source text. Through the typed path it is string-table data only.
+    const module_builder = zir_builder_create() orelse return error.Unexpected;
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_union_decl(module_builder, "Choice".ptr, "Choice".len));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_union_decl_field_static(module_builder, "safe".ptr, "safe".len, @intFromEnum(Zir.Inst.Ref.i64_type)));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_union_decl_field_static(module_builder, p008_adversarial_field_name.ptr, p008_adversarial_field_name.len, @intFromEnum(Zir.Inst.Ref.i64_type)));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_union_decl(module_builder));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_inject_struct(module_builder, ctx, "P008AdvMod"));
+
+    var builder = try zir_builder.Builder.init(allocator);
+    defer builder.deinit();
+    const main_body = try builder.beginFunction("main", .void);
+    const mod_ref = try main_body.addImport("P008AdvMod");
+
+    // The injected declarations must NOT exist: the module namespace
+    // contains exactly the declared union and nothing the payload named.
+    const has_choice = try main_body.addHasDecl(mod_ref, "Choice");
+    try p008EmitStdAssert(main_body, has_choice);
+    const has_pwned_fn = try main_body.addHasDecl(mod_ref, "pwnedDecl");
+    try p008EmitStdAssert(main_body, try main_body.addBoolNot(has_pwned_fn));
+    const has_pwned_type = try main_body.addHasDecl(mod_ref, "Pwned");
+    try p008EmitStdAssert(main_body, try main_body.addBoolNot(has_pwned_type));
+
+    // The adversarial name itself round-trips byte-exactly: construct the
+    // variant and read its payload back through the identical byte string.
+    const choice_ref = try main_body.addFieldPtrLoad(mod_ref, "Choice");
+    const seven = try main_body.addInt(7);
+    const adversarial_name = try main_body.addStr(p008_adversarial_field_name);
+    const value = try main_body.addUnionInit(choice_ref, adversarial_name, seven);
+    const payload = try main_body.addFieldPtrLoad(value, p008_adversarial_field_name);
+    const matches = try main_body.addBinOp(.cmp_eq, payload, seven);
+    try p008EmitStdAssert(main_body, matches);
+
+    try main_body.addRetImplicit();
+    try builder.endFunction(main_body);
+    const fzir = try builder.finalize();
+    try addZirFromFinalized(ctx, fzir);
+
+    const update_result = zir_compilation_update(ctx);
+    if (update_result != 0) zir_compilation_print_errors(ctx);
+    try std.testing.expectEqual(@as(i32, 0), update_result);
+
+    try p008RunExpectExit0(allocator, io, env.output_path);
+}
+
+test "P0-08 typed enum_decl: nominal enum with adversarial field name" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var env = try p008Setup(allocator, io, &tmp, "p008_enum_adversarial");
+    defer env.restore(io);
+    defer zir_compilation_destroy(env.ctx);
+    const ctx = env.ctx;
+
+    //   pub const Shade = enum { alpha, <payload bytes> };
+    const module_builder = zir_builder_create() orelse return error.Unexpected;
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_enum_decl(module_builder, "Shade".ptr, "Shade".len));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_enum_decl_field(module_builder, "alpha".ptr, "alpha".len));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_enum_decl_field(module_builder, p008_adversarial_enum_field.ptr, p008_adversarial_enum_field.len));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_enum_decl(module_builder));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_inject_struct(module_builder, ctx, "P008EnumMod"));
+
+    var builder = try zir_builder.Builder.init(allocator);
+    defer builder.deinit();
+    const main_body = try builder.beginFunction("main", .void);
+    const mod_ref = try main_body.addImport("P008EnumMod");
+
+    // No declaration the payload named may exist in the module namespace.
+    const has_pwned = try main_body.addHasDecl(mod_ref, "pwnedEnumDecl");
+    try p008EmitStdAssert(main_body, try main_body.addBoolNot(has_pwned));
+    const has_pwned_type = try main_body.addHasDecl(mod_ref, "PwnedE");
+    try p008EmitStdAssert(main_body, try main_body.addBoolNot(has_pwned_type));
+
+    // Both enumerands resolve by byte-exact name equality and are distinct.
+    const shade_ref = try main_body.addFieldPtrLoad(mod_ref, "Shade");
+    const alpha_value = try main_body.addFieldPtrLoad(shade_ref, "alpha");
+    const adversarial_value = try main_body.addFieldPtrLoad(shade_ref, p008_adversarial_enum_field);
+    const distinct = try main_body.addBinOp(.cmp_neq, alpha_value, adversarial_value);
+    try p008EmitStdAssert(main_body, distinct);
+
+    try main_body.addRetImplicit();
+    try builder.endFunction(main_body);
+    const fzir = try builder.finalize();
+    try addZirFromFinalized(ctx, fzir);
+
+    const update_result = zir_compilation_update(ctx);
+    if (update_result != 0) zir_compilation_print_errors(ctx);
+    try std.testing.expectEqual(@as(i32, 0), update_result);
+
+    try p008RunExpectExit0(allocator, io, env.output_path);
+}
+
+test "P0-08 typed struct: callconv fn-pointer fields plus comptime offsetOf guard" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var env = try p008Setup(allocator, io, &tmp, "p008_vtable_layout");
+    defer env.restore(io);
+    defer zir_compilation_destroy(env.ctx);
+    const ctx = env.ctx;
+
+    //   pub const VTable = struct {
+    //       __box_header__: u64,
+    //       drop: *const fn (?*anyopaque) callconv(.c) void,
+    //   };
+    //   comptime { std.debug.assert(@offsetOf(VTable, "__box_header__") == 0); }
+    const module_builder = zir_builder_create() orelse return error.Unexpected;
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_decl(module_builder, "VTable".ptr, "VTable".len));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_named_struct_field_static(module_builder, "__box_header__".ptr, "__box_header__".len, @intFromEnum(Zir.Inst.Ref.u64_type)));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_field_body(module_builder, "drop".ptr, "drop".len));
+    const receiver_type = zir_builder_emit_optional_type(module_builder, @intFromEnum(Zir.Inst.Ref.anyopaque_type));
+    try std.testing.expect(receiver_type != 0xFFFFFFFF);
+    const drop_params = [_]u32{receiver_type};
+    const drop_type = zir_builder_emit_func_ptr_type_ex(module_builder, &drop_params, drop_params.len, @intFromEnum(Zir.Inst.Ref.void_type), p008_callconv_c);
+    try std.testing.expect(drop_type != 0xFFFFFFFF);
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_named_struct_field_body(module_builder, drop_type));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_named_struct_decl(module_builder));
+
+    // Typed comptime container block: semantics identical to the text
+    // `comptime { ... }` layout guard it replaces.
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_comptime_decl(module_builder));
+    const vtable_ref = zir_builder_emit_decl_val(module_builder, "VTable".ptr, "VTable".len);
+    try std.testing.expect(vtable_ref != 0xFFFFFFFF);
+    const header_offset = zir_builder_emit_offset_of(module_builder, vtable_ref, "__box_header__");
+    try std.testing.expect(header_offset != 0xFFFFFFFF);
+    const zero = zir_builder_emit_int(module_builder, 0);
+    try std.testing.expect(zero != 0xFFFFFFFF);
+    const offset_is_zero = zir_builder_emit_binop(module_builder, @intFromEnum(Zir.Inst.Tag.cmp_eq), header_offset, zero);
+    try std.testing.expect(offset_is_zero != 0xFFFFFFFF);
+    const std_mod = zir_builder_emit_import(module_builder, "std".ptr, "std".len);
+    try std.testing.expect(std_mod != 0xFFFFFFFF);
+    const debug_ns = zir_builder_emit_field_val(module_builder, std_mod, "debug".ptr, "debug".len);
+    try std.testing.expect(debug_ns != 0xFFFFFFFF);
+    const assert_fn = zir_builder_emit_field_val(module_builder, debug_ns, "assert".ptr, "assert".len);
+    try std.testing.expect(assert_fn != 0xFFFFFFFF);
+    const assert_args = [_]u32{offset_is_zero};
+    try std.testing.expect(zir_builder_emit_call_ref(module_builder, assert_fn, &assert_args, assert_args.len) != 0xFFFFFFFF);
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_comptime_decl(module_builder));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_inject_struct(module_builder, ctx, "P008VTableMod"));
+
+    var builder = try zir_builder.Builder.init(allocator);
+    defer builder.deinit();
+    const main_body = try builder.beginFunction("main", .void);
+    const mod_ref = try main_body.addImport("P008VTableMod");
+    const has_vtable = try main_body.addHasDecl(mod_ref, "VTable");
+    try p008EmitStdAssert(main_body, has_vtable);
+    try main_body.addRetImplicit();
+    try builder.endFunction(main_body);
+    const fzir = try builder.finalize();
+    try addZirFromFinalized(ctx, fzir);
+
+    const update_result = zir_compilation_update(ctx);
+    if (update_result != 0) zir_compilation_print_errors(ctx);
+    try std.testing.expectEqual(@as(i32, 0), update_result);
+}
+
+test "P0-08 typed comptime decl: violated layout guard fails compilation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var env = try p008Setup(allocator, io, &tmp, "p008_vtable_layout_bad");
+    defer env.restore(io);
+    defer zir_compilation_destroy(env.ctx);
+    const ctx = env.ctx;
+
+    // Identical shape to the passing guard, except the comptime block
+    // asserts offset 1 — comptime-known false. The typed comptime
+    // declaration must carry the same compile-time authority as the text
+    // form: the update MUST fail.
+    const module_builder = zir_builder_create() orelse return error.Unexpected;
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_decl(module_builder, "VTableBad".ptr, "VTableBad".len));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_named_struct_field_static(module_builder, "__box_header__".ptr, "__box_header__".len, @intFromEnum(Zir.Inst.Ref.u64_type)));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_named_struct_decl(module_builder));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_comptime_decl(module_builder));
+    const vtable_ref = zir_builder_emit_decl_val(module_builder, "VTableBad".ptr, "VTableBad".len);
+    try std.testing.expect(vtable_ref != 0xFFFFFFFF);
+    const header_offset = zir_builder_emit_offset_of(module_builder, vtable_ref, "__box_header__");
+    try std.testing.expect(header_offset != 0xFFFFFFFF);
+    const one = zir_builder_emit_int(module_builder, 1);
+    try std.testing.expect(one != 0xFFFFFFFF);
+    const offset_is_one = zir_builder_emit_binop(module_builder, @intFromEnum(Zir.Inst.Tag.cmp_eq), header_offset, one);
+    try std.testing.expect(offset_is_one != 0xFFFFFFFF);
+    const std_mod = zir_builder_emit_import(module_builder, "std".ptr, "std".len);
+    try std.testing.expect(std_mod != 0xFFFFFFFF);
+    const debug_ns = zir_builder_emit_field_val(module_builder, std_mod, "debug".ptr, "debug".len);
+    try std.testing.expect(debug_ns != 0xFFFFFFFF);
+    const assert_fn = zir_builder_emit_field_val(module_builder, debug_ns, "assert".ptr, "assert".len);
+    try std.testing.expect(assert_fn != 0xFFFFFFFF);
+    const assert_args = [_]u32{offset_is_one};
+    try std.testing.expect(zir_builder_emit_call_ref(module_builder, assert_fn, &assert_args, assert_args.len) != 0xFFFFFFFF);
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_comptime_decl(module_builder));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_inject_struct(module_builder, ctx, "P008VTableBadMod"));
+
+    var builder = try zir_builder.Builder.init(allocator);
+    defer builder.deinit();
+    const main_body = try builder.beginFunction("main", .void);
+    const mod_ref = try main_body.addImport("P008VTableBadMod");
+    _ = try main_body.addFieldPtrLoad(mod_ref, "VTableBad");
+    try main_body.addRetImplicit();
+    try builder.endFunction(main_body);
+    const fzir = try builder.finalize();
+    try addZirFromFinalized(ctx, fzir);
+
+    try std.testing.expect(zir_compilation_update(ctx) != 0);
+}
+
+test "P0-08 typed vtable instance: const decl with decl_ref slots and callconv(.c) adapters" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var env = try p008Setup(allocator, io, &tmp, "p008_vtable_instance");
+    defer env.restore(io);
+    defer zir_compilation_destroy(env.ctx);
+    const ctx = env.ctx;
+
+    //   pub const BoxVTable = struct {
+    //       drop: *const fn (*anyopaque) callconv(.c) void,
+    //       retain: *const fn (*anyopaque) callconv(.c) void,
+    //   };
+    //   fn boxDrop(box: *anyopaque) callconv(.c) void {}
+    //   fn boxRetain(box: *anyopaque) callconv(.c) void {}
+    //   pub const box_vtable: BoxVTable = .{ .drop = &boxDrop, .retain = &boxRetain };
+    const module_builder = zir_builder_create() orelse return error.Unexpected;
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_decl(module_builder, "BoxVTable".ptr, "BoxVTable".len));
+    inline for (.{ "drop", "retain" }) |slot_name| {
+        try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_field_body(module_builder, slot_name.ptr, slot_name.len));
+        const slot_params = [_]u32{@intFromEnum(Zir.Inst.Ref.anyopaque_type)};
+        const slot_type = zir_builder_emit_func_ptr_type_ex(module_builder, &slot_params, slot_params.len, @intFromEnum(Zir.Inst.Ref.void_type), p008_callconv_c);
+        try std.testing.expect(slot_type != 0xFFFFFFFF);
+        try std.testing.expectEqual(@as(i32, 0), zir_builder_end_named_struct_field_body(module_builder, slot_type));
+    }
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_named_struct_decl(module_builder));
+
+    inline for (.{ "boxDrop", "boxRetain" }) |fn_name| {
+        try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_func_ex(module_builder, fn_name.ptr, fn_name.len, @intFromEnum(Zir.Inst.Ref.void_type), p008_callconv_c));
+        try std.testing.expect(zir_builder_emit_param(module_builder, "box".ptr, "box".len, @intFromEnum(Zir.Inst.Ref.anyopaque_type)) != 0xFFFFFFFF);
+        try std.testing.expectEqual(@as(i32, 0), zir_builder_emit_ret_void(module_builder));
+        try std.testing.expectEqual(@as(i32, 0), zir_builder_end_func(module_builder));
+    }
+
+    const box_vtable_type = zir_builder_emit_decl_val(module_builder, "BoxVTable".ptr, "BoxVTable".len);
+    try std.testing.expect(box_vtable_type != 0xFFFFFFFF);
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_const_decl_typed(module_builder, "box_vtable".ptr, "box_vtable".len, box_vtable_type));
+    const slot_names = [_][*]const u8{ "drop".ptr, "retain".ptr };
+    const slot_name_lens = [_]u32{ "drop".len, "retain".len };
+    const slot_values = [_]u32{
+        zir_builder_emit_decl_ref(module_builder, "boxDrop".ptr, "boxDrop".len),
+        zir_builder_emit_decl_ref(module_builder, "boxRetain".ptr, "boxRetain".len),
+    };
+    for (slot_values) |slot_value| try std.testing.expect(slot_value != 0xFFFFFFFF);
+    const instance_init = zir_builder_emit_struct_init_typed(module_builder, box_vtable_type, &slot_names, &slot_name_lens, &slot_values, slot_values.len);
+    try std.testing.expect(instance_init != 0xFFFFFFFF);
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_const_decl(module_builder, instance_init));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_inject_struct(module_builder, ctx, "P008InstMod"));
+
+    var builder = try zir_builder.Builder.init(allocator);
+    defer builder.deinit();
+    const main_body = try builder.beginFunction("main", .void);
+    const mod_ref = try main_body.addImport("P008InstMod");
+    const has_instance = try main_body.addHasDecl(mod_ref, "box_vtable");
+    try p008EmitStdAssert(main_body, has_instance);
+    // Reading a slot through the instance proves Sema resolved the typed
+    // const declaration's shape — field type, calling convention and all.
+    const instance = try main_body.addFieldPtrLoad(mod_ref, "box_vtable");
+    const drop_slot = try main_body.addFieldPtrLoad(instance, "drop");
+    _ = try main_body.addEnsureResultUsed(drop_slot);
+    try main_body.addRetImplicit();
+    try builder.endFunction(main_body);
+    const fzir = try builder.finalize();
+    try addZirFromFinalized(ctx, fzir);
+
+    const update_result = zir_compilation_update(ctx);
+    if (update_result != 0) zir_compilation_print_errors(ctx);
+    try std.testing.expectEqual(@as(i32, 0), update_result);
+}
+
+test "P0-08 namespace re-export: const decl alias preserves nominal identity" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var env = try p008Setup(allocator, io, &tmp, "p008_reexport");
+    defer env.restore(io);
+    defer zir_compilation_destroy(env.ctx);
+    const ctx = env.ctx;
+
+    //   pub const Choice = union(enum) { safe: i64 };
+    const union_builder = zir_builder_create() orelse return error.Unexpected;
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_union_decl(union_builder, "Choice".ptr, "Choice".len));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_union_decl_field_static(union_builder, "safe".ptr, "safe".len, @intFromEnum(Zir.Inst.Ref.i64_type)));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_union_decl(union_builder));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_inject_struct(union_builder, ctx, "P008LeafMod"));
+
+    // Namespace-parent module whose only declaration re-exports the leaf:
+    //   pub const Choice = @import("P008LeafMod").Choice;
+    const parent_builder = zir_builder_create() orelse return error.Unexpected;
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_const_decl(parent_builder, "Choice".ptr, "Choice".len));
+    const leaf_mod = zir_builder_emit_import(parent_builder, "P008LeafMod".ptr, "P008LeafMod".len);
+    try std.testing.expect(leaf_mod != 0xFFFFFFFF);
+    const leaf_choice = zir_builder_emit_field_val(parent_builder, leaf_mod, "Choice".ptr, "Choice".len);
+    try std.testing.expect(leaf_choice != 0xFFFFFFFF);
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_const_decl(parent_builder, leaf_choice));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_inject_struct(parent_builder, ctx, "P008ParentMod"));
+
+    // Constructing through the re-export must resolve to the SAME nominal
+    // union — one declaration request, one identity.
+    var builder = try zir_builder.Builder.init(allocator);
+    defer builder.deinit();
+    const main_body = try builder.beginFunction("main", .void);
+    const parent_ref = try main_body.addImport("P008ParentMod");
+    const choice_ref = try main_body.addFieldPtrLoad(parent_ref, "Choice");
+    const three = try main_body.addInt(3);
+    const safe_name = try main_body.addStr("safe");
+    const value = try main_body.addUnionInit(choice_ref, safe_name, three);
+    const payload = try main_body.addFieldPtrLoad(value, "safe");
+    const matches = try main_body.addBinOp(.cmp_eq, payload, three);
+    try p008EmitStdAssert(main_body, matches);
+    try main_body.addRetImplicit();
+    try builder.endFunction(main_body);
+    const fzir = try builder.finalize();
+    try addZirFromFinalized(ctx, fzir);
+
+    const update_result = zir_compilation_update(ctx);
+    if (update_result != 0) zir_compilation_print_errors(ctx);
+    try std.testing.expectEqual(@as(i32, 0), update_result);
+
+    try p008RunExpectExit0(allocator, io, env.output_path);
+}
+
+test "P0-08 typed union_decl builder: allocation failure leaves no partial declaration" {
+    // Deterministic OOM at the typed-emission boundary: every allocation
+    // failure surfaces as error.OutOfMemory (never a panic, never a
+    // partially-formed decl), and the builder remains deinit-able.
+    var fail_index: usize = 0;
+    while (fail_index < 32) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.heap.page_allocator, .{ .fail_index = fail_index });
+        var builder = zir_builder.Builder.init(failing.allocator()) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        builder.beginUnionDecl("OomChoice") catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            builder.deinit();
+            continue;
+        };
+        builder.unionDeclFieldStatic("a", .i64_type) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            builder.deinit();
+            continue;
+        };
+        builder.endUnionDecl() catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            builder.deinit();
+            continue;
+        };
+        builder.deinit();
+        // Past the final allocation the sequence succeeds whole — the decl
+        // is either fully formed or absent, never partial.
+        break;
+    }
+}
+
+test "P0-08 C-ABI surface: reparsed-source boundary export is absent" {
+    // The typed migration deletes the text-source injection boundary
+    // outright — no coexistence, no fallback. Any byte buffer that crossed
+    // this export was written to disk and re-parsed with full compiler
+    // authority; the export must not exist. The path-based registration
+    // entry for trusted, driver-validated on-disk sources remains.
+    try std.testing.expect(!@hasDecl(@This(), "zir_compilation_add_struct_source"));
+    try std.testing.expect(@hasDecl(@This(), "zir_compilation_add_struct"));
+}
