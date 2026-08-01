@@ -485,7 +485,7 @@ pub fn connectMany(
         .canonical_name_buffer = &canonical_name_buffer,
         .max_results = max_results,
     } });
-    defer lookup_future.cancel(io) catch {};
+    defer _ = lookup_future.cancel(io) catch null;
 
     var group: Io.Group = .init;
     defer group.cancel(io);

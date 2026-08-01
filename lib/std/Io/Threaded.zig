@@ -14744,12 +14744,10 @@ const LookupDnsWindows = struct {
             },
         };
         if (lookup_dns.results.pQueryRecords) |record| {
-            if (lookup_dns.options.canonical_name_buffer) |buf| {
-                const name_wtf16 = std.mem.span(
-                    @as([*:0]const windows.WCHAR, @ptrCast(@alignCast(record.pName))),
-                );
-                const len = std.unicode.wtf16LeToWtf8(buf, name_wtf16);
-                try lookup_dns.producer.putCanonicalName(t_io, .{ .bytes = buf[0..len] });
+            if (copyCanonWtf16Le(lookup_dns.options.canonical_name_buffer, std.mem.span(
+                @as([*:0]const windows.WCHAR, @ptrCast(@alignCast(record.pName))),
+            ))) |canon| {
+                try lookup_dns.producer.putCanonicalName(t_io, canon);
             }
         }
     }
@@ -14765,6 +14763,22 @@ fn copyCanon(canonical_name_buffer: ?*[HostName.max_len]u8, name: []const u8) ?H
     const dest = buf[0..name.len];
     @memcpy(dest, name);
     return .{ .bytes = dest };
+}
+
+/// Converts the WTF-16-LE `name_wtf16le` into the caller's canonical-name
+/// buffer, or returns `null` when no buffer was requested OR the converted
+/// WTF-8 length exceeds the textual contract. A `DnsQueryEx` record `pName`
+/// is attacker-influenced and arbitrarily long; the converted length is
+/// pre-computed with `std.unicode.calcWtf8Len` and checked BEFORE any byte is
+/// written, so an over-long record name yields NO canonical name, never an
+/// out-of-bounds write into the fixed `[HostName.max_len]u8` buffer, in any
+/// optimize mode. Same policy as `copyCanon`.
+fn copyCanonWtf16Le(canonical_name_buffer: ?*[HostName.max_len]u8, name_wtf16le: []const u16) ?HostName {
+    const buf = canonical_name_buffer orelse return null;
+    const len = std.unicode.calcWtf8Len(name_wtf16le);
+    if (len > HostName.max_len) return null;
+    assert(std.unicode.wtf16LeToWtf8(buf, name_wtf16le) == len);
+    return .{ .bytes = buf[0..len] };
 }
 
 /// Darwin XNU 7195.50.7.100.1 introduced __ulock_wait2 and migrated code paths (notably pthread_cond_t) towards it:
@@ -18936,6 +18950,29 @@ test "P0-13 copyCanon: an over-long canonname yields no canonical name, never an
     var buf: [HostName.max_len]u8 = undefined;
     const oversized = "a." ** 150; // 300 bytes — exceeds the buffer
     try std.testing.expectEqual(@as(?HostName, null), copyCanon(&buf, oversized));
+}
+
+test "P0-13 copyCanonWtf16Le: an over-long DnsQueryEx record pName yields no canonical name, never an OOB write (I2, I3)" {
+    // The Windows DnsQueryEx backend receives record.pName as WTF-16-LE and
+    // used to convert it into the fixed `[HostName.max_len]u8`
+    // `canonical_name_buffer` with no length guard — the attacker-influenced
+    // WTF-8 expansion overflowed the caller's buffer (stack smash in
+    // optimized builds, safety panic in checked ones). The fixed contract
+    // mirrors copyCanon: the converted length is pre-computed and checked
+    // BEFORE any byte is written, so an over-long pName yields NO canonical
+    // name (typed), and not one byte is written out of bounds. This helper
+    // is factored to be testable off-Windows.
+    var buf: [HostName.max_len]u8 = undefined;
+    const oversized = std.unicode.wtf8ToWtf16LeStringLiteral("a." ** 150); // 300 WTF-8 bytes — exceeds the buffer
+    try std.testing.expectEqual(@as(?HostName, null), copyCanonWtf16Le(&buf, oversized));
+
+    // A pName that fits is converted and returned.
+    const fits = std.unicode.wtf8ToWtf16LeStringLiteral("canon.example");
+    const canon = copyCanonWtf16Le(&buf, fits).?;
+    try std.testing.expectEqualStrings("canon.example", canon.bytes);
+
+    // No buffer requested yields null regardless of the name.
+    try std.testing.expectEqual(@as(?HostName, null), copyCanonWtf16Le(null, fits));
 }
 
 test "P0-13 lookupHostsReader: a 33-line hosts fixture caps at max_results, typed truncation (I4, I5)" {
