@@ -948,6 +948,33 @@ pub const Builder = struct {
         return instRef(idx);
     }
 
+    /// `@import` analogue of `addDeclValUntracked` — untracked emission
+    /// for a module reference that a decl-scope consumer (today: a typed
+    /// const declaration's imported type annotation) drains into a body.
+    pub fn addImportUntracked(self: *Builder, struct_name: []const u8) !Zir.Inst.Ref {
+        const path_idx = try self.internString(struct_name);
+        const payload_idx: u32 = @intCast(self.extra.items.len);
+        try self.extra.append(self.gpa, @intFromEnum(Zir.Inst.Ref.none)); // res_ty = .none
+        try self.extra.append(self.gpa, path_idx);
+        const idx = try self.addInst(.import, encodePlTok(.zero, payload_idx));
+        try self.untracked_insts.append(self.gpa, idx);
+        return instRef(idx);
+    }
+
+    /// `field_ptr_load` analogue of `addDeclValUntracked` — untracked
+    /// emission for a namespace field access whose object is itself an
+    /// untracked instruction (e.g. `@import("M").T` as a typed const
+    /// declaration's type annotation).
+    pub fn addFieldPtrLoadUntracked(self: *Builder, object: Zir.Inst.Ref, field_name: []const u8) !Zir.Inst.Ref {
+        const name_idx = try self.internString(field_name);
+        const payload_idx: u32 = @intCast(self.extra.items.len);
+        try self.extra.append(self.gpa, @intFromEnum(object));
+        try self.extra.append(self.gpa, name_idx);
+        const idx = try self.addInst(.field_ptr_load, encodePlNode(.zero, payload_idx));
+        try self.untracked_insts.append(self.gpa, idx);
+        return instRef(idx);
+    }
+
     /// End building a function. Emits func, break_inline, and all extra payloads.
     pub fn endFunction(self: *Builder, body: *FuncBody) !void {
         std.debug.assert(self.active_body == body);
@@ -1214,11 +1241,12 @@ pub const Builder = struct {
     /// End a function that was begun with an explicit calling convention
     /// (`beginFunctionEx`). Emits `func_fancy` — the ZIR function
     /// instruction with a cc slot — instead of the plain `func`
-    /// instruction. Restricted to the simple return-type forms (void or a
-    /// single Ref): the extended ret-ty body encodings (error union,
-    /// optional, imported, union, tuple, custom, decl_val) have no
-    /// callconv consumer and are rejected here rather than silently
-    /// dropped.
+    /// instruction. Return types: void, a single Ref, or a custom
+    /// instruction-computed body (via `setCustomReturnType`, e.g. an
+    /// optional-pointer return like `?*anyopaque`). The remaining
+    /// extended ret-ty encodings (error union, optional, imported,
+    /// union, tuple, decl_val) have no callconv consumer and are
+    /// rejected here rather than silently dropped.
     fn endFunctionFancy(self: *Builder, body: *FuncBody) !void {
         std.debug.assert(self.active_body == body);
         std.debug.assert(body.cc != null);
@@ -1227,7 +1255,6 @@ pub const Builder = struct {
         std.debug.assert(body.imported_ret_type_inst == null);
         std.debug.assert(body.union_ret_type_inst == null);
         std.debug.assert(body.tuple_ret_type_inst == null);
-        std.debug.assert(body.custom_ret_type_result == null);
         std.debug.assert(body.decl_val_ret_type_inst == null);
         std.debug.assert(!body.is_generic_return);
 
@@ -1240,7 +1267,25 @@ pub const Builder = struct {
         }
 
         const body_len: u32 = @intCast(body.body_inst_indices.items.len);
-        const has_ret_ty_ref = body.ret_type != .void;
+        const has_custom_ret = body.custom_ret_type_result != null;
+        const has_ret_ty_ref = !has_custom_ret and body.ret_type != .void;
+
+        // A custom return type's ret_ty body terminates in a break_inline
+        // targeting the func_fancy instruction. Emit it FIRST (before the
+        // cc pair and the func), predicting the func index: the cc body is
+        // 3 instructions and the func follows them.
+        var ret_break_inline_idx: u32 = undefined;
+        if (body.custom_ret_type_result) |result_idx| {
+            ret_break_inline_idx = @intCast(self.tags.items.len);
+            const func_inst_predicted: u32 = ret_break_inline_idx + 4;
+
+            const brk_payload_idx: u32 = @intCast(self.extra.items.len);
+            try self.extra.append(self.gpa, @bitCast(@as(i32, std.math.maxInt(i32))));
+            try self.extra.append(self.gpa, func_inst_predicted);
+
+            const result_ref = instRef(result_idx);
+            _ = try self.addInst(.break_inline, encodeBreak(result_ref, brk_payload_idx));
+        }
 
         // The `callconv(.c)` operand instructions. In AstGen's lowering
         // of a callconv fn DECLARATION these form the func_fancy's
@@ -1280,19 +1325,25 @@ pub const Builder = struct {
             .has_cc_ref = false,
             .has_cc_body = true,
             .has_ret_ty_ref = has_ret_ty_ref,
-            .has_ret_ty_body = false,
+            .has_ret_ty_body = has_custom_ret,
             .has_any_noalias = false,
             .ret_ty_is_generic = false,
         });
         try self.extra.append(self.gpa, bits);
 
-        // Trailing: cc_body_len + cc_body, then the return type Ref (if
-        // non-void).
+        // Trailing: cc_body_len + cc_body, then the return type — a
+        // ret_ty body (custom) or a single Ref.
         try self.extra.append(self.gpa, 3);
         try self.extra.append(self.gpa, cc_type_inst);
         try self.extra.append(self.gpa, cc_val_inst);
         try self.extra.append(self.gpa, cc_break_inst);
-        if (has_ret_ty_ref) {
+        if (has_custom_ret) {
+            try self.extra.append(self.gpa, @intCast(body.custom_ret_type_body.items.len + 1));
+            for (body.custom_ret_type_body.items) |inst_idx| {
+                try self.extra.append(self.gpa, inst_idx);
+            }
+            try self.extra.append(self.gpa, ret_break_inline_idx);
+        } else if (has_ret_ty_ref) {
             try self.extra.append(self.gpa, @intFromEnum(body.ret_type));
         }
 

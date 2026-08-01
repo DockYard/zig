@@ -4178,8 +4178,11 @@ pub export fn zir_builder_emit_import(
     name_len: u32,
 ) callconv(.c) u32 {
     const b = getBuilder(handle) orelse return 0xFFFFFFFF;
-    const body = b.active_body orelse return 0xFFFFFFFF;
-    const ref = body.addImport(name_ptr[0..name_len]) catch return 0xFFFFFFFF;
+    if (b.active_body) |body| {
+        const ref = body.addImport(name_ptr[0..name_len]) catch return 0xFFFFFFFF;
+        return @intFromEnum(ref);
+    }
+    const ref = b.addImportUntracked(name_ptr[0..name_len]) catch return 0xFFFFFFFF;
     return @intFromEnum(ref);
 }
 
@@ -4191,9 +4194,12 @@ pub export fn zir_builder_emit_field_val(
     field_len: u32,
 ) callconv(.c) u32 {
     const b = getBuilder(handle) orelse return 0xFFFFFFFF;
-    const body = b.active_body orelse return 0xFFFFFFFF;
     const object_ref: Zir.Inst.Ref = @enumFromInt(object);
-    const ref = body.addFieldPtrLoad(object_ref, field_ptr[0..field_len]) catch return 0xFFFFFFFF;
+    if (b.active_body) |body| {
+        const ref = body.addFieldPtrLoad(object_ref, field_ptr[0..field_len]) catch return 0xFFFFFFFF;
+        return @intFromEnum(ref);
+    }
+    const ref = b.addFieldPtrLoadUntracked(object_ref, field_ptr[0..field_len]) catch return 0xFFFFFFFF;
     return @intFromEnum(ref);
 }
 
