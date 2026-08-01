@@ -4964,7 +4964,7 @@ fn netLookupUnavailable(
     host_name: net.HostName,
     resolved: *Io.Queue(net.HostName.LookupResult),
     options: net.HostName.LookupOptions,
-) net.HostName.LookupError!void {
+) net.HostName.LookupError!net.HostName.LookupSummary {
     const ev: *Evented = @ptrCast(@alignCast(userdata));
     _ = host_name;
     _ = options;

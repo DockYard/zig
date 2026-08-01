@@ -1317,7 +1317,7 @@ fn netLookup(
     host_name: net.HostName,
     resolved: *Io.Queue(net.HostName.LookupResult),
     options: net.HostName.LookupOptions,
-) net.HostName.LookupError!void {
+) net.HostName.LookupError!net.HostName.LookupSummary {
     const k: *Kqueue = @ptrCast(@alignCast(userdata));
     _ = k;
     _ = host_name;

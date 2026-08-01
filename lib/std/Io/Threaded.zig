@@ -13467,26 +13467,32 @@ fn netLookup(
     host_name: HostName,
     resolved: *Io.Queue(HostName.LookupResult),
     options: HostName.LookupOptions,
-) net.HostName.LookupError!void {
+) net.HostName.LookupError!net.HostName.LookupSummary {
     const t: *Threaded = @ptrCast(@alignCast(userdata));
     defer resolved.close(io(t));
-    t.netLookupFallible(host_name, resolved, options) catch |err| switch (err) {
+    // The capped-insert mechanic every backend inserts through: at most
+    // `options.max_results` address insertions are ever attempted, so with a
+    // queue capacity of at least max_results + 1 (the canonical-name slot)
+    // the producer never blocks on an undrained queue.
+    var producer: HostName.ResultProducer = .init(resolved, options.max_results);
+    t.netLookupFallible(host_name, &producer, options) catch |err| switch (err) {
         error.Closed => unreachable, // `resolved` must not be closed until `netLookup` returns
         else => |e| return e,
     };
+    return producer.summary();
 }
 
 fn netLookupFallible(
     t: *Threaded,
     host_name: HostName,
-    resolved: *Io.Queue(HostName.LookupResult),
+    producer: *HostName.ResultProducer,
     options: HostName.LookupOptions,
 ) (net.HostName.LookupError || Io.QueueClosedError)!void {
     if (!have_networking) return error.NetworkDown;
 
     const t_io = t.io();
     const name = host_name.bytes;
-    assert(name.len <= HostName.max_len);
+    assert(name.len <= HostName.max_len_with_root_dot);
 
     // On Linux, glibc provides getaddrinfo_a which is capable of supporting our semantics.
     // However, musl's POSIX-compliant getaddrinfo is not, so we bypass it.
@@ -13498,31 +13504,23 @@ fn netLookupFallible(
     if (native_os == .linux or is_windows) {
         if (IpAddress.parseIp6(name, options.port)) |addr| {
             if (options.family == .ip4) return error.UnknownHostName;
+            try producer.putAddress(t_io, addr);
             if (copyCanon(options.canonical_name_buffer, name)) |canon| {
-                try resolved.putAll(t_io, &.{
-                    .{ .address = addr },
-                    .{ .canonical_name = canon },
-                });
-            } else {
-                try resolved.putOne(t_io, .{ .address = addr });
+                try producer.putCanonicalName(t_io, canon);
             }
             return;
         } else |_| {}
 
         if (IpAddress.parseIp4(name, options.port)) |addr| {
             if (options.family == .ip6) return error.UnknownHostName;
+            try producer.putAddress(t_io, addr);
             if (copyCanon(options.canonical_name_buffer, name)) |canon| {
-                try resolved.putAll(t_io, &.{
-                    .{ .address = addr },
-                    .{ .canonical_name = canon },
-                });
-            } else {
-                try resolved.putOne(t_io, .{ .address = addr });
+                try producer.putCanonicalName(t_io, canon);
             }
             return;
         } else |_| {}
 
-        if (t.lookupHosts(host_name, resolved, options)) return else |err| switch (err) {
+        if (t.lookupHosts(host_name, producer, options)) return else |err| switch (err) {
             error.UnknownHostName => {},
             else => |e| return e,
         }
@@ -13538,28 +13536,22 @@ fn netLookupFallible(
         if (std.mem.endsWith(u8, name, localhost) and
             (name.len == localhost.len or name[name.len - localhost.len] == '.'))
         {
-            var results_buffer: [3]HostName.LookupResult = undefined;
-            var results_index: usize = 0;
             if (options.family != .ip4) {
-                results_buffer[results_index] = .{ .address = .{ .ip6 = .loopback(options.port) } };
-                results_index += 1;
+                try producer.putAddress(t_io, .{ .ip6 = .loopback(options.port) });
             }
             if (options.family != .ip6) {
-                results_buffer[results_index] = .{ .address = .{ .ip4 = .loopback(options.port) } };
-                results_index += 1;
+                try producer.putAddress(t_io, .{ .ip4 = .loopback(options.port) });
             }
             if (options.canonical_name_buffer) |buf| {
                 const canon_name = "localhost";
                 const canon_name_dest = buf[0..canon_name.len];
                 canon_name_dest.* = canon_name.*;
-                results_buffer[results_index] = .{ .canonical_name = .{ .bytes = canon_name_dest } };
-                results_index += 1;
+                try producer.putCanonicalName(t_io, .{ .bytes = canon_name_dest });
             }
-            try resolved.putAll(t_io, results_buffer[0..results_index]);
             return;
         }
 
-        if (native_os == .linux) return t.lookupDnsSearch(host_name, resolved, options);
+        if (native_os == .linux) return t.lookupDnsSearch(host_name, producer, options);
 
         comptime assert(is_windows);
         var DnsQueryEx = t.dl.DnsQueryEx.load(.acquire);
@@ -13610,7 +13602,7 @@ fn netLookupFallible(
         var lookup_dns: LookupDnsWindows = .{
             .threaded = t,
             .thread = if (current_thread) |thread| thread.handle else undefined,
-            .resolved = resolved,
+            .producer = producer,
             .options = options,
             .results = .{
                 .Version = 1,
@@ -13621,7 +13613,9 @@ fn netLookupFallible(
             },
             .done = false,
         };
-        var host_name_w: [HostName.max_len:0]windows.WCHAR = undefined;
+        // Sized for the maximal textual name INCLUDING one trailing root dot
+        // (the unified contract), plus the terminator.
+        var host_name_w: [HostName.max_len_with_root_dot:0]windows.WCHAR = undefined;
         host_name_w[
             std.unicode.wtf8ToWtf16Le(&host_name_w, name) catch |err| switch (err) {
                 error.InvalidWtf8 => return error.UnknownHostName,
@@ -13708,7 +13702,9 @@ fn netLookupFallible(
     if (builtin.link_libc) {
         // This operating system lacks a way to resolve asynchronously. We are
         // stuck with getaddrinfo.
-        var name_buffer: [HostName.max_len:0]u8 = undefined;
+        // Sized for the maximal textual name INCLUDING one trailing root dot
+        // (the unified contract), plus the terminator.
+        var name_buffer: [HostName.max_len_with_root_dot:0]u8 = undefined;
         @memcpy(name_buffer[0..name.len], name);
         name_buffer[name.len] = 0;
         const name_c = name_buffer[0..name.len :0];
@@ -13765,7 +13761,7 @@ fn netLookupFallible(
         var canon_name: ?[*:0]const u8 = null;
         while (it) |info| : (it = info.next) {
             const addr = info.addr orelse continue;
-            try resolved.putOne(t_io, .{ .address = addressFromPosix(@alignCast(@fieldParentPtr("any", addr))) });
+            try producer.putAddress(t_io, addressFromPosix(@alignCast(@fieldParentPtr("any", addr))));
 
             if (info.canonname) |n| {
                 if (canon_name == null) {
@@ -13774,8 +13770,11 @@ fn netLookupFallible(
             }
         }
         if (canon_name) |n| {
+            // A getaddrinfo-returned canonname is arbitrarily long; an
+            // over-long one yields NO canonical name (typed), never an
+            // out-of-bounds write.
             if (copyCanon(options.canonical_name_buffer, std.mem.sliceTo(n, 0))) |canon| {
-                try resolved.putOne(t_io, .{ .canonical_name = canon });
+                try producer.putCanonicalName(t_io, canon);
             }
         }
         return;
@@ -14275,7 +14274,7 @@ pub fn pathToPosix(file_path: []const u8, buffer: *[posix.PATH_MAX]u8) Dir.PathN
 fn lookupDnsSearch(
     t: *Threaded,
     host_name: HostName,
-    resolved: *Io.Queue(HostName.LookupResult),
+    producer: *HostName.ResultProducer,
     options: HostName.LookupOptions,
 ) (HostName.LookupError || Io.QueueClosedError)!void {
     const t_io = io(t);
@@ -14292,6 +14291,9 @@ fn lookupDnsSearch(
     // Strip final dot for canon, fail if multiple trailing dots.
     if (std.mem.endsWith(u8, canon_name, ".")) canon_name.len -= 1;
     if (std.mem.endsWith(u8, canon_name, ".")) return error.UnknownHostName;
+    // The dot-stripped canon name satisfies the textual contract
+    // (`HostName.max_len`), so it always fits the fixed buffer.
+    assert(canon_name.len <= HostName.max_len);
 
     // Name with search domain appended is set up in `canon_name`. This
     // both provides the desired default canonical name (if the requested
@@ -14300,12 +14302,14 @@ fn lookupDnsSearch(
     var local_buf: [HostName.max_len]u8 = undefined;
     const canon_buf = options.canonical_name_buffer orelse &local_buf;
     @memcpy(canon_buf[0..canon_name.len], canon_name);
-    canon_buf[canon_name.len] = '.';
     var it = std.mem.tokenizeAny(u8, search, " \t");
     while (it.next()) |token| {
-        @memcpy(canon_buf[canon_name.len + 1 ..][0..token.len], token);
-        const lookup_canon_name = canon_buf[0 .. canon_name.len + 1 + token.len];
-        if (t.lookupDns(lookup_canon_name, &rc, resolved, options)) |result| {
+        // Checked candidate construction: a name+suffix pair that would
+        // exceed the textual contract is SKIPPED (falls through to the
+        // bare-name lookup) — never an out-of-bounds write, in any optimize
+        // mode.
+        const lookup_canon_name = HostName.appendSearchDomain(canon_buf, canon_name, token) orelse continue;
+        if (t.lookupDns(lookup_canon_name, &rc, producer, options)) |result| {
             return result;
         } else |err| switch (err) {
             error.UnknownHostName, error.NoAddressReturned => continue,
@@ -14314,14 +14318,14 @@ fn lookupDnsSearch(
     }
 
     const lookup_canon_name = canon_buf[0..canon_name.len];
-    return t.lookupDns(lookup_canon_name, &rc, resolved, options);
+    return t.lookupDns(lookup_canon_name, &rc, producer, options);
 }
 
 fn lookupDns(
     t: *Threaded,
     lookup_canon_name: []const u8,
     rc: *const HostName.ResolvConf,
-    resolved: *Io.Queue(HostName.LookupResult),
+    producer: *HostName.ResultProducer,
     options: HostName.LookupOptions,
 ) (HostName.LookupError || Io.QueueClosedError)!void {
     const t_io = io(t);
@@ -14464,61 +14468,79 @@ fn lookupDns(
         return error.NameServerFailure;
     }
 
-    var addresses_len: usize = 0;
+    var responses: [2]?HostName.DnsResponse = .{ null, null };
+    for (answers, 0..) |answer, answer_index| {
+        // Here we could potentially add diagnostics to the results queue.
+        responses[answer_index] = HostName.DnsResponse.init(answer) catch null;
+    }
+
     var canonical_name: ?HostName = null;
 
-    for (answers) |answer| {
-        var it = HostName.DnsResponse.init(answer) catch {
-            // Here we could potentially add diagnostics to the results queue.
-            continue;
-        };
-        while (it.next() catch {
-            // Here we could potentially add diagnostics to the results queue.
-            continue;
-        }) |record| switch (record.rr) {
-            .A => {
-                const data = record.packet[record.data_off..][0..record.data_len];
-                if (data.len != 4) return error.InvalidDnsARecord;
-                try resolved.putOne(t_io, .{ .address = .{ .ip4 = .{
-                    .bytes = data[0..4].*,
-                    .port = options.port,
-                } } });
-                addresses_len += 1;
-            },
-            .AAAA => {
-                const data = record.packet[record.data_off..][0..record.data_len];
-                if (data.len != 16) return error.InvalidDnsAAAARecord;
-                try resolved.putOne(t_io, .{ .address = .{ .ip6 = .{
-                    .bytes = data[0..16].*,
-                    .port = options.port,
-                } } });
-                addresses_len += 1;
-            },
-            .CNAME => {
-                if (options.canonical_name_buffer) |buf| {
-                    _, canonical_name = HostName.expand(
-                        record.packet,
-                        record.data_off,
-                        buf,
-                    ) catch return error.InvalidDnsCnameRecord;
+    // Produce addresses round-robin across the answer sets — the AAAA answer
+    // (the second query) first — so truncating at the caller's `max_results`
+    // never starves one address family (RFC 8305 family-fair production
+    // order). Every record is still consumed (CNAMEs complete the canonical
+    // name); the producer itself enforces the cap, attempting no insertion
+    // past it.
+    const production_order: [2]usize = .{ 1, 0 };
+    var produced_this_round = true;
+    while (produced_this_round) {
+        produced_this_round = false;
+        for (production_order) |answer_index| {
+            if (responses[answer_index] == null) continue;
+            const response = &responses[answer_index].?;
+            while (response.next() catch {
+                // Here we could potentially add diagnostics to the results queue.
+                responses[answer_index] = null;
+                break;
+            }) |record| {
+                switch (record.rr) {
+                    .A => {
+                        const data = record.packet[record.data_off..][0..record.data_len];
+                        if (data.len != 4) return error.InvalidDnsARecord;
+                        try producer.putAddress(t_io, .{ .ip4 = .{
+                            .bytes = data[0..4].*,
+                            .port = options.port,
+                        } });
+                        produced_this_round = true;
+                        break;
+                    },
+                    .AAAA => {
+                        const data = record.packet[record.data_off..][0..record.data_len];
+                        if (data.len != 16) return error.InvalidDnsAAAARecord;
+                        try producer.putAddress(t_io, .{ .ip6 = .{
+                            .bytes = data[0..16].*,
+                            .port = options.port,
+                        } });
+                        produced_this_round = true;
+                        break;
+                    },
+                    .CNAME => {
+                        if (options.canonical_name_buffer) |buf| {
+                            _, canonical_name = HostName.expand(
+                                record.packet,
+                                record.data_off,
+                                buf,
+                            ) catch return error.InvalidDnsCnameRecord;
+                        }
+                        continue;
+                    },
+                    _ => continue,
                 }
-            },
-            _ => continue,
-        };
+            } else responses[answer_index] = null;
+        }
     }
 
     if (options.canonical_name_buffer != null) {
-        try resolved.putOne(t_io, .{
-            .canonical_name = canonical_name orelse .{ .bytes = lookup_canon_name },
-        });
+        try producer.putCanonicalName(t_io, canonical_name orelse .{ .bytes = lookup_canon_name });
     }
-    if (addresses_len == 0) return error.NoAddressReturned;
+    if (producer.summary().addresses == 0) return error.NoAddressReturned;
 }
 
 fn lookupHosts(
     t: *Threaded,
     host_name: HostName,
-    resolved: *Io.Queue(HostName.LookupResult),
+    producer: *HostName.ResultProducer,
     options: HostName.LookupOptions,
 ) !void {
     const path_w = if (is_windows) path_w: {
@@ -14563,7 +14585,7 @@ fn lookupHosts(
 
     var line_buf: [512]u8 = undefined;
     var file_reader = file.reader(t.io(), &line_buf);
-    return t.lookupHostsReader(host_name, resolved, options, &file_reader.interface) catch |err| switch (err) {
+    return t.lookupHostsReader(host_name, producer, options, &file_reader.interface) catch |err| switch (err) {
         error.ReadFailed => switch (file_reader.err.?) {
             error.Canceled => |e| return e,
             else => {
@@ -14581,12 +14603,11 @@ fn lookupHosts(
 fn lookupHostsReader(
     t: *Threaded,
     host_name: HostName,
-    resolved: *Io.Queue(HostName.LookupResult),
+    producer: *HostName.ResultProducer,
     options: HostName.LookupOptions,
     reader: *Io.Reader,
 ) error{ ReadFailed, Canceled, UnknownHostName, Closed }!void {
     const t_io = io(t);
-    var addresses_len: usize = 0;
     var canonical_name: ?HostName = null;
     while (true) {
         const line = reader.takeDelimiterExclusive('\n') catch |err| switch (err) {
@@ -14632,20 +14653,18 @@ fn lookupHostsReader(
 
         if (options.family != .ip6) {
             if (IpAddress.parseIp4(ip_text, options.port)) |addr| {
-                try resolved.putOne(t_io, .{ .address = addr });
-                addresses_len += 1;
+                try producer.putAddress(t_io, addr);
             } else |_| {}
         }
         if (options.family != .ip4) {
             if (IpAddress.parseIp6(ip_text, options.port)) |addr| {
-                try resolved.putOne(t_io, .{ .address = addr });
-                addresses_len += 1;
+                try producer.putAddress(t_io, addr);
             } else |_| {}
         }
     }
 
-    if (canonical_name) |canon_name| try resolved.putOne(t_io, .{ .canonical_name = canon_name });
-    if (addresses_len == 0) return error.UnknownHostName;
+    if (canonical_name) |canon_name| try producer.putCanonicalName(t_io, canon_name);
+    if (producer.summary().addresses == 0) return error.UnknownHostName;
 }
 
 /// Writes DNS resolution query packet data to `w`; at most 280 bytes.
@@ -14654,7 +14673,10 @@ fn writeResolutionQuery(q: *[280]u8, op: u4, dname: []const u8, class: u8, ty: H
     // A more idiomatic "ziggy" implementation would be welcome.
     var name = dname;
     if (std.mem.endsWith(u8, name, ".")) name.len -= 1;
-    assert(name.len <= 253);
+    // Guaranteed by construction: every caller passes a name satisfying the
+    // unified textual contract (dot-stripped length <= HostName.max_len), so
+    // the query never exceeds the 280-byte buffer (17 + 253 + 1 = 271).
+    assert(name.len <= HostName.max_len);
     const n = 17 + name.len + @intFromBool(name.len != 0);
 
     // Construct query template - ID will be filled later
@@ -14681,7 +14703,7 @@ fn writeResolutionQuery(q: *[280]u8, op: u4, dname: []const u8, class: u8, ty: H
 const LookupDnsWindows = struct {
     threaded: *Threaded,
     thread: Thread.Handle,
-    resolved: *Io.Queue(HostName.LookupResult),
+    producer: *HostName.ResultProducer,
     options: HostName.LookupOptions,
     results: windows.DNS.QUERY.RESULT,
     done: bool,
@@ -14708,38 +14730,55 @@ const LookupDnsWindows = struct {
         var record_it = lookup_dns.results.pQueryRecords;
         while (record_it) |record| : (record_it = record.pNext) switch (record.wType) {
             else => {},
-            .A => try lookup_dns.resolved.putOne(t_io, .{
-                .address = .{ .ip4 = .{ .bytes = record.Data.A, .port = lookup_dns.options.port } },
+            .A => try lookup_dns.producer.putAddress(t_io, .{
+                .ip4 = .{ .bytes = record.Data.A, .port = lookup_dns.options.port },
             }),
             .AAAA => {
                 const ip6: net.Ip6Address = .{
                     .bytes = record.Data.AAAA,
                     .port = lookup_dns.options.port,
                 };
-                try lookup_dns.resolved.putOne(t_io, .{
-                    .address = if (lookup_dns.options.family) |_| .{ .ip6 = ip6 } else .fromIp6(ip6),
-                });
+                try lookup_dns.producer.putAddress(t_io,
+                    if (lookup_dns.options.family) |_| .{ .ip6 = ip6 } else .fromIp6(ip6),
+                );
             },
         };
         if (lookup_dns.results.pQueryRecords) |record| {
-            if (lookup_dns.options.canonical_name_buffer) |buf| {
-                const name_wtf16 = std.mem.span(
-                    @as([*:0]const windows.WCHAR, @ptrCast(@alignCast(record.pName))),
-                );
-                const len = std.unicode.wtf16LeToWtf8(buf, name_wtf16);
-                try lookup_dns.resolved.putOne(t_io, .{
-                    .canonical_name = .{ .bytes = buf[0..len] },
-                });
+            if (copyCanonWtf16Le(lookup_dns.options.canonical_name_buffer, std.mem.span(
+                @as([*:0]const windows.WCHAR, @ptrCast(@alignCast(record.pName))),
+            ))) |canon| {
+                try lookup_dns.producer.putCanonicalName(t_io, canon);
             }
         }
     }
 };
 
+/// Copies `name` into the caller's canonical-name buffer, or returns `null`
+/// when no buffer was requested OR `name` exceeds the textual contract — an
+/// over-long (attacker-influenced) canonname yields NO canonical name, never
+/// an out-of-bounds write, in any optimize mode.
 fn copyCanon(canonical_name_buffer: ?*[HostName.max_len]u8, name: []const u8) ?HostName {
     const buf = canonical_name_buffer orelse return null;
+    if (name.len > HostName.max_len) return null;
     const dest = buf[0..name.len];
     @memcpy(dest, name);
     return .{ .bytes = dest };
+}
+
+/// Converts the WTF-16-LE `name_wtf16le` into the caller's canonical-name
+/// buffer, or returns `null` when no buffer was requested OR the converted
+/// WTF-8 length exceeds the textual contract. A `DnsQueryEx` record `pName`
+/// is attacker-influenced and arbitrarily long; the converted length is
+/// pre-computed with `std.unicode.calcWtf8Len` and checked BEFORE any byte is
+/// written, so an over-long record name yields NO canonical name, never an
+/// out-of-bounds write into the fixed `[HostName.max_len]u8` buffer, in any
+/// optimize mode. Same policy as `copyCanon`.
+fn copyCanonWtf16Le(canonical_name_buffer: ?*[HostName.max_len]u8, name_wtf16le: []const u16) ?HostName {
+    const buf = canonical_name_buffer orelse return null;
+    const len = std.unicode.calcWtf8Len(name_wtf16le);
+    if (len > HostName.max_len) return null;
+    assert(std.unicode.wtf16LeToWtf8(buf, name_wtf16le) == len);
+    return .{ .bytes = buf[0..len] };
 }
 
 /// Darwin XNU 7195.50.7.100.1 introduced __ulock_wait2 and migrated code paths (notably pthread_cond_t) towards it:
@@ -18899,4 +18938,62 @@ pub fn closeFd(fd: posix.fd_t) void {
         .BADF => recoverableOsBugDetected(), // use after free
         else => recoverableOsBugDetected(), // unexpected failure
     }
+}
+
+test "P0-13 copyCanon: an over-long canonname yields no canonical name, never an OOB write (I2, I3)" {
+    // A getaddrinfo-returned canonname is attacker-influenced and arbitrarily
+    // long; copyCanon used to @memcpy it into the fixed
+    // `canonical_name_buffer` unchecked (stack smash in optimized builds,
+    // safety panic in checked ones). The fixed contract: an over-long
+    // canonname yields NO canonical name (typed), and not one byte is
+    // written out of bounds.
+    var buf: [HostName.max_len]u8 = undefined;
+    const oversized = "a." ** 150; // 300 bytes — exceeds the buffer
+    try std.testing.expectEqual(@as(?HostName, null), copyCanon(&buf, oversized));
+}
+
+test "P0-13 copyCanonWtf16Le: an over-long DnsQueryEx record pName yields no canonical name, never an OOB write (I2, I3)" {
+    // The Windows DnsQueryEx backend receives record.pName as WTF-16-LE and
+    // used to convert it into the fixed `[HostName.max_len]u8`
+    // `canonical_name_buffer` with no length guard — the attacker-influenced
+    // WTF-8 expansion overflowed the caller's buffer (stack smash in
+    // optimized builds, safety panic in checked ones). The fixed contract
+    // mirrors copyCanon: the converted length is pre-computed and checked
+    // BEFORE any byte is written, so an over-long pName yields NO canonical
+    // name (typed), and not one byte is written out of bounds. This helper
+    // is factored to be testable off-Windows.
+    var buf: [HostName.max_len]u8 = undefined;
+    const oversized = std.unicode.wtf8ToWtf16LeStringLiteral("a." ** 150); // 300 WTF-8 bytes — exceeds the buffer
+    try std.testing.expectEqual(@as(?HostName, null), copyCanonWtf16Le(&buf, oversized));
+
+    // A pName that fits is converted and returned.
+    const fits = std.unicode.wtf8ToWtf16LeStringLiteral("canon.example");
+    const canon = copyCanonWtf16Le(&buf, fits).?;
+    try std.testing.expectEqualStrings("canon.example", canon.bytes);
+
+    // No buffer requested yields null regardless of the name.
+    try std.testing.expectEqual(@as(?HostName, null), copyCanonWtf16Le(null, fits));
+}
+
+test "P0-13 lookupHostsReader: a 33-line hosts fixture caps at max_results, typed truncation (I4, I5)" {
+    // Thirty-three matching lines — one more than the 32-deep queue that
+    // used to self-deadlock a resolve-then-drain consumer. The producer
+    // stops deterministically at the caller's max_results; truncation is a
+    // typed outcome (I5), and no insertion past the cap is ever attempted,
+    // so an undrained queue can never block the producer (I4).
+    const t = &std.testing.io_instance;
+    const input = comptime blk: {
+        var s: []const u8 = "";
+        for (1..34) |i| s = s ++ std.fmt.comptimePrint("10.0.0.{d} many.test\n", .{i});
+        break :blk s;
+    };
+    var reader: Io.Reader = .fixed(input);
+    var buffer: [9]HostName.LookupResult = undefined; // max_results + the canonical-name slot
+    var queue: Io.Queue(HostName.LookupResult) = .init(&buffer);
+    var producer: HostName.ResultProducer = .init(&queue, 8);
+    const host_name = try HostName.init("many.test");
+    try t.lookupHostsReader(host_name, &producer, .{ .port = 80 }, &reader);
+    const summary = producer.summary();
+    try std.testing.expectEqual(8, summary.addresses);
+    try std.testing.expect(summary.truncated);
 }
