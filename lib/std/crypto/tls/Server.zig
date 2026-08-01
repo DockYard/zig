@@ -1724,3 +1724,174 @@ fn big(x: anytype) @TypeOf(x) {
         .little => @byteSwap(x),
     };
 }
+
+// === P0-17 flight-capacity tests (RED-FIRST) ===============================
+//
+// The server flight (EncryptedExtensions + Certificate + CertificateVerify +
+// Finished) is staged in a fixed 64KiB buffer. The Zap security-remediation
+// ledger P0-17 contract pinned by these tests:
+//   * EVERY Appender operation is independently capacity-checked: it returns
+//     error.Overflow BEFORE any store that would not fit, leaving len and the
+//     destination bytes (incl. canaries past the logical end) untouched — an
+//     unchecked writer crosses the destination silently in optimized modes
+//     (proven by the Server_test.zig one-byte-over flights panicking at
+//     index 65537 of the 65536-byte buffer).
+//   * requiredFlightCapacity derives the exact worst flight from the ACTUAL
+//     configuration (per-certificate DER lengths, widest configured ALPN,
+//     largest signature the key can produce, the cipher suite's hash width)
+//     with overflow- and representability-checked arithmetic — the ONE
+//     derivation shared by Zap-side admission and init-time construction.
+
+test "P0-17 Appender: every op at exact remaining capacity succeeds" {
+    var buf: [16]u8 = [_]u8{0xAA} ** 16;
+    var a: Appender = .{ .buf = &buf };
+    try a.bytes("0123456789"); // 10, remaining 6
+    try a.u16v(0xBEEF); // 12, remaining 4
+    try a.u24v(0xABCDEF); // 15, remaining 1
+    try a.u8v(0x42); // 16, exactly full
+    try std.testing.expectEqual(@as(usize, 16), a.len);
+    try std.testing.expectEqualSlices(u8, &.{ '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 0xBE, 0xEF, 0xAB, 0xCD, 0xEF, 0x42 }, &buf);
+}
+
+test "P0-17 Appender: one byte past remaining capacity returns error.Overflow with NO store" {
+    // u8v at 0 remaining.
+    {
+        var buf: [4]u8 = [_]u8{0xAA} ** 4;
+        var a: Appender = .{ .buf = &buf };
+        try a.bytes("1234");
+        try std.testing.expectError(error.Overflow, a.u8v(0x00));
+        try std.testing.expectEqual(@as(usize, 4), a.len);
+        try std.testing.expectEqualSlices(u8, "1234", &buf);
+    }
+    // u16v at 1 remaining — the canary byte past the logical end is intact.
+    {
+        var buf: [4]u8 = [_]u8{0xAA} ** 4;
+        var a: Appender = .{ .buf = &buf };
+        try a.bytes("123");
+        try std.testing.expectError(error.Overflow, a.u16v(0xBEEF));
+        try std.testing.expectEqual(@as(usize, 3), a.len);
+        try std.testing.expectEqualSlices(u8, &.{ '1', '2', '3', 0xAA }, &buf);
+    }
+    // u24v at 2 remaining.
+    {
+        var buf: [4]u8 = [_]u8{0xAA} ** 4;
+        var a: Appender = .{ .buf = &buf };
+        try a.bytes("12");
+        try std.testing.expectError(error.Overflow, a.u24v(0xABCDEF));
+        try std.testing.expectEqual(@as(usize, 2), a.len);
+        try std.testing.expectEqualSlices(u8, &.{ '1', '2', 0xAA, 0xAA }, &buf);
+    }
+    // bytes at 3 remaining with 4 requested — no partial write.
+    {
+        var buf: [4]u8 = [_]u8{0xAA} ** 4;
+        var a: Appender = .{ .buf = &buf };
+        try a.bytes("1");
+        try std.testing.expectError(error.Overflow, a.bytes("2345"));
+        try std.testing.expectEqual(@as(usize, 1), a.len);
+        try std.testing.expectEqualSlices(u8, &.{ '1', 0xAA, 0xAA, 0xAA }, &buf);
+    }
+    // u8v/u16v/u24v/bytes all fail once the buffer is exactly full.
+    {
+        var buf: [2]u8 = [_]u8{0xAA} ** 2;
+        var a: Appender = .{ .buf = &buf };
+        try a.u16v(0xBEEF);
+        try std.testing.expectError(error.Overflow, a.u8v(0x00));
+        try std.testing.expectError(error.Overflow, a.u16v(0x00));
+        try std.testing.expectError(error.Overflow, a.u24v(0x00));
+        try std.testing.expectError(error.Overflow, a.bytes("x"));
+        try std.testing.expectEqual(@as(usize, 2), a.len);
+        try std.testing.expectEqualSlices(u8, &.{ 0xBE, 0xEF }, &buf);
+    }
+}
+
+test "P0-17 Appender: guard page — an over-capacity append returns error.Overflow and never touches the guard page" {
+    switch (builtin.os.tag) {
+        // No anonymous-mmap guard pages on these targets; the canary tests
+        // above cover the same contract portably.
+        .windows, .wasi => return error.SkipZigTest,
+        else => {},
+    }
+    const page = std.heap.page_size_min;
+    const prot_rw: std.posix.PROT = .{ .READ = true, .WRITE = true };
+    const region = try std.posix.mmap(null, 2 * page, prot_rw, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(region);
+    // PROT_NONE the upper page: ANY store past the buffer faults the process
+    // (proving the defect in optimized modes), while a checked error.Overflow
+    // leaves the test alive to assert on.
+    const guard: *align(std.heap.page_size_min) anyopaque = @alignCast(@ptrCast(region[page..].ptr));
+    const prot_none: std.posix.PROT = .{};
+    if (comptime builtin.os.tag == .linux) {
+        const rc = std.os.linux.mprotect(@ptrCast(guard), page, prot_none);
+        if (std.posix.errno(rc) != .SUCCESS) return error.MProtectFailed;
+    } else {
+        if (std.c.mprotect(guard, page, prot_none) != 0) return error.MProtectFailed;
+    }
+    // The Appender window ENDS exactly at the guard boundary: the last legal
+    // byte is the last byte of the lower page.
+    const window = region[page - 64 .. page];
+    var a: Appender = .{ .buf = window };
+    try a.bytes(&([_]u8{0x11} ** 64)); // exact fill — the last legal store
+    try std.testing.expectError(error.Overflow, a.u8v(0x22));
+    try std.testing.expectError(error.Overflow, a.bytes("x"));
+    try std.testing.expectEqual(@as(usize, 64), a.len);
+}
+
+test "P0-17 requiredFlightCapacity: exact composition across suites, ALPN, and signature widths" {
+    const P256 = tls.HandshakeCipher.AES_128_GCM_SHA256.A;
+    const P384 = tls.HandshakeCipher.AES_256_GCM_SHA384.A;
+    const P512 = tls.HandshakeCipher.AEGIS_256_SHA512.A;
+
+    // EE (6, no ALPN) + Certificate header (8) + per-entry (der + 5)
+    // + CertificateVerify (1+3+2+2 + signature) + Finished (4 + hash).
+    try std.testing.expectEqual(
+        @as(usize, 6 + 8 + (1000 + 5) + (8 + 512) + (4 + 32)),
+        try requiredFlightCapacity(P256, &.{1000}, 0, 512),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 6 + 8 + (1000 + 5) + (2000 + 5) + (8 + 512) + (4 + 32)),
+        try requiredFlightCapacity(P256, &.{ 1000, 2000 }, 0, 512),
+    );
+    // A configured ALPN protocol adds 7 + proto.len to EncryptedExtensions.
+    try std.testing.expectEqual(
+        @as(usize, (6 + 7 + 255) + 8 + (1000 + 5) + (8 + 512) + (4 + 32)),
+        try requiredFlightCapacity(P256, &.{1000}, 255, 512),
+    );
+    // The Finished width follows the suite hash: SHA-384 -> 48, SHA-512 -> 64.
+    try std.testing.expectEqual(
+        @as(usize, 6 + 8 + (1000 + 5) + (8 + 512) + (4 + 48)),
+        try requiredFlightCapacity(P384, &.{1000}, 0, 512),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 6 + 8 + (1000 + 5) + (8 + 512) + (4 + 64)),
+        try requiredFlightCapacity(P512, &.{1000}, 0, 512),
+    );
+    // A smaller largest-signature (ECDSA P-256, 72) shrinks CertificateVerify.
+    try std.testing.expectEqual(
+        @as(usize, 6 + 8 + (1000 + 5) + (8 + 72) + (4 + 32)),
+        try requiredFlightCapacity(P256, &.{1000}, 0, 72),
+    );
+    // An empty chain is a valid (zero) contribution.
+    try std.testing.expectEqual(
+        @as(usize, 6 + 8 + (8 + 512) + (4 + 32)),
+        try requiredFlightCapacity(P256, &.{}, 0, 512),
+    );
+}
+
+test "P0-17 requiredFlightCapacity: wire-width representability is checked, never truncated by @intCast" {
+    const P256 = tls.HandshakeCipher.AES_128_GCM_SHA256.A;
+    // An ALPN protocol wider than the u8 wire field (255) is a typed config
+    // error, never an @intCast trap (safe modes) or UB (optimized) at flight
+    // time.
+    try std.testing.expectError(error.TlsConfigInvalid, requiredFlightCapacity(P256, &.{1000}, 256, 512));
+    try std.testing.expectError(error.TlsConfigInvalid, requiredFlightCapacity(P256, &.{1000}, std.math.maxInt(usize), 512));
+    // A certificate entry wider than the u24 wire field is a typed config
+    // error; the u24 maximum itself is representable.
+    try std.testing.expectError(error.TlsConfigInvalid, requiredFlightCapacity(P256, &.{0x1_000000}, 0, 512));
+    _ = try requiredFlightCapacity(P256, &.{0xFF_FFFF}, 0, 72);
+}
+
+test "P0-17 requiredFlightCapacity: arithmetic overflow returns error.Overflow, never wraps" {
+    const P256 = tls.HandshakeCipher.AES_128_GCM_SHA256.A;
+    try std.testing.expectError(error.Overflow, requiredFlightCapacity(P256, &.{100}, 0, std.math.maxInt(usize) - 10));
+    try std.testing.expectError(error.Overflow, requiredFlightCapacity(P256, &.{ 0xFF_FFFF, 0xFF_FFFF, 0xFF_FFFF }, 0, std.math.maxInt(usize) - 100));
+}
