@@ -645,7 +645,7 @@ const FlightCapacity = struct {
     fn finish(fc: FlightCapacity, comptime P: type, max_signature_len: usize) error{Overflow}!usize {
         var total = std.math.add(usize, fc.total, 8) catch return error.Overflow;
         total = std.math.add(usize, total, max_signature_len) catch return error.Overflow;
-        total += 4 + P.Hash.digest_length;
+        total = std.math.add(usize, total, 4 + P.Hash.digest_length) catch return error.Overflow;
         return total;
     }
 };
@@ -2025,4 +2025,15 @@ test "P0-17 requiredFlightCapacity: arithmetic overflow returns error.Overflow, 
     const P256 = @FieldType(tls.HandshakeCipher, "AES_128_GCM_SHA256").A;
     try std.testing.expectError(error.Overflow, requiredFlightCapacity(P256, &.{100}, 0, std.math.maxInt(usize) - 10));
     try std.testing.expectError(error.Overflow, requiredFlightCapacity(P256, &.{ 0xFF_FFFF, 0xFF_FFFF, 0xFF_FFFF }, 0, std.math.maxInt(usize) - 100));
+}
+
+test "P0-17 requiredFlightCapacity: the FINAL addition (verify_data width) is overflow-checked" {
+    const P256 = @FieldType(tls.HandshakeCipher, "AES_128_GCM_SHA256").A;
+    // Boundary sized so the CertificateVerify additions succeed exactly and
+    // only the trailing Finished add (4 + hash width) overflows: with a
+    // 100-byte cert and no ALPN the running total reaching `finish` is 119,
+    // + 8 (CertificateVerify header) = 127, + (maxInt - 130) signature =
+    // maxInt - 3, then + 4 + 32 (SHA-256 verify_data) must return
+    // error.Overflow — never wrap (ReleaseFast) or trap (safe modes).
+    try std.testing.expectError(error.Overflow, requiredFlightCapacity(P256, &.{100}, 0, std.math.maxInt(usize) - 130));
 }
