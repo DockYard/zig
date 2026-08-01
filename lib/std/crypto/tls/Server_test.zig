@@ -1641,3 +1641,485 @@ test "config: RSA leaf key without a CSPRNG is rejected (TlsConfigInvalid)" {
     };
     try testing.expectError(error.TlsConfigInvalid, Server.init(&c2s.reader_iface, &s2c.writer_iface, opts));
 }
+
+// ==========================================================================
+// P0-17: TLS server-flight capacity (RED-FIRST)
+//
+// The fork server stages the whole encrypted server flight
+// (EncryptedExtensions + Certificate + CertificateVerify + Finished) in a
+// fixed [64*1024]u8 buffer guarded today only by a flat cert-bytes+512
+// precheck (Server.zig:390-394) that admits up to 58+ bytes more than the
+// buffer holds; the Appender writes are unchecked, so an unauthenticated
+// ClientHello drives the process past the buffer (panic in safe modes,
+// silent OOB write in ReleaseFast/ReleaseSmall). The remediation (Zap
+// security-remediation ledger P0-17) makes every flight append independently
+// capacity-checked and makes init derive the required capacity from the
+// ACTUAL configuration before staging anything.
+//
+// These tests pin the boundary from the wire's perspective:
+//   * a chain whose derived flight is EXACTLY 65536 bytes completes a full
+//     handshake — exact fit MUST pass (green-guard today and after);
+//   * a chain one byte larger fails with a typed error before any store —
+//     RED today (Debug/ReleaseSafe panic; ReleaseFast silent OOB write).
+// The audit-mandated axes are covered: (a) no-ALPN + rsa_pss_rsae_sha256 on
+// the SHA-256 suite, (b) a 255-byte configured ALPN + rsa_pss_rsae_sha512,
+// and (c) the SHA-384 cipher suite (48-byte Finished).
+//
+// The padding chain entry is a single complete top-level DER element (a
+// SEQUENCE TLV full of filler) — what the Zap ingress contract admits for a
+// non-leaf entry — synthesized at test time so the boundary is computed from
+// the REAL leaf DER length, never from a stale checked-in blob.
+// ==========================================================================
+
+const ffx = @import("Server_test_flight_fixtures.zig");
+const Aes256Gcm = std.crypto.aead.aes_gcm.Aes256Gcm;
+
+/// The staging capacity the fork server builds its flight against
+/// (Server.zig's [64*1024]u8 flight_buf).
+const flight_staging_capacity = 64 * 1024;
+
+/// The 255-byte ALPN protocol for axis (b) — the u8 wire maximum.
+const alpn_255_proto: [255]u8 = [_]u8{'p'} ** 255;
+
+/// DER length of the padding intermediate for an EXACT-fit flight:
+///   flight = EE + Certificate(8 + leaf+5 + pad+5) + CV(1+3+2+2+512) + FIN.
+fn exactFitPadLen(comptime ee_len: usize, comptime fin_len: usize) usize {
+    const overhead = ee_len + 8 + (1 + 3 + 2 + 2 + 512) + fin_len;
+    return flight_staging_capacity - overhead - (ffx.rsa4096_cert_der.len + 5) - 5;
+}
+
+/// The padding intermediate: one complete top-level DER SEQUENCE TLV of
+/// exactly `pad_len` bytes (5-byte long-form header + filler content).
+fn flightPadCert(pad_len: usize) Certificate {
+    const S = struct {
+        var blob: [66 * 1024]u8 = undefined;
+    };
+    const buf = S.blob[0..pad_len];
+    buf[0] = 0x30;
+    buf[1] = 0x83;
+    const content_len = buf.len - 5;
+    buf[2] = @intCast((content_len >> 16) & 0xff);
+    buf[3] = @intCast((content_len >> 8) & 0xff);
+    buf[4] = @intCast(content_len & 0xff);
+    @memset(buf[5..], 0x42);
+    return .{ .buffer = buf, .index = 0 };
+}
+
+/// A ClientHello parameterized over the axes under test: the single offered
+/// cipher suite, the single offered signature scheme, and an optional ALPN
+/// protocol (offered alone; the server is configured with the same one).
+fn buildFlightClientHello(
+    buf: []u8,
+    x_pub: [32]u8,
+    session_id: [32]u8,
+    suite: tls.CipherSuite,
+    scheme: tls.SignatureScheme,
+    alpn_proto: ?[]const u8,
+) []u8 {
+    var a: usize = 0;
+    const put = struct {
+        fn b(dst: []u8, i: *usize, bytes: []const u8) void {
+            @memcpy(dst[i.*..][0..bytes.len], bytes);
+            i.* += bytes.len;
+        }
+    };
+    buf[0] = 0x01; // client_hello
+    a = 4;
+    const body_start = a;
+    put.b(buf, &a, &.{ 0x03, 0x03 }); // legacy_version
+    put.b(buf, &a, &([_]u8{0xCD} ** 32)); // random
+    buf[a] = 32;
+    a += 1;
+    put.b(buf, &a, &session_id);
+    buf[a] = 0;
+    buf[a + 1] = 2;
+    a += 2; // one cipher suite
+    wr16(buf[a .. a + 2], @intFromEnum(suite));
+    a += 2;
+    put.b(buf, &a, &.{ 0x01, 0x00 }); // compression null
+
+    const ext_len_at = a;
+    a += 2;
+    const ext_start = a;
+    // supported_versions (TLS 1.3)
+    put.b(buf, &a, &.{ 0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04 });
+    // supported_groups (x25519)
+    put.b(buf, &a, &.{ 0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1d });
+    // signature_algorithms: the single scheme under test
+    put.b(buf, &a, &.{ 0x00, 0x0d, 0x00, 0x04, 0x00, 0x02 });
+    wr16(buf[a .. a + 2], @intFromEnum(scheme));
+    a += 2;
+    // key_share (x25519)
+    put.b(buf, &a, &.{ 0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20 });
+    put.b(buf, &a, &x_pub);
+    // ALPN: the single protocol under test
+    if (alpn_proto) |proto| {
+        const list_len: u16 = @intCast(1 + proto.len);
+        const ext_data_len: u16 = @intCast(2 + list_len);
+        put.b(buf, &a, &.{ 0x00, 0x10 });
+        wr16(buf[a .. a + 2], ext_data_len);
+        a += 2;
+        wr16(buf[a .. a + 2], list_len);
+        a += 2;
+        buf[a] = @intCast(proto.len);
+        a += 1;
+        put.b(buf, &a, proto);
+    }
+    wr16(buf[ext_len_at .. ext_len_at + 2], @intCast(a - ext_start));
+
+    std.mem.writeInt(u24, buf[1..4], @intCast(a - body_start), .big);
+    return buf[0..a];
+}
+
+const FlightServerCtx = struct {
+    c2s: *MemPipe,
+    s2c: *MemPipe,
+    chain: []const Certificate,
+    server_alpn: []const []const u8 = &.{},
+    init_err: ?anyerror = null,
+    init_ok: bool = false,
+};
+
+fn flightServerMain(ctx: *FlightServerCtx) void {
+    var wbuf: [tls.max_ciphertext_record_len]u8 = undefined;
+    var rbuf: [tls.max_ciphertext_record_len]u8 = undefined;
+    const key = PrivateKey.fromPem(ffx.rsa4096_key_pkcs8_pem) catch |e| {
+        ctx.init_err = e;
+        return;
+    };
+    var prng = std.Random.DefaultPrng.init(0xf11647);
+    const opts: Server.Options = .{
+        .cert_chain = ctx.chain,
+        .private_key = key,
+        .write_buffer = &wbuf,
+        .read_buffer = &rbuf,
+        .entropy = &test_entropy,
+        .realtime_now = realtime,
+        .random = prng.random(),
+        .alpn_protocols = ctx.server_alpn,
+    };
+    const server = Server.init(&ctx.c2s.reader_iface, &ctx.s2c.writer_iface, opts) catch |e| {
+        ctx.init_err = e;
+        return;
+    };
+    _ = server;
+    ctx.init_ok = true;
+}
+
+/// Drives a full TLS 1.3 handshake against the padded RSA-4096 chain whose
+/// derived flight is EXACTLY the staging capacity, observing the flight on
+/// the wire: it must span as many records as needed, measure EXACTLY
+/// flight_staging_capacity bytes, tile into EE/Certificate/CV/Finished with
+/// per-certificate entries carrying exactly their own DER bytes (no
+/// chain-suffix widening), verify the CertificateVerify and Finished, and
+/// let init complete. Exact fit MUST pass — today and after the fix.
+fn runExactFitFlight(
+    comptime HashT: type,
+    comptime AeadT: type,
+    suite: tls.CipherSuite,
+    scheme: tls.SignatureScheme,
+    comptime scheme_hash: type,
+    alpn_proto: ?[]const u8,
+    pad_der_len: usize,
+) !void {
+    const HmacT = std.crypto.auth.hmac.Hmac(HashT);
+    const HkdfT = std.crypto.kdf.hkdf.Hkdf(HmacT);
+    const digest_len = HashT.digest_length;
+    const gpa = testing.allocator;
+    const c2s = try MemPipe.create(gpa);
+    defer destroyPipe(gpa, c2s);
+    const s2c = try MemPipe.create(gpa);
+    defer destroyPipe(gpa, s2c);
+
+    var chain_storage: [2]Certificate = undefined;
+    chain_storage[0] = .{ .buffer = &ffx.rsa4096_cert_der, .index = 0 };
+    chain_storage[1] = flightPadCert(pad_der_len);
+
+    var alpn_one: [1][]const u8 = undefined;
+    const alpn_list: []const []const u8 = if (alpn_proto) |p| blk: {
+        alpn_one[0] = p;
+        break :blk alpn_one[0..1];
+    } else &.{};
+
+    var ctx: FlightServerCtx = .{
+        .c2s = c2s,
+        .s2c = s2c,
+        .chain = &chain_storage,
+        .server_alpn = alpn_list,
+    };
+    const thread = try std.Thread.spawn(.{}, flightServerMain, .{&ctx});
+
+    const w = &c2s.writer_iface;
+    const r = &s2c.reader_iface;
+
+    const x_kp = try X25519.KeyPair.generateDeterministic([_]u8{0x24} ** 32);
+    const session_id = [_]u8{0x33} ** 32;
+
+    var ch_buf: [2048]u8 = undefined;
+    const ch_msg = buildFlightClientHello(&ch_buf, x_kp.public_key, session_id, suite, scheme, alpn_proto);
+    try tcWriteRecord(w, .handshake, ch_msg);
+    try w.flush();
+
+    var transcript = HashT.init(.{});
+    transcript.update(ch_msg);
+
+    var frag_buf: [tls.max_ciphertext_record_len]u8 = undefined;
+
+    // ServerHello (cleartext), then the middlebox-compat ChangeCipherSpec.
+    var sh_copy: [1024]u8 = undefined;
+    var sh_len: usize = 0;
+    {
+        const rec = try tcReadRecord(r, &frag_buf);
+        try testing.expectEqual(tls.ContentType.handshake, rec.ct);
+        @memcpy(sh_copy[0..rec.frag.len], rec.frag);
+        sh_len = rec.frag.len;
+        transcript.update(sh_copy[0..sh_len]);
+    }
+    const server_x_pub = try tcParseServerKeyShare(sh_copy[0..sh_len]);
+    {
+        const rec = try tcReadRecord(r, &frag_buf);
+        try testing.expectEqual(tls.ContentType.change_cipher_spec, rec.ct);
+    }
+
+    const shared = try X25519.scalarmult(x_kp.secret_key, server_x_pub);
+
+    var hello_hash: [digest_len]u8 = undefined;
+    {
+        var tmp = transcript;
+        tmp.final(&hello_hash);
+    }
+    const zeroes = [_]u8{0} ** digest_len;
+    const early = HkdfT.extract(&[1]u8{0}, &zeroes);
+    const empty_hash = tls.emptyHash(HashT);
+    const derived = tls.hkdfExpandLabel(HkdfT, early, "derived", &empty_hash, digest_len);
+    const hs_secret = HkdfT.extract(&derived, &shared);
+    const ap_derived = tls.hkdfExpandLabel(HkdfT, hs_secret, "derived", &empty_hash, digest_len);
+    const master = HkdfT.extract(&ap_derived, &zeroes);
+    const c_hs = tls.hkdfExpandLabel(HkdfT, hs_secret, "c hs traffic", &hello_hash, digest_len);
+    const s_hs = tls.hkdfExpandLabel(HkdfT, hs_secret, "s hs traffic", &hello_hash, digest_len);
+    const c_fin_key = tls.hkdfExpandLabel(HkdfT, c_hs, "finished", "", HmacT.key_length);
+    const s_fin_key = tls.hkdfExpandLabel(HkdfT, s_hs, "finished", "", HmacT.key_length);
+    const c_hs_key = tls.hkdfExpandLabel(HkdfT, c_hs, "key", "", AeadT.key_length);
+    const s_hs_key = tls.hkdfExpandLabel(HkdfT, s_hs, "key", "", AeadT.key_length);
+    const c_hs_iv = tls.hkdfExpandLabel(HkdfT, c_hs, "iv", "", 12);
+    const s_hs_iv = tls.hkdfExpandLabel(HkdfT, s_hs, "iv", "", 12);
+
+    // Read the encrypted server flight across as many records as it spans,
+    // reassembling until EE + Certificate + CertificateVerify + Finished are
+    // all complete.
+    var flight_acc: [66 * 1024]u8 = undefined;
+    var flen: usize = 0;
+    var boundaries: [4]usize = undefined;
+    var msg_count: usize = 0;
+    var off: usize = 0;
+    var seq: u64 = 0;
+    while (msg_count < 4) {
+        const rec = try tcReadRecord(r, &frag_buf);
+        try testing.expectEqual(tls.ContentType.application_data, rec.ct);
+        const ct_len = rec.frag.len - AeadT.tag_length;
+        const tag = rec.frag[ct_len..][0..AeadT.tag_length].*;
+        try AeadT.decrypt(flight_acc[flen..][0..ct_len], rec.frag[0..ct_len], tag, &rec.header, tcNonce(s_hs_iv, seq), s_hs_key);
+        seq += 1;
+        const inner = std.mem.trimEnd(u8, flight_acc[flen..][0..ct_len], "\x00");
+        try testing.expectEqual(@as(u8, @intFromEnum(tls.ContentType.handshake)), inner[inner.len - 1]);
+        flen += inner.len - 1; // drop the inner content-type byte (next record overwrites it)
+        while (off + 4 <= flen) {
+            const mlen = 4 + std.mem.readInt(u24, flight_acc[off + 1 ..][0..3], .big);
+            if (off + mlen > flen) break;
+            off += mlen;
+            boundaries[msg_count] = off;
+            msg_count += 1;
+            if (msg_count == 4) break;
+        }
+    }
+    // The exact-fit contract: the reassembled flight is EXACTLY the staging
+    // capacity and tiles into the four handshake messages with nothing left.
+    try testing.expectEqual(@as(usize, flight_staging_capacity), flen);
+    try testing.expectEqual(flen, off);
+
+    // EncryptedExtensions: the negotiated ALPN (axis b) is echoed field-exact.
+    const ee = flight_acc[0..boundaries[0]];
+    try testing.expectEqual(@as(u8, @intFromEnum(tls.HandshakeType.encrypted_extensions)), ee[0]);
+    if (alpn_proto) |proto| {
+        const selected = tcExtractAlpn(ee) orelse return error.MissingAlpnInEncryptedExtensions;
+        try testing.expectEqualSlices(u8, proto, selected);
+    }
+    transcript.update(ee);
+
+    // Certificate: entry 0 is EXACTLY the leaf DER, entry 1 EXACTLY the
+    // padding DER — per-entry exactness on the wire.
+    const cert_msg = flight_acc[boundaries[0]..boundaries[1]];
+    try testing.expectEqual(@as(u8, @intFromEnum(tls.HandshakeType.certificate)), cert_msg[0]);
+    {
+        var d = tls.Decoder.fromTheirSlice(@constCast(cert_msg));
+        try d.ensure(4);
+        _ = d.decode(tls.HandshakeType);
+        const blen = d.decode(u24);
+        var body = try d.sub(blen);
+        try body.ensure(1);
+        _ = body.decode(u8); // certificate_request_context
+        try body.ensure(3);
+        const list_len = body.decode(u24);
+        var list = try body.sub(list_len);
+        try list.ensure(3);
+        const e0_len = list.decode(u24);
+        try testing.expectEqual(@as(usize, ffx.rsa4096_cert_der.len), e0_len);
+        try list.ensure(e0_len);
+        try testing.expectEqualSlices(u8, &ffx.rsa4096_cert_der, list.slice(e0_len));
+        try list.ensure(2);
+        try testing.expectEqual(@as(u16, 0), list.decode(u16)); // per-cert extensions
+        try list.ensure(3);
+        const e1_len = list.decode(u24);
+        try testing.expectEqual(pad_der_len, e1_len);
+        try list.ensure(e1_len);
+        list.skip(e1_len);
+        try list.ensure(2);
+        try testing.expectEqual(@as(u16, 0), list.decode(u16));
+        try testing.expect(list.eof());
+    }
+    transcript.update(cert_msg);
+
+    // CertificateVerify: RSA-4096 PSS over the transcript through Certificate.
+    var th_cert: [digest_len]u8 = undefined;
+    {
+        var tmp = transcript;
+        tmp.final(&th_cert);
+    }
+    const cv = flight_acc[boundaries[1]..boundaries[2]];
+    try testing.expectEqual(@as(u8, @intFromEnum(tls.HandshakeType.certificate_verify)), cv[0]);
+    {
+        const body = cv[4..];
+        try testing.expectEqual(@as(u16, @intFromEnum(scheme)), std.mem.readInt(u16, body[0..2], .big));
+        const sig_len = std.mem.readInt(u16, body[2..4], .big);
+        try testing.expectEqual(@as(usize, 512), sig_len); // 4096-bit modulus
+        const sig = body[4 .. 4 + sig_len];
+        var si: [64 + 34 + digest_len]u8 = undefined;
+        @memset(si[0..64], ' ');
+        @memcpy(si[64..][0..34], "TLS 1.3, server CertificateVerify\x00");
+        @memcpy(si[98..][0..digest_len], &th_cert);
+        const leaf: Certificate = .{ .buffer = &ffx.rsa4096_cert_der, .index = 0 };
+        const parsed = try leaf.parse();
+        const spk = try Certificate.rsa.PublicKey.parseDer(parsed.pubKey());
+        const k = try Certificate.rsa.PublicKey.fromBytes(spk.exponent, spk.modulus);
+        try Certificate.rsa.PSSSignature.concatVerify(512, sig[0..512].*, &.{&si}, k, scheme_hash);
+    }
+    transcript.update(cv);
+
+    // Finished.
+    var th_cv: [digest_len]u8 = undefined;
+    {
+        var tmp = transcript;
+        tmp.final(&th_cv);
+    }
+    const sfin = flight_acc[boundaries[2]..boundaries[3]];
+    try testing.expectEqual(@as(u8, @intFromEnum(tls.HandshakeType.finished)), sfin[0]);
+    const expected_sfin = tls.hmac(HmacT, &th_cv, s_fin_key);
+    try testing.expectEqualSlices(u8, &expected_sfin, sfin[4..]);
+    transcript.update(sfin);
+
+    // Send the client Finished and let init complete.
+    var handshake_hash: [digest_len]u8 = undefined;
+    {
+        var tmp = transcript;
+        tmp.final(&handshake_hash);
+    }
+    const verify_data = tls.hmac(HmacT, &handshake_hash, c_fin_key);
+    {
+        var pt: [4 + digest_len + 1]u8 = undefined;
+        pt[0] = @intFromEnum(tls.HandshakeType.finished);
+        std.mem.writeInt(u24, pt[1..4], digest_len, .big);
+        @memcpy(pt[4..][0..digest_len], &verify_data);
+        pt[4 + digest_len] = @intFromEnum(tls.ContentType.handshake);
+        var rec: [5 + 4 + digest_len + 1 + AeadT.tag_length]u8 = undefined;
+        rec[0] = @intFromEnum(tls.ContentType.application_data);
+        wr16(rec[1..3], 0x0303);
+        wr16(rec[3..5], 4 + digest_len + 1 + AeadT.tag_length);
+        AeadT.encrypt(rec[5..][0 .. 4 + digest_len + 1], rec[5 + 4 + digest_len + 1 ..][0..AeadT.tag_length], &pt, rec[0..5], tcNonce(c_hs_iv, 0), c_hs_key);
+        try w.writeAll(&rec);
+        try w.flush();
+    }
+    _ = master;
+
+    c2s.close();
+    s2c.close();
+    thread.join();
+
+    if (ctx.init_err) |e| return e;
+    try testing.expect(ctx.init_ok);
+}
+
+/// A chain one byte past the derived-flight capacity MUST fail with a typed
+/// error before any store — never a panic (Debug/ReleaseSafe) and never a
+/// silent out-of-bounds write (ReleaseFast/ReleaseSmall). RED today: the
+/// flat cert-bytes+512 precheck admits the configuration and the unchecked
+/// Appender crosses the 64KiB buffer during the Finished append.
+fn expectOneByteOverReject(
+    suite: tls.CipherSuite,
+    scheme: tls.SignatureScheme,
+    alpn_proto: ?[]const u8,
+    pad_der_len: usize,
+) !void {
+    const gpa = testing.allocator;
+    const c2s = try MemPipe.create(gpa);
+    defer destroyPipe(gpa, c2s);
+    const s2c = try MemPipe.create(gpa);
+    defer destroyPipe(gpa, s2c);
+
+    const x_kp = try X25519.KeyPair.generateDeterministic([_]u8{0x24} ** 32);
+    const session_id = [_]u8{0x33} ** 32;
+    var ch_buf: [2048]u8 = undefined;
+    const ch_msg = buildFlightClientHello(&ch_buf, x_kp.public_key, session_id, suite, scheme, alpn_proto);
+    try tcWriteRecord(&c2s.writer_iface, .handshake, ch_msg);
+    try c2s.writer_iface.flush();
+    c2s.close();
+
+    var chain_storage: [2]Certificate = undefined;
+    chain_storage[0] = .{ .buffer = &ffx.rsa4096_cert_der, .index = 0 };
+    chain_storage[1] = flightPadCert(pad_der_len);
+
+    var alpn_one: [1][]const u8 = undefined;
+    const alpn_list: []const []const u8 = if (alpn_proto) |p| blk: {
+        alpn_one[0] = p;
+        break :blk alpn_one[0..1];
+    } else &.{};
+
+    var wbuf: [tls.max_ciphertext_record_len]u8 = undefined;
+    var rbuf: [tls.max_ciphertext_record_len]u8 = undefined;
+    const key = try PrivateKey.fromPem(ffx.rsa4096_key_pkcs8_pem);
+    var prng = std.Random.DefaultPrng.init(0x0e17);
+    const opts: Server.Options = .{
+        .cert_chain = &chain_storage,
+        .private_key = key,
+        .write_buffer = &wbuf,
+        .read_buffer = &rbuf,
+        .entropy = &test_entropy,
+        .realtime_now = realtime,
+        .random = prng.random(),
+        .alpn_protocols = alpn_list,
+    };
+    try testing.expectError(error.TlsConfigInvalid, Server.init(&c2s.reader_iface, &s2c.writer_iface, opts));
+}
+
+test "P0-17 flight: exact-fit 65536-byte flight (RSA-4096, SHA-256 suite, no ALPN) completes the full handshake" {
+    try runExactFitFlight(Sha256, Aes128Gcm, .AES_128_GCM_SHA256, .rsa_pss_rsae_sha256, Sha256, null, exactFitPadLen(6, 36));
+}
+
+test "P0-17 flight: one byte over capacity (RSA-4096, SHA-256 suite, no ALPN) fails typed before any store" {
+    try expectOneByteOverReject(.AES_128_GCM_SHA256, .rsa_pss_rsae_sha256, null, exactFitPadLen(6, 36) + 1);
+}
+
+test "P0-17 flight: exact-fit 65536-byte flight (RSA-4096, 255-byte ALPN, rsa_pss_rsae_sha512) completes the full handshake" {
+    try runExactFitFlight(Sha256, Aes128Gcm, .AES_128_GCM_SHA256, .rsa_pss_rsae_sha512, Sha512, &alpn_255_proto, exactFitPadLen(6 + 7 + 255, 36));
+}
+
+test "P0-17 flight: one byte over capacity (RSA-4096, 255-byte ALPN, rsa_pss_rsae_sha512) fails typed before any store" {
+    try expectOneByteOverReject(.AES_128_GCM_SHA256, .rsa_pss_rsae_sha512, &alpn_255_proto, exactFitPadLen(6 + 7 + 255, 36) + 1);
+}
+
+test "P0-17 flight: exact-fit 65536-byte flight (RSA-4096, SHA-384 suite, 48-byte Finished) completes the full handshake" {
+    try runExactFitFlight(Sha384, Aes256Gcm, .AES_256_GCM_SHA384, .rsa_pss_rsae_sha256, Sha256, null, exactFitPadLen(6, 52));
+}
+
+test "P0-17 flight: one byte over capacity (RSA-4096, SHA-384 suite) fails typed before any store" {
+    try expectOneByteOverReject(.AES_256_GCM_SHA384, .rsa_pss_rsae_sha256, null, exactFitPadLen(6, 52) + 1);
+}

@@ -97,6 +97,19 @@ pub const max_public_key_len = EcdsaP384.PublicKey.uncompressed_sec1_encoded_len
 /// DER-encoded ECDSA P-384 signature and a maximum-size RSA signature.
 pub const max_signature_len = @max(EcdsaP384.Signature.der_encoded_length_max, rsa_max_modulus_bytes);
 
+/// The largest CertificateVerify signature THIS key can produce: the modulus
+/// byte length for RSA, the maximum DER-encoded signature for ECDSA, and the
+/// fixed 64-byte encoding for Ed25519. Server-flight capacity derivations use
+/// this to size the CertificateVerify message for the actual configured key.
+pub fn maxSignatureLen(pk: *const PrivateKey) usize {
+    return switch (pk.key) {
+        .ecdsa_p256 => EcdsaP256.Signature.der_encoded_length_max,
+        .ecdsa_p384 => EcdsaP384.Signature.der_encoded_length_max,
+        .ed25519 => Ed25519.Signature.encoded_length,
+        .rsa => |*rsa_key| rsa_key.modulus_len,
+    };
+}
+
 pub const SignError = error{SignatureFailed};
 
 /// Options controlling a signing operation.
