@@ -19,8 +19,11 @@ const der = Certificate.der;
 
 const base64 = std.base64.standard.decoderWithIgnore(" \t\r\n");
 
-/// The key is the contents slice of the subject.
-map: std.HashMapUnmanaged(der.Element.Slice, u32, MapContext, std.hash_map.default_max_load_percentage),
+/// The key is the contents slice of the subject; the value is EVERY
+/// certificate index with that subject name — duplicate-subject and
+/// cross-signed anchors are all retained so path building can explore every
+/// candidate (never first-match behavior).
+map: std.HashMapUnmanaged(der.Element.Slice, std.ArrayList(u32), MapContext, std.hash_map.default_max_load_percentage),
 bytes: std.ArrayList(u8),
 
 pub const empty: Bundle = .{ .map = .empty, .bytes = .empty };
@@ -42,25 +45,42 @@ pub fn verify(cb: Bundle, subject: Certificate.Parsed, now_sec: i64) VerifyError
 }
 
 /// The returned bytes become invalid after calling any of the rescan functions
-/// or add functions.
+/// or add functions. Returns the FIRST candidate with the subject name; callers
+/// building certification paths must use `findAll` so every duplicate-subject
+/// and cross-signed candidate is explored.
 pub fn find(cb: Bundle, subject_name: []const u8) ?u32 {
-    const Adapter = struct {
-        cb: Bundle,
-
-        pub fn hash(ctx: @This(), k: []const u8) u64 {
-            _ = ctx;
-            return std.hash_map.hashString(k);
-        }
-
-        pub fn eql(ctx: @This(), a: []const u8, b_key: der.Element.Slice) bool {
-            const b = ctx.cb.bytes.items[b_key.start..b_key.end];
-            return mem.eql(u8, a, b);
-        }
-    };
-    return cb.map.getAdapted(subject_name, Adapter{ .cb = cb });
+    const indices = cb.map.getAdapted(subject_name, FindAdapter{ .cb = cb }) orelse return null;
+    if (indices.items.len == 0) return null;
+    return indices.items[0];
 }
 
+/// Every certificate index whose subject name matches, copied into `buf`
+/// (truncated to `buf.len` — path building's candidate buffer bounds the
+/// exploration). The returned slice becomes invalid after any rescan or add.
+pub fn findAll(cb: Bundle, subject_name: []const u8, buf: []u32) []u32 {
+    const indices = cb.map.getAdapted(subject_name, FindAdapter{ .cb = cb }) orelse return buf[0..0];
+    const count = @min(indices.items.len, buf.len);
+    @memcpy(buf[0..count], indices.items[0..count]);
+    return buf[0..count];
+}
+
+const FindAdapter = struct {
+    cb: Bundle,
+
+    pub fn hash(ctx: @This(), k: []const u8) u64 {
+        _ = ctx;
+        return std.hash_map.hashString(k);
+    }
+
+    pub fn eql(ctx: @This(), a: []const u8, b_key: der.Element.Slice) bool {
+        const b = ctx.cb.bytes.items[b_key.start..b_key.end];
+        return mem.eql(u8, a, b);
+    }
+};
+
 pub fn deinit(cb: *Bundle, gpa: Allocator) void {
+    var value_it = cb.map.valueIterator();
+    while (value_it.next()) |indices| indices.deinit(gpa);
     cb.map.deinit(gpa);
     cb.bytes.deinit(gpa);
     cb.* = undefined;
@@ -90,6 +110,17 @@ pub fn rescan(cb: *Bundle, gpa: Allocator, io: Io, now: Io.Timestamp) RescanErro
 
 const rescanMac = @import("Bundle/macos.zig").rescanMac;
 const RescanMacError = @import("Bundle/macos.zig").RescanMacError;
+
+/// The AUTHORITATIVE platform trust-evaluation seam (macOS SecTrust): builds
+/// the OS trust object from the COMPLETE presented peer chain under an SSL
+/// policy for the typed reference identity. The platform verdict is final —
+/// a platform denial is never overridden by manual cryptographic success,
+/// and construction or evaluation failure is itself denial. Off-macOS there
+/// is no platform facility: evaluation is denial (the bundle path builder is
+/// the policy there), so this must only be consulted under a platform-
+/// authoritative policy on platforms that provide one.
+pub const evaluatePlatformTrust = @import("Bundle/macos.zig").evaluatePlatformTrust;
+pub const EvaluatePlatformTrustError = @import("Bundle/macos.zig").EvaluatePlatformTrustError;
 
 const RescanLinuxError = AddCertsFromFilePathError || AddCertsFromDirPathError;
 
@@ -267,7 +298,17 @@ pub fn addCertsFromFile(cb: *Bundle, gpa: Allocator, file_reader: *Io.File.Reade
         error.ReadFailed => return file_reader.err.?,
     };
     const encoded_bytes = buffer[0..end_index];
+    try cb.addCertsFromSlice(gpa, encoded_bytes, now_sec);
+}
 
+pub const AddCertsFromSliceError = Allocator.Error || ParseCertError || std.base64.Error || error{MissingEndCertificateMarker};
+
+/// Add every PEM-armored certificate in `encoded_bytes` to the bundle. This is
+/// the in-memory counterpart of `addCertsFromFile`, for callers that carry
+/// anchor material as bytes rather than a file. Expired certificates and
+/// certificates with unrecognized object ids are skipped (the same policy as
+/// the file path); duplicate subjects are ALL retained.
+pub fn addCertsFromSlice(cb: *Bundle, gpa: Allocator, encoded_bytes: []const u8, now_sec: i64) AddCertsFromSliceError!void {
     const begin_marker = "-----BEGIN CERTIFICATE-----";
     const end_marker = "-----END CERTIFICATE-----";
 
@@ -279,6 +320,7 @@ pub fn addCertsFromFile(cb: *Bundle, gpa: Allocator, file_reader: *Io.File.Reade
         start_index = cert_end + end_marker.len;
         const encoded_cert = mem.trim(u8, encoded_bytes[cert_start..cert_end], " \t\r\n");
         const decoded_start: u32 = @intCast(cb.bytes.items.len);
+        try cb.bytes.ensureUnusedCapacity(gpa, encoded_cert.len / 4 * 3 + 4);
         const dest_buf = cb.bytes.allocatedSlice()[decoded_start..];
         cb.bytes.items.len += try base64.decode(dest_buf, encoded_cert);
         try cb.parseCert(gpa, decoded_start, now_sec);
@@ -308,11 +350,11 @@ pub fn parseCert(cb: *Bundle, gpa: Allocator, decoded_start: u32, now_sec: i64) 
         return;
     }
     const gop = try cb.map.getOrPutContext(gpa, parsed_cert.subject_slice, .{ .cb = cb });
-    if (gop.found_existing) {
-        cb.bytes.items.len = decoded_start;
-    } else {
-        gop.value_ptr.* = decoded_start;
-    }
+    if (!gop.found_existing) gop.value_ptr.* = .empty;
+    // Every duplicate-subject certificate is RETAINED: duplicate-subject and
+    // cross-signed anchors are all candidates for path building (`findAll`),
+    // so a second candidate that would validate is never silently discarded.
+    try gop.value_ptr.append(gpa, decoded_start);
 }
 
 const MapContext = struct {
@@ -331,6 +373,10 @@ const MapContext = struct {
         );
     }
 };
+
+test {
+    _ = @import("Bundle/macos.zig");
+}
 
 test "addCertsFromDirPath compiles and accepts an empty directory" {
     const io = std.testing.io;

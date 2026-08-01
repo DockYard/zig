@@ -9,6 +9,8 @@ pub const Chain = switch (builtin.os.tag) {
 
 pub const Version = enum { v1, v2, v3 };
 
+
+
 pub const Algorithm = enum {
     sha1WithRSAEncryption,
     sha224WithRSAEncryption,
@@ -135,6 +137,7 @@ pub const ExtensionId = enum {
     pe_logotype,
     netscape_cert_type,
     netscape_comment,
+    name_constraints,
 
     pub const map = std.StaticStringMap(ExtensionId).initComptime(.{
         .{ &.{ 0x55, 0x04, 0x03 }, .commonName },
@@ -148,6 +151,7 @@ pub const ExtensionId = enum {
         .{ &.{ 0x55, 0x1D, 0x12 }, .issuer_alt_name },
         .{ &.{ 0x55, 0x1D, 0x13 }, .basic_constraints },
         .{ &.{ 0x55, 0x1D, 0x14 }, .crl_number },
+        .{ &.{ 0x55, 0x1D, 0x1E }, .name_constraints },
         .{ &.{ 0x55, 0x1D, 0x1F }, .crl_distribution_points },
         .{ &.{ 0x55, 0x1D, 0x20 }, .certificate_policies },
         .{ &.{ 0x55, 0x1D, 0x23 }, .authority_key_identifier },
@@ -175,6 +179,96 @@ pub const GeneralNameTag = enum(u5) {
     _,
 };
 
+/// The Basic Constraints extension (RFC 5280 §4.2.1.9), decoded at parse time
+/// so path building can require `is_ca` on every issuer and enforce
+/// `path_len_constraint` at every hop. A v3 certificate with the extension
+/// ABSENT has `basic_constraints == null` and can NEVER act as a CA.
+pub const BasicConstraints = struct {
+    is_ca: bool,
+    /// Maximum number of subordinate CA certificates that may appear below
+    /// this CA in a valid path (`null` = unbounded).
+    path_len_constraint: ?u32,
+    critical: bool,
+};
+
+/// The Key Usage extension (RFC 5280 §4.2.1.3) as a decoded bitset. When the
+/// extension is present on a CA certificate, `key_cert_sign` MUST be set for
+/// that certificate to act as an issuer.
+pub const KeyUsage = struct {
+    digital_signature: bool = false,
+    non_repudiation: bool = false,
+    key_encipherment: bool = false,
+    data_encipherment: bool = false,
+    key_agreement: bool = false,
+    key_cert_sign: bool = false,
+    crl_sign: bool = false,
+    encipher_only: bool = false,
+    decipher_only: bool = false,
+    critical: bool = false,
+};
+
+/// The Extended Key Usage extension (RFC 5280 §4.2.1.12), decoded to the
+/// purposes path validation can require. `any_extended_key_usage` (anyEKU)
+/// is tracked explicitly so a policy can treat it as satisfying a specific
+/// purpose requirement.
+pub const ExtendedKeyUsage = struct {
+    server_auth: bool = false,
+    client_auth: bool = false,
+    code_signing: bool = false,
+    email_protection: bool = false,
+    time_stamping: bool = false,
+    ocsp_signing: bool = false,
+    any_extended_key_usage: bool = false,
+    critical: bool = false,
+
+    /// A purpose path validation can require of the leaf (and tolerate on
+    /// intermediates via anyEKU). The MECHANISM is generic — which purpose a
+    /// given protocol demands (serverAuth for a TLS client, clientAuth for
+    /// mTLS) is the caller's policy, passed in through `VerifyPathOptions`.
+    pub const Purpose = enum {
+        server_auth,
+        client_auth,
+        code_signing,
+        email_protection,
+        time_stamping,
+        ocsp_signing,
+    };
+
+    pub fn includes(eku: ExtendedKeyUsage, purpose: Purpose) bool {
+        return switch (purpose) {
+            .server_auth => eku.server_auth,
+            .client_auth => eku.client_auth,
+            .code_signing => eku.code_signing,
+            .email_protection => eku.email_protection,
+            .time_stamping => eku.time_stamping,
+            .ocsp_signing => eku.ocsp_signing,
+        };
+    }
+};
+
+/// The reference identity a certificate is verified AGAINST — the typed
+/// replacement for a bare hostname string. The namespaces are DISJOINT:
+/// a `.dns` identity is matched against dNSName SANs (RFC 6125, with a CN
+/// fallback only when the SAN extension is absent); an `.ip` identity is
+/// matched ONLY against exact, same-length binary iPAddress SANs — never a
+/// CN, never a dNSName string, never a wildcard, never the other family.
+pub const ReferenceIdentity = union(enum) {
+    dns: []const u8,
+    ip: Ip,
+
+    pub const Ip = union(enum) {
+        v4: [4]u8,
+        v6: [16]u8,
+
+        pub fn bytes(ip: *const Ip) []const u8 {
+            return switch (ip.*) {
+                .v4 => |*octets| octets,
+                .v6 => |*octets| octets,
+            };
+        }
+    };
+};
+
 pub const Parsed = struct {
     certificate: Certificate,
     issuer_slice: Slice,
@@ -188,6 +282,23 @@ pub const Parsed = struct {
     subject_alt_name_slice: Slice,
     validity: Validity,
     version: Version,
+    /// Decoded Basic Constraints, or null when the extension is absent (a v3
+    /// certificate with no Basic Constraints is NEVER a CA).
+    basic_constraints: ?BasicConstraints,
+    /// Decoded Key Usage bitset, or null when the extension is absent.
+    key_usage: ?KeyUsage,
+    /// Decoded Extended Key Usage, or null when the extension is absent (an
+    /// absent EKU satisfies every purpose requirement per RFC 5280).
+    extended_key_usage: ?ExtendedKeyUsage,
+    /// The raw DER contents of the Name Constraints extension (allocation-
+    /// free, same style as `subject_alt_name_slice`); empty when absent.
+    name_constraints_slice: Slice,
+    /// The number of extensions carrying an OID this library does not
+    /// recognize that are marked CRITICAL. Any value greater than zero must
+    /// fail path validation closed (RFC 5280 §4.2): a critical extension the
+    /// verifier cannot process means the certificate's intended constraints
+    /// are not being enforced.
+    unsupported_critical_extension_count: u32,
 
     pub const PubKeyAlgo = union(AlgorithmCategory) {
         rsaEncryption: void,
@@ -311,32 +422,68 @@ pub const Parsed = struct {
     };
 
     pub fn verifyHostName(parsed_subject: Parsed, host_name: []const u8) VerifyHostNameError!void {
-        // If the Subject Alternative Names extension is present, this is
-        // what to check. Otherwise, only the common name is checked.
+        return parsed_subject.verifyReferenceIdentity(.{ .dns = host_name });
+    }
+
+    /// Verify the certificate against a TYPED reference identity. This is the
+    /// identity check path validation performs on the leaf — it never checks
+    /// an identity the caller did not ask for and the DNS/IP namespaces are
+    /// disjoint by construction:
+    ///
+    /// * `.dns` — RFC 6125: the dNSName SANs are matched (exact,
+    ///   case-insensitive, single-label leftmost wildcard). Only when the SAN
+    ///   extension is ABSENT does the legacy CN fallback apply.
+    /// * `.ip` — ONLY an exact, same-length binary iPAddress SAN matches:
+    ///   4 bytes for v4, 16 bytes for v6. There is NO CN fallback, NO dNSName
+    ///   textual comparison, NO wildcard, and NO cross-family match — an
+    ///   `iPAddress` SAN carrying the other family's length never satisfies
+    ///   the identity, and a dNSName SAN containing the dotted-quad string is
+    ///   a different namespace entirely.
+    pub fn verifyReferenceIdentity(parsed_subject: Parsed, identity: ReferenceIdentity) VerifyHostNameError!void {
         const subject_alt_name = parsed_subject.subjectAltName();
-        if (subject_alt_name.len == 0) {
-            if (checkHostName(host_name, parsed_subject.commonName())) {
-                return;
-            } else {
+        switch (identity) {
+            .dns => |host_name| {
+                if (subject_alt_name.len == 0) {
+                    if (checkHostName(host_name, parsed_subject.commonName())) {
+                        return;
+                    } else {
+                        return error.CertificateHostMismatch;
+                    }
+                }
+                const general_names = try der.Element.parse(subject_alt_name, 0);
+                var name_i = general_names.slice.start;
+                while (name_i < general_names.slice.end) {
+                    const general_name = try der.Element.parse(subject_alt_name, name_i);
+                    name_i = general_name.slice.end;
+                    switch (@as(GeneralNameTag, @enumFromInt(@intFromEnum(general_name.identifier.tag)))) {
+                        .dNSName => {
+                            const dns_name = subject_alt_name[general_name.slice.start..general_name.slice.end];
+                            if (checkHostName(host_name, dns_name)) return;
+                        },
+                        else => {},
+                    }
+                }
                 return error.CertificateHostMismatch;
-            }
+            },
+            .ip => |ip| {
+                if (subject_alt_name.len == 0) return error.CertificateHostMismatch;
+                const wanted: []const u8 = (&ip).bytes();
+                const general_names = try der.Element.parse(subject_alt_name, 0);
+                var name_i = general_names.slice.start;
+                while (name_i < general_names.slice.end) {
+                    const general_name = try der.Element.parse(subject_alt_name, name_i);
+                    name_i = general_name.slice.end;
+                    switch (@as(GeneralNameTag, @enumFromInt(@intFromEnum(general_name.identifier.tag)))) {
+                        .iPAddress => {
+                            const san_ip = subject_alt_name[general_name.slice.start..general_name.slice.end];
+                            if (mem.eql(u8, san_ip, wanted)) return;
+                        },
+                        else => {},
+                    }
+                }
+                return error.CertificateHostMismatch;
+            },
         }
-
-        const general_names = try der.Element.parse(subject_alt_name, 0);
-        var name_i = general_names.slice.start;
-        while (name_i < general_names.slice.end) {
-            const general_name = try der.Element.parse(subject_alt_name, name_i);
-            name_i = general_name.slice.end;
-            switch (@as(GeneralNameTag, @enumFromInt(@intFromEnum(general_name.identifier.tag)))) {
-                .dNSName => {
-                    const dns_name = subject_alt_name[general_name.slice.start..general_name.slice.end];
-                    if (checkHostName(host_name, dns_name)) return;
-                },
-                else => {},
-            }
-        }
-
-        return error.CertificateHostMismatch;
     }
 
     // Check hostname according to RFC2818 specification:
@@ -495,6 +642,11 @@ pub fn parse(cert: Certificate) ParseError!Parsed {
 
     // Extensions
     var subject_alt_name_slice = der.Element.Slice.empty;
+    var basic_constraints: ?BasicConstraints = null;
+    var key_usage: ?KeyUsage = null;
+    var extended_key_usage: ?ExtendedKeyUsage = null;
+    var name_constraints_slice = der.Element.Slice.empty;
+    var unsupported_critical_extension_count: u32 = 0;
     ext: {
         if (version == .v1)
             break :ext;
@@ -513,17 +665,48 @@ pub fn parse(cert: Certificate) ParseError!Parsed {
             const extension = try der.Element.parse(cert_bytes, ext_i);
             ext_i = extension.slice.end;
             const oid_elem = try der.Element.parse(cert_bytes, extension.slice.start);
-            const ext_id = parseExtensionId(cert_bytes, oid_elem) catch |err| switch (err) {
-                error.CertificateHasUnrecognizedObjectId => continue,
-                else => |e| return e,
-            };
             const critical_elem = try der.Element.parse(cert_bytes, oid_elem.slice.end);
+            const is_critical = critical_elem.identifier.tag == .boolean and
+                cert_bytes[critical_elem.slice.start] != 0;
             const ext_bytes_elem = if (critical_elem.identifier.tag != .boolean)
                 critical_elem
             else
                 try der.Element.parse(cert_bytes, critical_elem.slice.end);
+            const ext_id = parseExtensionId(cert_bytes, oid_elem) catch |err| switch (err) {
+                // RFC 5280 §4.2: a certificate MUST be rejected when it
+                // contains a CRITICAL extension the verifier does not
+                // recognize. Record it — path validation fails closed on
+                // `unsupported_critical_extension_count != 0`. A NON-critical
+                // unrecognized extension is tolerated (its semantics are not
+                // load-bearing for the chain decision).
+                error.CertificateHasUnrecognizedObjectId => {
+                    if (is_critical) unsupported_critical_extension_count += 1;
+                    continue;
+                },
+                else => |e| return e,
+            };
             switch (ext_id) {
                 .subject_alt_name => subject_alt_name_slice = ext_bytes_elem.slice,
+                .basic_constraints => basic_constraints = try parseBasicConstraints(cert_bytes, ext_bytes_elem, is_critical),
+                .key_usage => key_usage = try parseKeyUsage(cert, ext_bytes_elem, is_critical),
+                .ext_key_usage => extended_key_usage = try parseExtendedKeyUsage(cert_bytes, ext_bytes_elem, is_critical),
+                .name_constraints => name_constraints_slice = ext_bytes_elem.slice,
+                // RECOGNIZED but deliberately UNPROCESSED extensions
+                // (certificate_policies, crl_distribution_points,
+                // authority_key_identifier, info_access, …) are NOT counted
+                // against `unsupported_critical_extension_count` even when
+                // critical. Reviewed rationale (P0-16 critic adjudication):
+                // RFC 5280 §4.2's fail-closed mandate covers extensions the
+                // verifier does not RECOGNIZE; every extension landing here
+                // is recognized, and its semantics are either (a) certificate
+                // POLICY processing — optional under RFC 5280 §6.1 and not
+                // claimed by this builder (matching the OpenSSL-default, Go,
+                // and Rustls/webpki posture, so counting them fail-closed
+                // would deny real WebPKI chains browsers accept), or (b)
+                // revocation metadata, which is out of scope by design (no
+                // CRL/OCSP processing exists to honor). Name Constraints —
+                // the one recognized extension whose criticality is
+                // load-bearing for THIS builder — IS processed above.
                 else => continue,
             }
         }
@@ -545,13 +728,697 @@ pub fn parse(cert: Certificate) ParseError!Parsed {
         },
         .subject_alt_name_slice = subject_alt_name_slice,
         .version = version,
+        .basic_constraints = basic_constraints,
+        .key_usage = key_usage,
+        .extended_key_usage = extended_key_usage,
+        .name_constraints_slice = name_constraints_slice,
+        .unsupported_critical_extension_count = unsupported_critical_extension_count,
     };
+}
+
+/// Decode a Basic Constraints extension value (RFC 5280 §4.2.1.9):
+/// `SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER OPTIONAL }`.
+/// An empty SEQUENCE is a present extension with `is_ca == false`.
+fn parseBasicConstraints(cert_bytes: []const u8, ext_bytes_elem: der.Element, critical: bool) der.Element.ParseError!BasicConstraints {
+    const seq = try der.Element.parse(cert_bytes, ext_bytes_elem.slice.start);
+    if (seq.identifier.tag != .sequence) return error.CertificateFieldHasInvalidLength;
+    var is_ca = false;
+    var path_len_constraint: ?u32 = null;
+    var elem_i = seq.slice.start;
+    while (elem_i < seq.slice.end) {
+        const elem = try der.Element.parse(cert_bytes, elem_i);
+        elem_i = elem.slice.end;
+        switch (elem.identifier.tag) {
+            .boolean => {
+                if (elem.slice.end - elem.slice.start != 1) return error.CertificateFieldHasInvalidLength;
+                is_ca = cert_bytes[elem.slice.start] != 0;
+            },
+            .integer => {
+                const int_bytes = cert_bytes[elem.slice.start..elem.slice.end];
+                if (int_bytes.len == 0 or int_bytes.len > 4) return error.CertificateFieldHasInvalidLength;
+                var value: u32 = 0;
+                for (int_bytes) |byte| value = (value << 8) | byte;
+                path_len_constraint = value;
+            },
+            else => {},
+        }
+    }
+    return .{
+        .is_ca = is_ca,
+        .path_len_constraint = path_len_constraint,
+        .critical = critical,
+    };
+}
+
+/// Decode a Key Usage extension value (RFC 5280 §4.2.1.3): a BIT STRING whose
+/// bits are numbered from the most-significant bit of the first content byte
+/// (bit 0 = digitalSignature … bit 5 = keyCertSign, bit 8 = decipherOnly).
+/// Unlike a signature BIT STRING, the unused-bits count is legitimately
+/// nonzero here (a 6-bit Key Usage is common), so it is only bounds-checked.
+fn parseKeyUsage(cert: Certificate, ext_bytes_elem: der.Element, critical: bool) (der.Element.ParseError || error{ CertificateFieldHasWrongDataType, CertificateFieldHasInvalidLength })!KeyUsage {
+    const cert_bytes = cert.buffer;
+    const elem = try der.Element.parse(cert_bytes, ext_bytes_elem.slice.start);
+    if (elem.identifier.tag != .bitstring) return error.CertificateFieldHasWrongDataType;
+    if (elem.slice.end - elem.slice.start < 2) return error.CertificateFieldHasInvalidLength;
+    const unused_bits = cert_bytes[elem.slice.start];
+    if (unused_bits > 7) return error.CertificateFieldHasInvalidLength;
+    const bits = cert_bytes[elem.slice.start + 1 .. elem.slice.end];
+    return .{
+        .digital_signature = bits[0] & 0x80 != 0,
+        .non_repudiation = bits[0] & 0x40 != 0,
+        .key_encipherment = bits[0] & 0x20 != 0,
+        .data_encipherment = bits[0] & 0x10 != 0,
+        .key_agreement = bits[0] & 0x08 != 0,
+        .key_cert_sign = bits[0] & 0x04 != 0,
+        .crl_sign = bits[0] & 0x02 != 0,
+        .encipher_only = bits[0] & 0x01 != 0,
+        .decipher_only = bits.len > 1 and bits[1] & 0x80 != 0,
+        .critical = critical,
+    };
+}
+
+const extended_key_usage_oids = struct {
+    const server_auth = [8]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01 };
+    const client_auth = [8]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02 };
+    const code_signing = [8]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03 };
+    const email_protection = [8]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x04 };
+    const time_stamping = [8]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x08 };
+    const ocsp_signing = [8]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x09 };
+    const any_extended_key_usage = [4]u8{ 0x55, 0x1D, 0x25, 0x00 };
+};
+
+/// Decode an Extended Key Usage extension value (RFC 5280 §4.2.1.12): a
+/// SEQUENCE OF KeyPurposeId OBJECT IDENTIFIER. Unrecognized purpose OIDs are
+/// ignored — they do not widen or narrow the purposes this library enforces.
+fn parseExtendedKeyUsage(cert_bytes: []const u8, ext_bytes_elem: der.Element, critical: bool) der.Element.ParseError!ExtendedKeyUsage {
+    const seq = try der.Element.parse(cert_bytes, ext_bytes_elem.slice.start);
+    if (seq.identifier.tag != .sequence) return error.CertificateFieldHasInvalidLength;
+    var eku: ExtendedKeyUsage = .{ .critical = critical };
+    var elem_i = seq.slice.start;
+    while (elem_i < seq.slice.end) {
+        const elem = try der.Element.parse(cert_bytes, elem_i);
+        elem_i = elem.slice.end;
+        if (elem.identifier.tag != .object_identifier) continue;
+        const oid = cert_bytes[elem.slice.start..elem.slice.end];
+        if (mem.eql(u8, oid, &extended_key_usage_oids.server_auth)) {
+            eku.server_auth = true;
+        } else if (mem.eql(u8, oid, &extended_key_usage_oids.client_auth)) {
+            eku.client_auth = true;
+        } else if (mem.eql(u8, oid, &extended_key_usage_oids.code_signing)) {
+            eku.code_signing = true;
+        } else if (mem.eql(u8, oid, &extended_key_usage_oids.email_protection)) {
+            eku.email_protection = true;
+        } else if (mem.eql(u8, oid, &extended_key_usage_oids.time_stamping)) {
+            eku.time_stamping = true;
+        } else if (mem.eql(u8, oid, &extended_key_usage_oids.ocsp_signing)) {
+            eku.ocsp_signing = true;
+        } else if (mem.eql(u8, oid, &extended_key_usage_oids.any_extended_key_usage)) {
+            eku.any_extended_key_usage = true;
+        }
+    }
+    return eku;
 }
 
 pub fn verify(subject: Certificate, issuer: Certificate, now_sec: i64) !void {
     const parsed_subject = try subject.parse();
     const parsed_issuer = try issuer.parse();
     return parsed_subject.verify(parsed_issuer, now_sec);
+}
+
+// ---------------------------------------------------------------------------
+// RFC 5280 path building — `verifyPath`.
+//
+// Authentication is PATH-BASED, never adjacent-edge-based: a peer chain is
+// authorized only when this builder constructs ONE fully policy-valid path
+// from the peer leaf to a trust anchor. A signature edge verifying is a
+// NECESSARY input to a hop, never a sufficient one — every issuer in the
+// constructed path is additionally required to satisfy:
+//
+//   * Basic Constraints CA:TRUE (a presented end-entity — CA:FALSE or a v3
+//     certificate with BC absent — can NEVER act as an issuer authority);
+//   * Key Usage keyCertSign when the Key Usage extension is present;
+//   * basicConstraints pathLenConstraint bounding the number of subordinate
+//     CA certificates below it, enforced at every hop;
+//   * Extended Key Usage, when present on the leaf or an intermediate, not
+//     excluding the caller-required purpose (anyEKU satisfies it);
+//   * Name Constraints (permitted and excluded subtrees, dNSName and
+//     iPAddress forms) against the leaf's names;
+//   * zero unsupported CRITICAL extensions (RFC 5280 §4.2 fail-closed);
+//   * validity windows and the caller's signature-algorithm allowlist.
+//
+// Trust anchors and presented intermediates are DISJOINT sets: anchors come
+// only from the caller-supplied store, never from the wire. ALL
+// duplicate-subject and cross-signed candidates are explored (depth-bounded
+// backtracking search), so a valid path is found when one exists — never
+// first-match behavior.
+//
+// The exploration is WORK-BOUNDED, not merely depth-bounded: signature
+// verification is the search's only superlinear-cost operation, so the
+// caller budgets the total number of verification attempts
+// (`VerifyPathOptions.max_signature_verifications`). A peer flight
+// engineered to maximize search work — a cross-signed clique of
+// same-subject intermediates, where every candidate at every level is
+// signature-valid — exhausts the budget with the typed denial
+// `CertificateVerificationBudgetExceeded` instead of unbounded CPU. Cheap
+// policy gates (algorithm allowlist, validity, unsupported-critical count,
+// Basic Constraints, Key Usage, EKU, Name Constraints) run BEFORE the
+// signature gate on every candidate, so policy-rejected candidates never
+// consume the budget; a sane chain (cross-signed / duplicate-subject
+// corpora included) completes in well under twice its depth.
+//
+// The search performs ZERO heap allocation: the caller supplies the bounded
+// path buffer (`max_intermediates + 2` entries — the leaf, every allowed
+// intermediate, and one anchor; the depth check runs before any append, so
+// this capacity can never be exceeded) and the returned path borrows it.
+//
+// Trust-anchor exemption (RFC 5280 §6): an anchor's authority comes from its
+// store membership, so the BC/KU/EKU CA checks apply to PRESENTED
+// intermediates, not to anchors. The anchor's signature edge, validity,
+// algorithm allowlist, pathLen, and name constraints are still enforced.
+// ---------------------------------------------------------------------------
+
+pub const VerifyPathError = error{
+    /// A presented issuer in the path is not a CA (Basic Constraints absent
+    /// or CA:FALSE) — the audited CA:FALSE-issuer forgery dies here.
+    CertificateNotCa,
+    /// A CA without keyCertSign issued a certificate, or the leaf's Key
+    /// Usage is inconsistent with the key usage this protocol requires.
+    CertificateKeyUsageViolation,
+    /// basicConstraints pathLenConstraint was exceeded at some hop, or the
+    /// chain exceeds the caller's `max_intermediates` search bound.
+    CertificatePathLenExceeded,
+    /// The caller's signature-verification work budget
+    /// (`VerifyPathOptions.max_signature_verifications`) was exhausted
+    /// before a complete path could be constructed — a presented-certificate
+    /// flood engineered to maximize path-search work (a cross-signed clique
+    /// of same-subject intermediates) dies here, bounded in CPU regardless
+    /// of the attacker's fanout.
+    CertificateVerificationBudgetExceeded,
+    /// A Name Constraints permitted-subtree violation or excluded-subtree
+    /// hit, in dNSName or iPAddress form.
+    CertificateNameConstraintViolation,
+    /// An unrecognized CRITICAL extension appears on a certificate in the
+    /// path (RFC 5280 §4.2 — fail closed).
+    CertificateUnsupportedCriticalExtension,
+    /// The leaf (or an intermediate, via its EKU) does not satisfy the
+    /// caller-required Extended Key Usage purpose.
+    CertificatePurposeMismatch,
+    /// No issuer candidate — presented or anchor — could continue the path.
+    CertificateIssuerNotFound,
+} || Parsed.VerifyError;
+
+pub const VerifyPathOptions = struct {
+    /// Seconds since the epoch, checked against every certificate's
+    /// notBefore/notAfter in the accepted path.
+    now_sec: i64,
+    /// The Extended Key Usage purpose the LEAF must satisfy (and no
+    /// intermediate's EKU may exclude). serverAuth for a TLS client,
+    /// clientAuth for mTLS — the CALLER's policy, passed as a parameter.
+    required_eku: ExtendedKeyUsage.Purpose = .server_auth,
+    /// The caller's signature-algorithm allowlist (e.g. modern algorithms
+    /// only). Every certificate in the path — leaf through anchor — must use
+    /// one of these; the builder carries no hardcoded policy of its own.
+    allowed_signature_algorithms: []const Algorithm,
+    /// Depth bound for the search (number of intermediates between leaf and
+    /// anchor). Exceeding it is denial, bounding the exhaustive exploration.
+    max_intermediates: u32 = 8,
+    /// Work bound for the search: the maximum number of candidate SIGNATURE
+    /// VERIFICATIONS attempted across the entire exploration. Signature
+    /// verification is the only superlinear-cost operation in path building
+    /// — a peer presenting a cross-signed clique of same-subject
+    /// intermediates can otherwise force a number of verifications
+    /// exponential in the presented fanout. Cheap policy gates (Basic
+    /// Constraints, Key Usage, EKU, the unsupported-critical count) run
+    /// BEFORE the signature gate and do not consume the budget. Exhaustion
+    /// is the typed denial `CertificateVerificationBudgetExceeded`. The
+    /// default accommodates any sane chain at well over twice its maximum
+    /// depth (cross-signed and duplicate-subject corpora included) while
+    /// capping attacker-controlled work at 64 verifications.
+    max_signature_verifications: u32 = 64,
+};
+
+/// A constructed, policy-valid certification path. `certs` is LEAF-FIRST
+/// through the trust anchor (the last element) — the constructed path is the
+/// evidence of authorization, not a boolean. The slice BORROWS the caller's
+/// `path_buffer`; it is invalidated when that buffer goes out of scope.
+pub const Path = struct {
+    certs: []Parsed,
+};
+
+/// Build a policy-valid RFC 5280 certification path from `leaf` to a trust
+/// anchor in `anchors`, using `presented` (the peer's wire-presented
+/// intermediates — NEVER trusted as anchors) and `anchors` (the trust store)
+/// as the only candidate pools. Returns the constructed path on success, or
+/// a typed denial: the FIRST failure encountered across the exhaustive,
+/// depth-bounded, work-budgeted exploration of every duplicate-subject /
+/// cross-signed candidate.
+///
+/// `path_buffer` is the search's only working storage — the handshake hot
+/// path performs ZERO heap allocation. It must hold at least
+/// `options.max_intermediates + 2` entries (the leaf, every allowed
+/// intermediate, and one anchor); the depth check runs before any append,
+/// so a correctly-sized buffer can never overflow.
+pub fn verifyPath(
+    path_buffer: []Parsed,
+    leaf: Parsed,
+    presented: []const Parsed,
+    anchors: *const Bundle,
+    options: VerifyPathOptions,
+) VerifyPathError!Path {
+    std.debug.assert(path_buffer.len >= @as(usize, options.max_intermediates) +| 2);
+    // ---- Leaf policy (checked once, before any search) ----
+    try requireAllowedAlgorithm(leaf, options);
+    try requireValidity(leaf, options.now_sec);
+    if (leaf.unsupported_critical_extension_count != 0)
+        return error.CertificateUnsupportedCriticalExtension;
+    if (leaf.extended_key_usage) |eku| {
+        if (!eku.includes(options.required_eku) and !eku.any_extended_key_usage)
+            return error.CertificatePurposeMismatch;
+    }
+    if (leaf.key_usage) |ku| {
+        // The leaf's key is used for handshake signatures (this library's
+        // TLS supports ECDHE suites only), so a Key Usage extension present
+        // without digitalSignature is inconsistent with the key's use.
+        if (!ku.digital_signature) return error.CertificateKeyUsageViolation;
+    }
+    if (presented.len > options.max_intermediates)
+        return error.CertificatePathLenExceeded;
+
+    var search: PathSearch = .{
+        .anchors = anchors,
+        .presented = presented,
+        .options = options,
+        .path = .initBuffer(path_buffer),
+        .signature_verifications_remaining = options.max_signature_verifications,
+    };
+    search.path.appendAssumeCapacity(leaf);
+
+    extendPath(&search) catch |err| {
+        // Budget exhaustion is not a candidate-local failure: no further
+        // branch can pass the signature gate, so the typed budget denial is
+        // the verdict — never masked by an earlier recorded candidate error.
+        if (err == error.CertificateVerificationBudgetExceeded) return err;
+        // The whole exploration failed: surface the FIRST failure
+        // encountered (the most specific denial), falling back to the dead-
+        // end error when no candidate even matched an issuer name.
+        return if (search.first_error) |first| first else err;
+    };
+
+    return .{ .certs = search.path.items };
+}
+
+const PathSearch = struct {
+    anchors: *const Bundle,
+    presented: []const Parsed,
+    options: VerifyPathOptions,
+    /// The partially-constructed path, leaf-first, backed by the caller's
+    /// bounded buffer (never allocates). The last element is the
+    /// certificate whose issuer is currently being sought.
+    path: std.ArrayList(Parsed),
+    /// The caller's remaining signature-verification work budget
+    /// (`VerifyPathOptions.max_signature_verifications`), consumed once per
+    /// candidate that reaches the signature gate.
+    signature_verifications_remaining: u32,
+    first_error: ?VerifyPathError = null,
+
+    fn record(search: *PathSearch, err: VerifyPathError) void {
+        if (search.first_error == null) search.first_error = err;
+    }
+
+    fn inPath(search: *const PathSearch, candidate: Parsed) bool {
+        for (search.path.items) |member| {
+            if (member.certificate.index == candidate.certificate.index and
+                member.certificate.buffer.ptr == candidate.certificate.buffer.ptr and
+                member.certificate.buffer.len == candidate.certificate.buffer.len) return true;
+        }
+        return false;
+    }
+};
+
+/// Depth-bounded, backtracking extension of the partial path: find an issuer
+/// for the path's current tip — anchors FIRST (a path terminates at a real
+/// anchor, never at a wire-presented copy), then presented intermediates —
+/// trying every candidate and recursing until one branch constructs a
+/// complete path or all candidates are exhausted.
+fn extendPath(search: *PathSearch) VerifyPathError!void {
+    const current = search.path.items[search.path.items.len - 1];
+
+    if (search.path.items.len - 1 > search.options.max_intermediates) {
+        search.record(error.CertificatePathLenExceeded);
+        return error.CertificatePathLenExceeded;
+    }
+
+    var any_candidate = false;
+
+    // Anchor candidates terminate the path. Their authority is store
+    // membership (RFC 5280 §6 trust-anchor exemption from the CA-extension
+    // checks); the signature edge, validity, algorithm policy, pathLen, and
+    // name constraints still apply.
+    var anchor_buf: [8]u32 = undefined;
+    for (search.anchors.findAll(current.issuer(), &anchor_buf)) |anchor_index| {
+        any_candidate = true;
+        const anchor_cert: Certificate = .{
+            .buffer = search.anchors.bytes.items,
+            .index = anchor_index,
+        };
+        // Every certificate in the bundle is pre-parsed before adding it,
+        // ensuring that parsing will succeed here.
+        const anchor = anchor_cert.parse() catch unreachable;
+        tryIssuerCandidate(search, current, anchor, true) catch |err| {
+            // A dead work budget dooms every remaining branch — abort.
+            if (err == error.CertificateVerificationBudgetExceeded) return err;
+            search.record(err);
+            continue;
+        };
+        search.path.appendAssumeCapacity(anchor);
+        return;
+    }
+
+    // Presented intermediates are candidate issuers but NEVER anchors: a
+    // root arriving over the wire does not authorize.
+    for (search.presented) |candidate| {
+        if (search.inPath(candidate)) continue;
+        if (!mem.eql(u8, candidate.subject(), current.issuer())) continue;
+        any_candidate = true;
+        tryIssuerCandidate(search, current, candidate, false) catch |err| {
+            if (err == error.CertificateVerificationBudgetExceeded) return err;
+            search.record(err);
+            continue;
+        };
+        search.path.appendAssumeCapacity(candidate);
+        extendPath(search) catch |err| {
+            _ = search.path.pop();
+            if (err == error.CertificateVerificationBudgetExceeded) return err;
+            search.record(err);
+            continue;
+        };
+        return;
+    }
+
+    if (!any_candidate) return error.CertificateIssuerNotFound;
+    return search.first_error orelse error.CertificateIssuerNotFound;
+}
+
+/// Check one issuer candidate for `current`: every per-hop policy
+/// requirement plus the signature edge. `is_anchor` selects the RFC 5280
+/// trust-anchor exemption from the CA-extension checks.
+///
+/// The CHEAP policy gates run FIRST — a candidate failing policy is
+/// rejected at ~zero cost — and the signature verification, the search's
+/// only superlinear-cost operation, is the LAST gate before recursion,
+/// budgeted by the caller (`max_signature_verifications`) so a flight
+/// engineered to maximize verification work dies with the typed
+/// `CertificateVerificationBudgetExceeded` denial. The reordering changes
+/// no authorization outcome: a candidate is usable only when EVERY gate
+/// passes, so checking policy before the signature edge cannot admit an
+/// issuer the old order would have rejected.
+fn tryIssuerCandidate(
+    search: *PathSearch,
+    current: Parsed,
+    issuer: Parsed,
+    is_anchor: bool,
+) VerifyPathError!void {
+    try requireAllowedAlgorithm(issuer, search.options);
+    try requireValidity(issuer, search.options.now_sec);
+
+    if (issuer.unsupported_critical_extension_count != 0)
+        return error.CertificateUnsupportedCriticalExtension;
+
+    if (issuer.basic_constraints) |bc| {
+        if (!is_anchor and !bc.is_ca) return error.CertificateNotCa;
+        if (bc.path_len_constraint) |path_len| {
+            // The number of subordinate CA certificates below this issuer is
+            // every path member below it except the leaf.
+            const subordinate_ca_count = search.path.items.len - 1;
+            if (subordinate_ca_count > path_len) return error.CertificatePathLenExceeded;
+        }
+    } else if (!is_anchor) {
+        // A PRESENTED certificate with Basic Constraints ABSENT can never act
+        // as an issuer authority. The trust anchor is exempt (RFC 5280 §6 —
+        // its authority is store membership, not an extension).
+        return error.CertificateNotCa;
+    }
+
+    if (!is_anchor) {
+        if (issuer.key_usage) |ku| {
+            if (!ku.key_cert_sign) return error.CertificateKeyUsageViolation;
+        }
+        if (issuer.extended_key_usage) |eku| {
+            if (!eku.includes(search.options.required_eku) and !eku.any_extended_key_usage)
+                return error.CertificatePurposeMismatch;
+        }
+    }
+
+    const nc = issuer.slice(issuer.name_constraints_slice);
+    if (nc.len != 0) {
+        // The CA's Name Constraints bind EVERY subordinate name: the leaf
+        // (with the reference-identity CN fallback when its SAN extension is
+        // absent) and every intermediate below it (SAN forms only — the CN
+        // fallback is a leaf reference-identity semantic, not an
+        // intermediate-name semantic).
+        for (search.path.items, 0..) |subordinate, subordinate_index| {
+            enforceNameConstraints(nc, subordinate, subordinate_index == 0) catch |err| switch (err) {
+                error.CertificateFieldHasInvalidLength => return error.CertificateNameConstraintViolation,
+                else => return err,
+            };
+        }
+    }
+
+    // The signature edge is a NECESSARY input to the hop — and the search's
+    // only expensive gate, so it runs LAST and consumes the caller's work
+    // budget: a cross-signed clique of same-subject intermediates exhausts
+    // the budget here with a typed denial instead of unbounded CPU.
+    if (search.signature_verifications_remaining == 0)
+        return error.CertificateVerificationBudgetExceeded;
+    search.signature_verifications_remaining -= 1;
+    try current.verify(issuer, search.options.now_sec);
+}
+
+fn requireAllowedAlgorithm(cert: Parsed, options: VerifyPathOptions) VerifyPathError!void {    for (options.allowed_signature_algorithms) |allowed| {
+        if (cert.signature_algorithm == allowed) return;
+    }
+    return error.CertificateSignatureAlgorithmUnsupported;
+}
+
+fn requireValidity(cert: Parsed, now_sec: i64) VerifyPathError!void {
+    if (now_sec < cert.validity.not_before) return error.CertificateNotYetValid;
+    if (now_sec > cert.validity.not_after) return error.CertificateExpired;
+}
+
+// ---------------------------------------------------------------------------
+// Name Constraints (RFC 5280 §4.2.1.10) — dNSName and iPAddress forms.
+//
+// A CA's Name Constraints bind EVERY subordinate name: each of the leaf's
+// dNSName names (the dNSName SANs, or the CN when the SAN extension is
+// absent) must fall inside some permitted dNSName subtree when permitted
+// dNSName subtrees exist and outside every excluded one; likewise each
+// iPAddress SAN against iPAddress subtrees (address||mask form). A constraint
+// form with no matching leaf names does not bite, and a leaf name form no
+// permitted subtree covers is implicitly permitted (RFC 5280).
+// ---------------------------------------------------------------------------
+
+const NameConstraintsError = error{
+    CertificateNameConstraintViolation,
+    CertificateFieldHasInvalidLength,
+};
+
+fn enforceNameConstraints(nc_der: []const u8, cert: Parsed, allow_cn_fallback: bool) NameConstraintsError!void {
+    const nc_seq = try der.Element.parse(nc_der, 0);
+    if (nc_seq.identifier.tag != .sequence) return error.CertificateFieldHasInvalidLength;
+    var child_i = nc_seq.slice.start;
+    while (child_i < nc_seq.slice.end) {
+        const child = try der.Element.parse(nc_der, child_i);
+        child_i = child.slice.end;
+        const child_tag: u8 = @bitCast(child.identifier);
+        // [0] permittedSubtrees and [1] excludedSubtrees, both IMPLICIT
+        // (context-specific constructed) GeneralSubtrees.
+        const is_permitted = child_tag == 0xA0;
+        const is_excluded = child_tag == 0xA1;
+        if (!is_permitted and !is_excluded) continue;
+
+        var subtree_i = child.slice.start;
+        while (subtree_i < child.slice.end) {
+            const subtree = try der.Element.parse(nc_der, subtree_i);
+            subtree_i = subtree.slice.end;
+            if (subtree.identifier.tag != .sequence) return error.CertificateFieldHasInvalidLength;
+            const base = try der.Element.parse(nc_der, subtree.slice.start);
+            const base_tag: u8 = @bitCast(base.identifier);
+            const base_value = nc_der[base.slice.start..base.slice.end];
+            switch (base_tag) {
+                // context-specific primitive dNSName
+                0x82 => try enforceDnsNameConstraint(nc_der, child.slice, base_value, cert, allow_cn_fallback, is_excluded),
+                // context-specific primitive iPAddress (address || subnet mask)
+                0x87 => try enforceIpConstraint(nc_der, child.slice, base_value, cert, is_excluded),
+                else => {},
+            }
+        }
+    }
+}
+
+/// Evaluate one dNSName constraint base against the certificate's dNSName-form
+/// names. `parent` re-parses the enclosing subtree list so the permitted
+/// rule (a name must match SOME permitted base) can see its siblings.
+fn enforceDnsNameConstraint(
+    nc_der: []const u8,
+    subtree_list: der.Element.Slice,
+    base_value: []const u8,
+    cert: Parsed,
+    allow_cn_fallback: bool,
+    is_excluded: bool,
+) NameConstraintsError!void {
+    if (is_excluded) {
+        var state = NameIteratorState{ .cert = cert, .allow_cn_fallback = allow_cn_fallback };
+        while (try nextDnsName(&state)) |name| {
+            if (dnsNameWithinSubtree(name, base_value))
+                return error.CertificateNameConstraintViolation;
+        }
+    } else {
+        // Permitted: every dNSName-form name must fall inside SOME permitted
+        // dNSName subtree of this list.
+        var state = NameIteratorState{ .cert = cert, .allow_cn_fallback = allow_cn_fallback };
+        while (try nextDnsName(&state)) |name| {
+            var within = false;
+            var subtree_i = subtree_list.start;
+            while (subtree_i < subtree_list.end) {
+                const subtree = try der.Element.parse(nc_der, subtree_i);
+                subtree_i = subtree.slice.end;
+                const base = try der.Element.parse(nc_der, subtree.slice.start);
+                const base_tag: u8 = @bitCast(base.identifier);
+                if (base_tag != 0x82) continue;
+                if (dnsNameWithinSubtree(name, nc_der[base.slice.start..base.slice.end])) {
+                    within = true;
+                    break;
+                }
+            }
+            if (!within) return error.CertificateNameConstraintViolation;
+        }
+    }
+}
+
+fn enforceIpConstraint(
+    nc_der: []const u8,
+    subtree_list: der.Element.Slice,
+    base_value: []const u8,
+    cert: Parsed,
+    is_excluded: bool,
+) NameConstraintsError!void {
+    // The constraint base is address || mask: 8 bytes for IPv4, 32 for IPv6.
+    // A malformed (wrong-length) encoding fails closed.
+    if (base_value.len != 8 and base_value.len != 32)
+        return error.CertificateNameConstraintViolation;
+    if (is_excluded) {
+        const san = cert.subjectAltName();
+        if (san.len == 0) return;
+        const general_names = try der.Element.parse(san, 0);
+        var name_i = general_names.slice.start;
+        while (name_i < general_names.slice.end) {
+            const general_name = try der.Element.parse(san, name_i);
+            name_i = general_name.slice.end;
+            if (@as(u8, @bitCast(general_name.identifier)) != 0x87) continue;
+            if (ipWithinSubtree(san[general_name.slice.start..general_name.slice.end], base_value))
+                return error.CertificateNameConstraintViolation;
+        }
+    } else {
+        const san = cert.subjectAltName();
+        if (san.len == 0) return;
+        const general_names = try der.Element.parse(san, 0);
+        var name_i = general_names.slice.start;
+        while (name_i < general_names.slice.end) {
+            const general_name = try der.Element.parse(san, name_i);
+            name_i = general_name.slice.end;
+            if (@as(u8, @bitCast(general_name.identifier)) != 0x87) continue;
+            const ip = san[general_name.slice.start..general_name.slice.end];
+            var within = false;
+            var subtree_i = subtree_list.start;
+            while (subtree_i < subtree_list.end) {
+                const subtree = try der.Element.parse(nc_der, subtree_i);
+                subtree_i = subtree.slice.end;
+                const base = try der.Element.parse(nc_der, subtree.slice.start);
+                if (@as(u8, @bitCast(base.identifier)) != 0x87) continue;
+                const candidate = nc_der[base.slice.start..base.slice.end];
+                if (candidate.len == 8 or candidate.len == 32) {
+                    if (ipWithinSubtree(ip, candidate)) {
+                        within = true;
+                        break;
+                    }
+                }
+            }
+            if (!within) return error.CertificateNameConstraintViolation;
+        }
+    }
+}
+
+const NameIteratorState = struct {
+    cert: Parsed,
+    /// The CN counts as a dNSName-form name only for the LEAF (the
+    /// reference-identity fallback) and only when its SAN extension is
+    /// absent — never for an intermediate.
+    allow_cn_fallback: bool,
+    /// Byte offset into the SAN contents; 0 means "not started" (the outer
+    /// SEQUENCE has not been entered yet); `null` once iteration finished.
+    san_offset: ?u32 = 0,
+    cn_tried: bool = false,
+};
+
+/// The certificate's dNSName-form names, one at a time: every dNSName SAN,
+/// or — only for the leaf when the SAN extension is ABSENT — the common
+/// name. Yields null when exhausted. Malformed SAN DER fails closed as a
+/// constraint violation.
+fn nextDnsName(state: *NameIteratorState) NameConstraintsError!?[]const u8 {
+    const cert = state.cert;
+    const san = cert.subjectAltName();
+    if (san.len == 0) {
+        if (!state.allow_cn_fallback or state.cn_tried) return null;
+        state.cn_tried = true;
+        const cn = cert.commonName();
+        return if (cn.len == 0) null else cn;
+    }
+    while (state.san_offset) |offset| {
+        var cursor = offset;
+        if (cursor == 0) {
+            // Enter the outer SEQUENCE OF GeneralName.
+            const general_names = try der.Element.parse(san, 0);
+            cursor = general_names.slice.start;
+        }
+        if (cursor >= san.len) {
+            state.san_offset = null;
+            return null;
+        }
+        const general_name = try der.Element.parse(san, cursor);
+        state.san_offset = general_name.slice.end;
+        if (@as(u8, @bitCast(general_name.identifier)) == 0x82)
+            return san[general_name.slice.start..general_name.slice.end];
+    }
+    return null;
+}
+
+/// RFC 5280 §4.2.1.10 dNSName subtree membership: a constraint of
+/// "example.com" is satisfied by "example.com" itself and any host beneath it
+/// ("www.example.com"); a constraint of ".example.com" (leading period) is
+/// satisfied ONLY by subdomains, never the bare domain.
+fn dnsNameWithinSubtree(name: []const u8, constraint: []const u8) bool {
+    if (name.len == 0 or constraint.len == 0) return false;
+    if (constraint[0] == '.') {
+        return name.len > constraint.len and std.ascii.endsWithIgnoreCase(name, constraint);
+    }
+    if (std.ascii.eqlIgnoreCase(name, constraint)) return true;
+    return name.len > constraint.len + 1 and
+        std.ascii.endsWithIgnoreCase(name, constraint) and
+        name[name.len - constraint.len - 1] == '.';
+}
+
+/// iPAddress subtree membership: the constraint is address || mask (8 bytes
+/// for IPv4, 32 for IPv6) and the leaf SAN value is the bare address (4 or
+/// 16 bytes). Family and length must agree exactly — a cross-family or
+/// wrong-length comparison never matches.
+fn ipWithinSubtree(ip: []const u8, constraint: []const u8) bool {
+    if (constraint.len != 8 and constraint.len != 32) return false;
+    const addr_len = constraint.len / 2;
+    if (ip.len != addr_len) return false;
+    for (ip, constraint[0..addr_len], constraint[addr_len..]) |ip_byte, addr_byte, mask_byte| {
+        if ((ip_byte & mask_byte) != (addr_byte & mask_byte)) return false;
+    }
+    return true;
 }
 
 pub fn contents(cert: Certificate, elem: der.Element) []const u8 {
@@ -1299,3 +2166,501 @@ pub const rsa = struct {
         return res;
     }
 };
+
+// ---------------------------------------------------------------------------
+// P0-16 TLS path & reference-identity remediation — RED-FIRST corpus.
+//
+// The audited defects these tests pin (docs/security-remediation ledger
+// P0-16, forks paths Certificate.zig / Certificate/Bundle.zig):
+//
+//   D1  `Parsed.verify` checks only issuer-name equality + validity +
+//       signature — never Basic Constraints CA:TRUE, keyCertSign, or path
+//       length — so a presented chain that terminates through a CA:FALSE
+//       "intermediate" (a perfectly valid end-entity certificate the
+//       attacker legitimately owns) authenticates a FORGED victim leaf.
+//       Pre-fix probe evidence (p016 fixtures, current code): every edge
+//       of  root_ca -> intermediate -> attacker_ee -> forged_victim  verifies
+//       and `Bundle.verify(intermediate)` against the trusted root accepts.
+//   D2  `parse` decodes only subject_alt_name: Basic Constraints, Key
+//       Usage, Extended Key Usage, and Name Constraints are never parsed.
+//   D3  The critical boolean is read only to be skipped, and unrecognized
+//       extension OIDs are silently `continue`d regardless of criticality —
+//       unsupported CRITICAL extensions must fail closed (RFC 5280 §4.2).
+//   D4  `Bundle.parseCert` keeps only the FIRST certificate per subject
+//       name; `Bundle.verify` tries exactly one candidate — duplicate-
+//       subject / cross-signed anchors false-deny, and the behavior is
+//       first-match instead of exhaustive path exploration.
+//   D6  `verifyHostName` matches only dNSName SANs and falls back to CN;
+//       iPAddress SANs are ignored, so an IP literal can match a dNSName
+//       SAN carrying the dotted-quad string (untyped identity).
+//
+// The tests below assert the REQUIRED post-remediation behavior. Tests
+// referencing the new API surface (the Parsed extension model,
+// `verifyPath`, `verifyReferenceIdentity`, `ReferenceIdentity`,
+// `Bundle.findAll`) are COMPILE RED until the remediation lands; tests
+// using only today's primitives (the D1 edge-verification demonstration)
+// pin the pre-conditions of the attack itself.
+// ---------------------------------------------------------------------------
+
+const p016 = @import("Certificate/p016_test_fixtures.zig");
+
+fn p016Cert(der_bytes: []const u8) Certificate {
+    return .{ .buffer = der_bytes, .index = 0 };
+}
+
+/// The shared signature-algorithm policy for the corpus: modern algorithms
+/// only. Passed BY THE CALLER — the path builder is a generic mechanism and
+/// carries no hardcoded allowlist of its own.
+const p016_allowed_algorithms = [_]Algorithm{
+    .sha256WithRSAEncryption,
+    .sha384WithRSAEncryption,
+    .sha512WithRSAEncryption,
+    .ecdsa_with_SHA256,
+    .ecdsa_with_SHA384,
+    .curveEd25519,
+};
+
+fn p016VerifyPathOptions(now_sec: i64) VerifyPathOptions {
+    return .{
+        .now_sec = now_sec,
+        .required_eku = .server_auth,
+        .allowed_signature_algorithms = &p016_allowed_algorithms,
+    };
+}
+
+/// Add a DER certificate to an anchor bundle (test-local; `now_sec = 0` so
+/// nothing is dropped as expired).
+fn p016AddAnchor(anchors: *Bundle, gpa: mem.Allocator, der_bytes: []const u8) Bundle.ParseCertError!void {
+    const start: u32 = @intCast(anchors.bytes.items.len);
+    try anchors.bytes.appendSlice(gpa, der_bytes);
+    try anchors.parseCert(gpa, start, 0);
+}
+
+fn p016Anchors(gpa: mem.Allocator, anchor_ders: []const []const u8) Bundle.ParseCertError!Bundle {
+    var anchors: Bundle = .empty;
+    errdefer anchors.deinit(gpa);
+    for (anchor_ders) |der_bytes| try p016AddAnchor(&anchors, gpa, der_bytes);
+    return anchors;
+}
+
+test "P0-16 D2/D3: Parsed decodes Basic Constraints, Key Usage, Extended Key Usage, Name Constraints, and records unsupported CRITICAL extensions" {
+    // Basic Constraints (D2): a critical CA:TRUE,pathlen:1 intermediate.
+    const intermediate = try parse(p016Cert(&p016.intermediate_der));
+    const intermediate_bc = intermediate.basic_constraints orelse
+        return error.TestBasicConstraintsNotParsed;
+    try std.testing.expect(intermediate_bc.is_ca);
+    try std.testing.expect(intermediate_bc.critical);
+    try std.testing.expectEqual(@as(?u32, 1), intermediate_bc.path_len_constraint);
+
+    // The attacker's perfectly-valid END-ENTITY cert: CA:FALSE.
+    const attacker = try parse(p016Cert(&p016.attacker_ee_der));
+    const attacker_bc = attacker.basic_constraints orelse
+        return error.TestBasicConstraintsNotParsed;
+    try std.testing.expect(!attacker_bc.is_ca);
+
+    // A v3 certificate with BC ABSENT parses as null (never implicitly a CA).
+    const no_bc = try parse(p016Cert(&p016.no_bc_intermediate_der));
+    try std.testing.expectEqual(@as(?BasicConstraints, null), no_bc.basic_constraints);
+
+    // Key Usage (D2): the root carries critical keyCertSign.
+    const root = try parse(p016Cert(&p016.root_ca_der));
+    const root_ku = root.key_usage orelse return error.TestKeyUsageNotParsed;
+    try std.testing.expect(root_ku.critical);
+    try std.testing.expect(root_ku.key_cert_sign);
+
+    // Extended Key Usage (D2): the attacker leaf is serverAuth-only.
+    const attacker_eku = attacker.extended_key_usage orelse
+        return error.TestExtendedKeyUsageNotParsed;
+    try std.testing.expect(attacker_eku.server_auth);
+    try std.testing.expect(!attacker_eku.client_auth);
+
+    // Name Constraints (D2): decoded enough to be enforceable (raw slice,
+    // same allocation-free style as subject_alt_name_slice).
+    const nc = try parse(p016Cert(&p016.nc_intermediate_der));
+    try std.testing.expect(nc.name_constraints_slice.end > nc.name_constraints_slice.start);
+
+    // Critical-extension policy (D3): an unrecognized CRITICAL extension is
+    // RECORDED (fail-closed input), an unrecognized non-critical one is not.
+    const crit_unknown = try parse(p016Cert(&p016.crit_unknown_leaf_der));
+    try std.testing.expect(crit_unknown.unsupported_critical_extension_count >= 1);
+    const noncrit_unknown = try parse(p016Cert(&p016.noncrit_unknown_leaf_der));
+    try std.testing.expectEqual(@as(u32, 0), noncrit_unknown.unsupported_critical_extension_count);
+    try std.testing.expectEqual(@as(u32, 0), attacker.unsupported_critical_extension_count);
+}
+
+test "P0-16 D1: the audited forgery's edges ALL verify with today's primitives — signature-edge success is why the old walk accepted it" {
+    // This test uses ONLY the pre-remediation primitives and pins the attack
+    // pre-conditions: issuer-name equality, validity, and every signature in
+    //  root_ca -> intermediate -> attacker_ee (CA:FALSE) -> forged_victim
+    // verifies. The remediation must make these facts IRRELEVANT to the
+    // authorization decision (path-based, never edge-based).
+    const gpa = std.testing.allocator;
+    var anchors = try p016Anchors(gpa, &.{&p016.root_ca_der});
+    defer anchors.deinit(gpa);
+
+    const forged = try parse(p016Cert(&p016.forged_victim_der));
+    const attacker = try parse(p016Cert(&p016.attacker_ee_der));
+    const intermediate = try parse(p016Cert(&p016.intermediate_der));
+    const now: i64 = @intCast(forged.validity.not_before + 86400);
+
+    // The SAN the attacker chose matches the victim host.
+    try forged.verifyHostName("victim.example");
+    // Every adjacent edge verifies — including the edge issued by the
+    // CA:FALSE end-entity, because `verify` never asks whether the issuer
+    // is a CA.
+    try forged.verify(attacker, now);
+    try attacker.verify(intermediate, now);
+    // …and the walk's short-circuit accepts the intermediate against the
+    // trusted root. These three accepts ARE the audit's D1 demonstration.
+    try anchors.verify(intermediate, now);
+}
+
+test "P0-16 T1: verifyPath REJECTS the audited CA:FALSE-issuer forgery (path-based authorization, never edge-based)" {
+    const gpa = std.testing.allocator;
+    var anchors = try p016Anchors(gpa, &.{&p016.root_ca_der});
+    defer anchors.deinit(gpa);
+
+    const forged = try parse(p016Cert(&p016.forged_victim_der));
+    const attacker = try parse(p016Cert(&p016.attacker_ee_der));
+    const intermediate = try parse(p016Cert(&p016.intermediate_der));
+    const presented = [_]Parsed{ attacker, intermediate };
+    const now: i64 = @intCast(forged.validity.not_before + 86400);
+
+    // Every edge verifies (pinned above), yet the path is invalid: the
+    // forged leaf's issuer is not a CA.
+    var path_buffer: [10]Parsed = undefined;
+    try std.testing.expectError(
+        error.CertificateNotCa,
+        verifyPath(&path_buffer, forged, &presented, &anchors, p016VerifyPathOptions(now)),
+    );
+}
+
+test "P0-16 T1 control: verifyPath ACCEPTS the legitimate chain and returns the constructed path, not a bool" {
+    const gpa = std.testing.allocator;
+    var anchors = try p016Anchors(gpa, &.{&p016.root_ca_der});
+    defer anchors.deinit(gpa);
+
+    const good = try parse(p016Cert(&p016.good_victim_der));
+    const intermediate = try parse(p016Cert(&p016.intermediate_der));
+    const presented = [_]Parsed{intermediate};
+    const now: i64 = @intCast(good.validity.not_before + 86400);
+
+    var path_buffer: [10]Parsed = undefined;
+    const path = try verifyPath(&path_buffer, good, &presented, &anchors, p016VerifyPathOptions(now));
+    // Leaf-first through the anchor — the CONSTRUCTED path is the evidence.
+    try std.testing.expectEqual(@as(usize, 3), path.certs.len);
+}
+
+test "P0-16 T2: an issuer with Basic Constraints ABSENT (v3) can never act as a CA" {
+    const gpa = std.testing.allocator;
+    var anchors = try p016Anchors(gpa, &.{&p016.root_ca_der});
+    defer anchors.deinit(gpa);
+
+    const leaf = try parse(p016Cert(&p016.no_bc_leaf_der));
+    const no_bc = try parse(p016Cert(&p016.no_bc_intermediate_der));
+    const presented = [_]Parsed{no_bc};
+    const now: i64 = @intCast(leaf.validity.not_before + 86400);
+
+    var path_buffer: [10]Parsed = undefined;
+    try std.testing.expectError(
+        error.CertificateNotCa,
+        verifyPath(&path_buffer, leaf, &presented, &anchors, p016VerifyPathOptions(now)),
+    );
+}
+
+test "P0-16 T3: a CA without keyCertSign Key Usage is rejected as an issuer" {
+    const gpa = std.testing.allocator;
+    var anchors = try p016Anchors(gpa, &.{&p016.root_ca_der});
+    defer anchors.deinit(gpa);
+
+    const leaf = try parse(p016Cert(&p016.no_kcs_leaf_der));
+    const no_kcs = try parse(p016Cert(&p016.no_kcs_ca_der));
+    const presented = [_]Parsed{no_kcs};
+    const now: i64 = @intCast(leaf.validity.not_before + 86400);
+
+    var path_buffer: [10]Parsed = undefined;
+    try std.testing.expectError(
+        error.CertificateKeyUsageViolation,
+        verifyPath(&path_buffer, leaf, &presented, &anchors, p016VerifyPathOptions(now)),
+    );
+}
+
+test "P0-16 T2: basicConstraints pathLenConstraint is enforced — a pathlen:0 CA cannot issue a subordinate CA" {
+    const gpa = std.testing.allocator;
+    var anchors = try p016Anchors(gpa, &.{&p016.root_ca_der});
+    defer anchors.deinit(gpa);
+
+    const leaf = try parse(p016Cert(&p016.pathlen0_leaf_der));
+    const sub_ca = try parse(p016Cert(&p016.pathlen0_subca_der));
+    const pathlen0_ca = try parse(p016Cert(&p016.pathlen0_ca_der));
+    const presented = [_]Parsed{ sub_ca, pathlen0_ca };
+    const now: i64 = @intCast(leaf.validity.not_before + 86400);
+
+    var path_buffer: [10]Parsed = undefined;
+    try std.testing.expectError(
+        error.CertificatePathLenExceeded,
+        verifyPath(&path_buffer, leaf, &presented, &anchors, p016VerifyPathOptions(now)),
+    );
+}
+
+test "P0-16 T4: a leaf whose EKU lacks the required purpose is rejected (serverAuth is required for TLS clients)" {
+    const gpa = std.testing.allocator;
+    var anchors = try p016Anchors(gpa, &.{&p016.root_ca_der});
+    defer anchors.deinit(gpa);
+
+    const eku_client = try parse(p016Cert(&p016.eku_client_leaf_der));
+    const intermediate = try parse(p016Cert(&p016.intermediate_der));
+    const presented = [_]Parsed{intermediate};
+    const now: i64 = @intCast(eku_client.validity.not_before + 86400);
+
+    // clientAuth-only leaf, serverAuth required -> typed purpose mismatch.
+    var path_buffer: [10]Parsed = undefined;
+    try std.testing.expectError(
+        error.CertificatePurposeMismatch,
+        verifyPath(&path_buffer, eku_client, &presented, &anchors, p016VerifyPathOptions(now)),
+    );
+
+    // …but it IS valid for the clientAuth purpose — the parameter is the
+    // caller's policy, not a hardcoded constant.
+    var client_options = p016VerifyPathOptions(now);
+    client_options.required_eku = .client_auth;
+    const path = try verifyPath(&path_buffer, eku_client, &presented, &anchors, client_options);
+    try std.testing.expectEqual(@as(usize, 3), path.certs.len);
+}
+
+test "P0-16 T5: Name Constraints are enforced — permitted-subtree violation and excluded-subtree hit both deny" {
+    const gpa = std.testing.allocator;
+    var anchors = try p016Anchors(gpa, &.{&p016.root_ca_der});
+    defer anchors.deinit(gpa);
+
+    const nc_intermediate = try parse(p016Cert(&p016.nc_intermediate_der));
+    const presented = [_]Parsed{nc_intermediate};
+
+    const outside = try parse(p016Cert(&p016.nc_outside_leaf_der));
+    const now_outside: i64 = @intCast(outside.validity.not_before + 86400);
+    var path_buffer: [10]Parsed = undefined;
+    try std.testing.expectError(
+        error.CertificateNameConstraintViolation,
+        verifyPath(&path_buffer, outside, &presented, &anchors, p016VerifyPathOptions(now_outside)),
+    );
+
+    const excluded = try parse(p016Cert(&p016.nc_excluded_leaf_der));
+    const now_excluded: i64 = @intCast(excluded.validity.not_before + 86400);
+    try std.testing.expectError(
+        error.CertificateNameConstraintViolation,
+        verifyPath(&path_buffer, excluded, &presented, &anchors, p016VerifyPathOptions(now_excluded)),
+    );
+
+    // Control: a leaf inside the permitted subtree validates.
+    const ok = try parse(p016Cert(&p016.nc_ok_leaf_der));
+    const now_ok: i64 = @intCast(ok.validity.not_before + 86400);
+    const path = try verifyPath(&path_buffer, ok, &presented, &anchors, p016VerifyPathOptions(now_ok));
+    try std.testing.expectEqual(@as(usize, 3), path.certs.len);
+}
+
+test "P0-16 T6/D3: an unrecognized CRITICAL extension anywhere in the path fails closed; non-critical is tolerated" {
+    const gpa = std.testing.allocator;
+    var anchors = try p016Anchors(gpa, &.{&p016.root_ca_der});
+    defer anchors.deinit(gpa);
+
+    const intermediate = try parse(p016Cert(&p016.intermediate_der));
+    const presented = [_]Parsed{intermediate};
+
+    const crit_unknown = try parse(p016Cert(&p016.crit_unknown_leaf_der));
+    const now_crit: i64 = @intCast(crit_unknown.validity.not_before + 86400);
+    var path_buffer: [10]Parsed = undefined;
+    try std.testing.expectError(
+        error.CertificateUnsupportedCriticalExtension,
+        verifyPath(&path_buffer, crit_unknown, &presented, &anchors, p016VerifyPathOptions(now_crit)),
+    );
+
+    // The SAME unrecognized OID marked non-critical must NOT fail closed.
+    const noncrit_unknown = try parse(p016Cert(&p016.noncrit_unknown_leaf_der));
+    const now_noncrit: i64 = @intCast(noncrit_unknown.validity.not_before + 86400);
+    const path = try verifyPath(&path_buffer, noncrit_unknown, &presented, &anchors, p016VerifyPathOptions(now_noncrit));
+    try std.testing.expectEqual(@as(usize, 3), path.certs.len);
+}
+
+test "P0-16 T7/D4: ALL duplicate-subject anchor candidates are explored — a path through the second candidate is found (never first-match)" {
+    const gpa = std.testing.allocator;
+    // rootdup_a is inserted FIRST and shares its subject name with
+    // rootdup_b; only rootdup_b's key signed the intermediate. A first-match
+    // store false-denies this chain.
+    var anchors = try p016Anchors(gpa, &.{ &p016.rootdup_a_der, &p016.rootdup_b_der });
+    defer anchors.deinit(gpa);
+
+    const dup_intermediate = try parse(p016Cert(&p016.dup_intermediate_der));
+    // The multi-candidate store API: every certificate whose subject matches,
+    // never just the first.
+    var candidate_buf: [8]u32 = undefined;
+    const candidates = anchors.findAll(dup_intermediate.issuer(), &candidate_buf);
+    try std.testing.expectEqual(@as(usize, 2), candidates.len);
+
+    const leaf = try parse(p016Cert(&p016.dup_leaf_der));
+    const presented = [_]Parsed{dup_intermediate};
+    const now: i64 = @intCast(leaf.validity.not_before + 86400);
+
+    var path_buffer: [10]Parsed = undefined;
+    const path = try verifyPath(&path_buffer, leaf, &presented, &anchors, p016VerifyPathOptions(now));
+    try std.testing.expectEqual(@as(usize, 3), path.certs.len);
+}
+
+test "P0-16 T8: validity is enforced at every hop — a not-yet-valid or expired chain is denied" {
+    const gpa = std.testing.allocator;
+    var anchors = try p016Anchors(gpa, &.{&p016.root_ca_der});
+    defer anchors.deinit(gpa);
+
+    const good = try parse(p016Cert(&p016.good_victim_der));
+    const intermediate = try parse(p016Cert(&p016.intermediate_der));
+    const presented = [_]Parsed{intermediate};
+
+    const before_validity: i64 = @intCast(good.validity.not_before - 100);
+    var path_buffer: [10]Parsed = undefined;
+    try std.testing.expectError(
+        error.CertificateNotYetValid,
+        verifyPath(&path_buffer, good, &presented, &anchors, p016VerifyPathOptions(before_validity)),
+    );
+
+    const after_validity: i64 = @intCast(good.validity.not_after + 100);
+    try std.testing.expectError(
+        error.CertificateExpired,
+        verifyPath(&path_buffer, good, &presented, &anchors, p016VerifyPathOptions(after_validity)),
+    );
+}
+
+test "P0-16 T9: the signature-algorithm policy is the caller's parameter — an allowlist that excludes the chain's algorithm denies" {
+    const gpa = std.testing.allocator;
+    var anchors = try p016Anchors(gpa, &.{&p016.root_ca_der});
+    defer anchors.deinit(gpa);
+
+    const good = try parse(p016Cert(&p016.good_victim_der));
+    const intermediate = try parse(p016Cert(&p016.intermediate_der));
+    const presented = [_]Parsed{intermediate};
+    const now: i64 = @intCast(good.validity.not_before + 86400);
+
+    // The chain is ecdsa_with_SHA256 throughout; an RSA-only allowlist (the
+    // caller's policy choice) must deny it — the same generic mechanism that
+    // excludes md5-class algorithms.
+    const rsa_only = [_]Algorithm{.sha256WithRSAEncryption};
+    var options = p016VerifyPathOptions(now);
+    options.allowed_signature_algorithms = &rsa_only;
+    var path_buffer: [10]Parsed = undefined;
+    try std.testing.expectError(
+        error.CertificateSignatureAlgorithmUnsupported,
+        verifyPath(&path_buffer, good, &presented, &anchors, options),
+    );
+}
+
+test "P0-16: presented intermediates are NEVER anchors — an anchor arriving over the wire does not authorize" {
+    const gpa = std.testing.allocator;
+    var anchors: Bundle = .empty; // NO anchors at all
+    defer anchors.deinit(gpa);
+
+    const good = try parse(p016Cert(&p016.good_victim_der));
+    const intermediate = try parse(p016Cert(&p016.intermediate_der));
+    const root = try parse(p016Cert(&p016.root_ca_der));
+    // The peer presents the root itself: wire bytes are never trust anchors.
+    const presented = [_]Parsed{ intermediate, root };
+    const now: i64 = @intCast(good.validity.not_before + 86400);
+
+    var path_buffer: [10]Parsed = undefined;
+    try std.testing.expectError(
+        error.CertificateIssuerNotFound,
+        verifyPath(&path_buffer, good, &presented, &anchors, p016VerifyPathOptions(now)),
+    );
+}
+
+test "P0-16 F1-perf: the path search is WORK-BOUNDED — a cross-signed clique exhausts the signature-verification budget with a typed denial in bounded CPU" {
+    const gpa = std.testing.allocator;
+    // No anchor shares the clique subject: the search can never terminate
+    // successfully, so it must explore until the work budget stops it.
+    var anchors: Bundle = .empty;
+    defer anchors.deinit(gpa);
+
+    const leaf = try parse(p016Cert(&p016.clique_leaf_der));
+    // 4+4 same-subject CAs: the A-side embeds key A (signed by key B), the
+    // B-side embeds key B (signed by key A). The leaf is signed by key A, so
+    // EVERY unused opposite-side certificate is a signature-valid issuer
+    // candidate at EVERY level — 4·4·3·3·2·2·1·1 complete explorations, ~2.2k
+    // signature verifications, growing exponentially with the clique size.
+    // The clique fits inside the default depth bound, so depth alone cannot
+    // stop it; the critic measured this attack class at 26.3s CPU for one
+    // handshake. The budget denies it after 64 verifications.
+    const clique_ders = [_][]const u8{
+        &p016.clique_a1_der, &p016.clique_a2_der, &p016.clique_a3_der, &p016.clique_a4_der,
+        &p016.clique_b1_der, &p016.clique_b2_der, &p016.clique_b3_der, &p016.clique_b4_der,
+    };
+    var presented_buf: [clique_ders.len]Parsed = undefined;
+    for (&clique_ders, 0..) |der_bytes, i| presented_buf[i] = try parse(p016Cert(der_bytes));
+    const now: i64 = @intCast(leaf.validity.not_before + 86400);
+
+    var path_buffer: [10]Parsed = undefined;
+    try std.testing.expectError(
+        error.CertificateVerificationBudgetExceeded,
+        verifyPath(&path_buffer, leaf, &presented_buf, &anchors, p016VerifyPathOptions(now)),
+    );
+
+    // The budget is the CALLER's parameter: zero permits no verification at
+    // all, so the typed denial fires before the first signature gate.
+    var zero_budget_options = p016VerifyPathOptions(now);
+    zero_budget_options.max_signature_verifications = 0;
+    try std.testing.expectError(
+        error.CertificateVerificationBudgetExceeded,
+        verifyPath(&path_buffer, leaf, &presented_buf, &anchors, zero_budget_options),
+    );
+}
+
+test "P0-16 T10/D6: typed reference identity — an IP identity matches ONLY exact same-length binary iPAddress SANs" {
+    const v4_identity: ReferenceIdentity = .{ .ip = .{ .v4 = .{ 127, 0, 0, 1 } } };
+    const v6_identity: ReferenceIdentity = .{ .ip = .{ .v6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } } };
+
+    // Exact 4-byte iPAddress SAN: accept.
+    const ip_leaf = try parse(p016Cert(&p016.ip_leaf_der));
+    try ip_leaf.verifyReferenceIdentity(v4_identity);
+
+    // Exact 16-byte iPAddress SAN: accept.
+    const ip6_leaf = try parse(p016Cert(&p016.ip6_leaf_der));
+    try ip6_leaf.verifyReferenceIdentity(v6_identity);
+
+    // Cross-family and wrong-value IP identities: reject.
+    try std.testing.expectError(error.CertificateHostMismatch, ip_leaf.verifyReferenceIdentity(v6_identity));
+    try std.testing.expectError(error.CertificateHostMismatch, ip6_leaf.verifyReferenceIdentity(v4_identity));
+    const wrong_v4: ReferenceIdentity = .{ .ip = .{ .v4 = .{ 127, 0, 0, 2 } } };
+    try std.testing.expectError(error.CertificateHostMismatch, ip_leaf.verifyReferenceIdentity(wrong_v4));
+
+    // D6: an IP literal present only as a dNSName SAN string must NOT
+    // satisfy an IP identity — the namespaces are disjoint.
+    const dns_quad = try parse(p016Cert(&p016.dns_quad_leaf_der));
+    try std.testing.expectError(error.CertificateHostMismatch, dns_quad.verifyReferenceIdentity(v4_identity));
+
+    // …and present only as the CN must NOT either (no CN fallback for IP).
+    const cn_quad = try parse(p016Cert(&p016.cn_quad_leaf_der));
+    try std.testing.expectError(error.CertificateHostMismatch, cn_quad.verifyReferenceIdentity(v4_identity));
+}
+
+test "P0-16 T10: typed reference identity — a DNS identity uses RFC 6125 dNSName SAN matching, CN fallback only when SAN absent" {
+    const good = try parse(p016Cert(&p016.good_victim_der));
+    try good.verifyReferenceIdentity(.{ .dns = "victim.example" });
+    // Case-insensitive exact match.
+    try good.verifyReferenceIdentity(.{ .dns = "VICTIM.example" });
+    try std.testing.expectError(
+        error.CertificateHostMismatch,
+        good.verifyReferenceIdentity(.{ .dns = "www.victim.example" }),
+    );
+
+    // Single-label leftmost wildcard.
+    const wildcard = try parse(p016Cert(&p016.wildcard_leaf_der));
+    try wildcard.verifyReferenceIdentity(.{ .dns = "www.example.com" });
+    try std.testing.expectError(
+        error.CertificateHostMismatch,
+        wildcard.verifyReferenceIdentity(.{ .dns = "deep.www.example.com" }),
+    );
+
+    // CN fallback applies ONLY when the SAN extension is absent.
+    const cn_quad = try parse(p016Cert(&p016.cn_quad_leaf_der));
+    try cn_quad.verifyReferenceIdentity(.{ .dns = "127.0.0.1" });
+    try std.testing.expectError(
+        error.CertificateHostMismatch,
+        cn_quad.verifyReferenceIdentity(.{ .dns = "other.example" }),
+    );
+}
