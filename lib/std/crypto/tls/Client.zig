@@ -85,14 +85,35 @@ pub const SslKeyLog = struct {
 pub const min_buffer_len = tls.max_ciphertext_record_len;
 
 pub const Options = struct {
-    /// How to perform host verification of server certificates.
-    host: union(enum) {
-        /// No host verification is performed, which prevents a trusted connection from
-        /// being established.
+    /// The TYPED reference identity of the peer. `.no_verification` performs
+    /// no host verification, which prevents a trusted connection from being
+    /// established.
+    pub const Host = union(enum) {
         no_verification,
-        /// Verify that the server certificate was issued for a given host.
-        explicit: []const u8,
-    },
+        /// Verify the server certificate was issued for this DNS name
+        /// (RFC 6125 dNSName SAN matching, CN fallback only when the SAN
+        /// extension is absent) and emit it as the SNI server_name.
+        dns: []const u8,
+        /// Verify the server certificate carries this EXACT binary iPAddress
+        /// SAN (4 or 16 bytes, no CN/dNSName/wildcard/textual fallback) and
+        /// emit NO server_name extension (RFC 6066).
+        ip: Certificate.ReferenceIdentity.Ip,
+    };
+
+    /// The platform-trust policy for `ca.bundle` (see its doc comment).
+    pub const PlatformTrust = enum {
+        never,
+        authoritative,
+    };
+
+    /// How to perform host verification of server certificates. The identity
+    /// is TYPED — DNS names and IP literals are disjoint namespaces:
+    /// a `.dns` identity is verified against dNSName SANs (RFC 6125) and its
+    /// name is emitted as the SNI server_name; an `.ip` identity is verified
+    /// ONLY against exact binary iPAddress SANs and emits NO server_name
+    /// extension (RFC 6066 — literal addresses are not permitted in
+    /// HostName).
+    host: Host,
     /// How to verify the authenticity of server certificates.
     ca: union(enum) {
         /// No ca verification is performed, which prevents a trusted connection from
@@ -108,6 +129,17 @@ pub const Options = struct {
             io: std.Io,
             lock: *std.Io.RwLock,
             bundle: *Certificate.Bundle,
+            /// The platform-trust policy layered over manual RFC 5280 path
+            /// building. `.never` (the default) — the bundle decision is
+            /// final (custom anchors, and every platform without an OS trust
+            /// facility). `.authoritative` — on macOS the SecTrust verdict
+            /// over the COMPLETE presented chain, evaluated under
+            /// SecPolicyCreateSSL for the typed identity, is additionally
+            /// authoritative: a platform denial is final and manual
+            /// cryptographic success NEVER overrides it; construction or
+            /// evaluation failure is itself denial. Ignored where no
+            /// platform facility exists.
+            platform_trust: PlatformTrust = .never,
         },
     },
     write_buffer: []u8,
@@ -164,6 +196,14 @@ pub const InitError = error{
     CertificateSignatureInvalidLength,
     CertificateSignatureNamedCurveUnsupported,
     CertificateSignatureUnsupportedBitCount,
+    CertificateNotCa,
+    CertificateKeyUsageViolation,
+    CertificatePathLenExceeded,
+    CertificateNameConstraintViolation,
+    CertificateUnsupportedCriticalExtension,
+    CertificatePurposeMismatch,
+    CertificateIssuerNotFound,
+    CertificatePlatformTrustDenied,
     TlsCertificateNotVerified,
     TlsBadSignatureScheme,
     TlsBadRsaSignatureBitCount,
@@ -185,6 +225,7 @@ pub const InitError = error{
     NotSquare,
     NonCanonical,
     WeakPublicKey,
+    OutOfMemory,
 } || std.Io.Writer.Error || std.Io.Reader.ShortError || std.Io.Cancelable;
 
 /// Initiates a TLS handshake and establishes a TLSv1.2 or TLSv1.3 session.
@@ -194,9 +235,11 @@ pub const InitError = error{
 /// `input` is asserted to have buffer capacity at least `min_buffer_len`.
 pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client {
     assert(input.buffer.len >= min_buffer_len);
+    // The SNI server_name is emitted ONLY for a DNS identity, byte-identical
+    // to the verified name (RFC 6066 — an IP identity sends NO server_name).
     const host = switch (options.host) {
-        .no_verification => "",
-        .explicit => |host| host,
+        .no_verification, .ip => "",
+        .dns => |host| host,
     };
     const host_len: u16 = @intCast(host.len);
 
@@ -252,8 +295,8 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
         .{0x00} ++ // name_type
         int(u16, host_len);
     const server_name_extension_len = switch (options.host) {
-        .no_verification => 0,
-        .explicit => server_name_extension.len + host_len,
+        .no_verification, .ip => 0,
+        .dns => server_name_extension.len + host_len,
     };
 
     const extensions_header =
@@ -278,8 +321,8 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
         int(u16, @intCast(out_handshake.len - server_name_extension.len + server_name_extension_len)) ++
         out_handshake;
     const cleartext_header = switch (options.host) {
-        .no_verification => cleartext_header_buf[0 .. cleartext_header_buf.len - server_name_extension.len],
-        .explicit => &cleartext_header_buf,
+        .no_verification, .ip => cleartext_header_buf[0 .. cleartext_header_buf.len - server_name_extension.len],
+        .dns => &cleartext_header_buf,
     };
 
     {
@@ -291,17 +334,11 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
     var tls_version: tls.ProtocolVersion = undefined;
     var chain: Certificate.Chain = if (Certificate.Chain != void) .empty;
     defer if (Certificate.Chain != void) chain.deinit();
-    // These are used for two purposes:
-    // * Detect whether a certificate is the first one presented, in which case
-    //   we need to verify the host name.
-    var cert_index: usize = 0;
-    // * Flip back and forth between the two cleartext buffers in order to keep
-    //   the previous certificate in memory so that it can be verified by the
-    //   next one.
+    // Flip back and forth between the two cleartext buffers in order to keep
+    // decrypted fragments contiguous across record boundaries.
     var cert_buf_index: usize = 0;
     var write_seq: u64 = 0;
     var read_seq: u64 = 0;
-    var prev_cert: Certificate.Parsed = undefined;
     const CipherState = enum {
         /// No cipher is in use
         cleartext,
@@ -622,67 +659,111 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                         const certs_size = hsd.decode(u24);
                         const certs = try hsd.sub(certs_size);
 
-                        var certs_decoder = certs;
-                        while (!certs_decoder.eof()) {
-                            try certs_decoder.ensure(3);
-                            const cert_size = certs_decoder.decode(u24);
-                            const certd = try certs_decoder.sub(cert_size);
+                        // Collect the ENTIRE presented flight before any
+                        // decision. Verification is PATH-BASED (RFC 5280):
+                        // the chain is authorized only when the path builder
+                        // constructs one fully policy-valid path from the
+                        // peer leaf to a trust anchor — never by adjacent
+                        // signature edges.
+                        var presented_buf: [max_presented_certs]Certificate.Parsed = undefined;
+                        var presented_len: usize = 0;
+                        {
+                            var certs_decoder = certs;
+                            while (!certs_decoder.eof()) {
+                                try certs_decoder.ensure(3);
+                                const cert_size = certs_decoder.decode(u24);
+                                const certd = try certs_decoder.sub(cert_size);
 
-                            if (tls_version == .tls_1_3) {
-                                try certs_decoder.ensure(2);
-                                const total_ext_size = certs_decoder.decode(u16);
-                                const all_extd = try certs_decoder.sub(total_ext_size);
-                                _ = all_extd;
-                            }
-
-                            const subject_cert: Certificate = .{
-                                .buffer = certd.buf,
-                                .index = @intCast(certd.idx),
-                            };
-                            const subject = try subject_cert.parse();
-                            if (cert_index == 0) {
-                                // Verify the host on the first certificate.
-                                switch (options.host) {
-                                    .no_verification => {},
-                                    .explicit => try subject.verifyHostName(host),
+                                if (tls_version == .tls_1_3) {
+                                    try certs_decoder.ensure(2);
+                                    const total_ext_size = certs_decoder.decode(u16);
+                                    const all_extd = try certs_decoder.sub(total_ext_size);
+                                    _ = all_extd;
                                 }
 
-                                // Keep track of the public key for the
-                                // certificate_verify message later.
-                                try main_cert_pub_key.init(subject.pub_key_algo, subject.pubKey());
-                            } else {
-                                try prev_cert.verify(subject, now_sec);
+                                if (presented_len == presented_buf.len) return error.TlsCertificateNotVerified;
+                                const subject_cert: Certificate = .{
+                                    .buffer = certd.buf,
+                                    .index = @intCast(certd.idx),
+                                };
+                                presented_buf[presented_len] = try subject_cert.parse();
+                                presented_len += 1;
                             }
+                        }
+                        if (presented_len == 0) return error.TlsCertificateNotVerified;
+                        const presented = presented_buf[0..presented_len];
+                        const leaf = presented[0];
 
-                            switch (options.ca) {
-                                .no_verification => {
-                                    handshake_state = .trust_chain_established;
-                                    break :cert;
-                                },
-                                .self_signed => {
-                                    try subject.verify(subject, now_sec);
-                                    handshake_state = .trust_chain_established;
-                                    break :cert;
-                                },
-                                .bundle => |ca| if (verify: {
-                                    try ca.lock.lockShared(ca.io);
-                                    defer ca.lock.unlockShared(ca.io);
-                                    break :verify ca.bundle.verify(subject, now_sec);
-                                }) {
-                                    handshake_state = .trust_chain_established;
-                                    break :cert;
-                                } else |err| switch (err) {
-                                    error.CertificateIssuerNotFound => {},
-                                    else => |e| return e,
-                                },
-                            }
-
-                            prev_cert = subject;
-                            cert_index += 1;
+                        // The TYPED reference identity check on the leaf:
+                        // DNS names match dNSName SANs (RFC 6125), IP
+                        // literals match ONLY exact binary iPAddress SANs —
+                        // the namespaces are disjoint.
+                        switch (options.host) {
+                            .no_verification => {},
+                            .dns => |name| try leaf.verifyReferenceIdentity(.{ .dns = name }),
+                            .ip => |ip| try leaf.verifyReferenceIdentity(.{ .ip = ip }),
                         }
 
+                        // Keep track of the public key for the
+                        // certificate_verify message later.
+                        try main_cert_pub_key.init(leaf.pub_key_algo, leaf.pubKey());
+
+                        switch (options.ca) {
+                            .no_verification => {},
+                            .self_signed => try leaf.verify(leaf, now_sec),
+                            .bundle => |ca| {
+                                {
+                                    try ca.lock.lockShared(ca.io);
+                                    defer ca.lock.unlockShared(ca.io);
+                                    // The ONE authorization decision for the
+                                    // flight: a policy-valid path from the
+                                    // leaf to an anchor in the bundle, or a
+                                    // typed denial. Presented intermediates
+                                    // are never anchors; every CA in the
+                                    // constructed path carries BC CA:TRUE,
+                                    // keyCertSign, and a bounded pathLen.
+                                    var path = try Certificate.verifyPath(ca.gpa, leaf, presented[1..], ca.bundle, .{
+                                        .now_sec = now_sec,
+                                        .required_eku = .server_auth,
+                                        .allowed_signature_algorithms = &allowed_signature_algorithms,
+                                    });
+                                    path.deinit(ca.gpa);
+                                }
+                                // The platform-authoritative gate (macOS
+                                // SecTrust): when requested, the platform
+                                // verdict over the COMPLETE presented chain
+                                // under SecPolicyCreateSSL is final — manual
+                                // cryptographic success NEVER overrides a
+                                // platform denial. The comptime gate keeps
+                                // the seam out of non-macOS analysis.
+                                if (comptime builtin.os.tag == .macos) {
+                                    if (ca.platform_trust == .authoritative) {
+                                        const identity: Certificate.ReferenceIdentity = switch (options.host) {
+                                            .dns => |name| .{ .dns = name },
+                                            .ip => |ip| .{ .ip = ip },
+                                            // An unverifiable identity under a
+                                            // platform-authoritative policy is a
+                                            // nonsense combination — fail closed.
+                                            .no_verification => return error.CertificatePlatformTrustDenied,
+                                        };
+                                        var presented_certs_buf: [max_presented_certs]Certificate = undefined;
+                                        for (presented, 0..) |presented_cert, presented_cert_index| {
+                                            presented_certs_buf[presented_cert_index] = presented_cert.certificate;
+                                        }
+                                        try Certificate.Bundle.evaluatePlatformTrust(
+                                            presented_certs_buf[0..presented.len],
+                                            identity,
+                                        );
+                                    }
+                                }
+                            },
+                        }
+
+                        handshake_state = .trust_chain_established;
+                        cert_buf_index += 1;
+
                         if (Certificate.Chain != void) {
-                            certs_decoder = certs;
+                            var certs_decoder = certs;
                             while (!certs_decoder.eof()) {
                                 try certs_decoder.ensure(3);
                                 const cert_size = certs_decoder.decode(u24);
@@ -698,8 +779,6 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                                 }
                             }
                         }
-
-                        cert_buf_index += 1;
                     },
                     .server_key_exchange => {
                         if (tls_version != .tls_1_2) return error.TlsUnexpectedMessage;
@@ -1674,6 +1753,25 @@ else
         .AES_256_GCM_SHA384,
         .ECDHE_RSA_WITH_AES_256_GCM_SHA384,
     });
+
+/// The bound on the peer's presented certificate flight. A longer flight is
+/// denial (`TlsCertificateNotVerified`) — it can never be a valid WebPKI
+/// path and bounding it keeps the path builder's search space finite.
+const max_presented_certs = 16;
+
+/// The certificate signature-algorithm policy of THIS client: modern
+/// algorithms only — md5/sha1-class and unrecognized algorithms fail closed.
+/// Passed to the generic path builder as a parameter; the builder carries no
+/// policy of its own.
+const allowed_signature_algorithms = [_]Certificate.Algorithm{
+    .sha256WithRSAEncryption,
+    .sha384WithRSAEncryption,
+    .sha512WithRSAEncryption,
+    .ecdsa_with_SHA256,
+    .ecdsa_with_SHA384,
+    .ecdsa_with_SHA512,
+    .curveEd25519,
+};
 
 // ---------------------------------------------------------------------------
 // P0-16 TLS path & reference-identity remediation — RED-FIRST corpus.

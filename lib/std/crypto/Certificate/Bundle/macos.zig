@@ -6,6 +6,7 @@ const fs = std.fs;
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
 const Bundle = @import("../Bundle.zig");
+const Certificate = std.crypto.Certificate;
 
 pub const RescanMacError = Allocator.Error || Io.File.OpenError || Io.File.Reader.Error || Io.File.SeekError || Bundle.ParseCertError || error{EndOfStream};
 
@@ -130,6 +131,191 @@ const X509CertHeader = extern struct {
 };
 
 // ---------------------------------------------------------------------------
+// The AUTHORITATIVE platform-trust seam (SecTrust / SecPolicyCreateSSL).
+//
+// `rescanMac` above treats keychain PRESENCE as trust-anchor membership —
+// it never consults the platform's trust POLICY (Never Trust settings, the
+// user/admin/system/managed trust domains, TLS-only trust overrides). This
+// seam is the authoritative counterpart: a SecTrust built from the COMPLETE
+// presented peer chain and evaluated under SecPolicyCreateSSL for the TYPED
+// reference identity. The platform verdict is final:
+//
+//   * a platform denial is NEVER overridden by manual cryptographic success;
+//   * failure to CONSTRUCT any object (framework unavailable, a certificate
+//     the platform cannot parse, policy/trust creation failure) is itself a
+//     denial — never a silent accept, never a fallback to keychain presence;
+//   * an empty presented chain is denial.
+//
+// The Security and CoreFoundation frameworks are loaded AT RUNTIME
+// (dlopen/dlsym, once per process) so consumers of this library take no
+// link-time framework dependency; a platform without the facility evaluates
+// to denial, and callers only consult this seam when a platform-authoritative
+// policy is requested on macOS.
+// ---------------------------------------------------------------------------
+
+pub const EvaluatePlatformTrustError = error{CertificatePlatformTrustDenied};
+
+const CfIndex = isize;
+const OsStatus = i32;
+const CfRef = ?*anyopaque;
+
+const PlatformTrustApi = struct {
+    // CoreFoundation
+    CFDataCreate: *const fn (allocator: CfRef, bytes: [*]const u8, length: CfIndex) callconv(.c) CfRef,
+    CFStringCreateWithCString: *const fn (allocator: CfRef, c_str: [*:0]const u8, encoding: u32) callconv(.c) CfRef,
+    CFArrayCreate: *const fn (allocator: CfRef, values: [*]const CfRef, count: CfIndex, callbacks: *const anyopaque) callconv(.c) CfRef,
+    CFRelease: *const fn (cf: CfRef) callconv(.c) void,
+    kCFTypeArrayCallBacks: *const anyopaque,
+    // Security
+    SecCertificateCreateWithData: *const fn (allocator: CfRef, data: CfRef) callconv(.c) CfRef,
+    SecPolicyCreateSSL: *const fn (server: bool, hostname: CfRef) callconv(.c) CfRef,
+    SecTrustCreateWithCertificates: *const fn (certificates: CfRef, policies: CfRef, trust: *CfRef) callconv(.c) OsStatus,
+    SecTrustEvaluateWithError: *const fn (trust: CfRef, cf_error: ?*CfRef) callconv(.c) bool,
+};
+
+const kCFStringEncodingUTF8: u32 = 0x08000100;
+
+var platform_trust_mutex: std.atomic.Mutex = .unlocked;
+var platform_trust_loaded: bool = false;
+var platform_trust_api: ?PlatformTrustApi = null;
+
+/// The lazily-loaded Security/CoreFoundation entry points, or null when the
+/// platform facility is unavailable (non-macOS, or the frameworks could not
+/// be loaded — both evaluate to denial).
+fn platformTrustApi() ?*const PlatformTrustApi {
+    if (builtin.os.tag != .macos) return null;
+    while (!platform_trust_mutex.tryLock()) std.atomic.spinLoopHint();
+    defer platform_trust_mutex.unlock();
+    if (!platform_trust_loaded) {
+        platform_trust_api = loadPlatformTrustApi();
+        platform_trust_loaded = true;
+    }
+    return if (platform_trust_api) |*api| api else null;
+}
+
+fn loadPlatformTrustApi() ?PlatformTrustApi {
+    var cf = std.DynLib.open("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation") catch return null;
+    var security = std.DynLib.open("/System/Library/Frameworks/Security.framework/Security") catch return null;
+    // The handles stay open for the process lifetime (the API table below
+    // borrows their symbols).
+    return .{
+        .CFDataCreate = cf.lookup(@TypeOf(@as(PlatformTrustApi, undefined).CFDataCreate), "CFDataCreate") orelse return null,
+        .CFStringCreateWithCString = cf.lookup(@TypeOf(@as(PlatformTrustApi, undefined).CFStringCreateWithCString), "CFStringCreateWithCString") orelse return null,
+        .CFArrayCreate = cf.lookup(@TypeOf(@as(PlatformTrustApi, undefined).CFArrayCreate), "CFArrayCreate") orelse return null,
+        .CFRelease = cf.lookup(@TypeOf(@as(PlatformTrustApi, undefined).CFRelease), "CFRelease") orelse return null,
+        .kCFTypeArrayCallBacks = cf.lookup(*const anyopaque, "kCFTypeArrayCallBacks") orelse return null,
+        .SecCertificateCreateWithData = security.lookup(@TypeOf(@as(PlatformTrustApi, undefined).SecCertificateCreateWithData), "SecCertificateCreateWithData") orelse return null,
+        .SecPolicyCreateSSL = security.lookup(@TypeOf(@as(PlatformTrustApi, undefined).SecPolicyCreateSSL), "SecPolicyCreateSSL") orelse return null,
+        .SecTrustCreateWithCertificates = security.lookup(@TypeOf(@as(PlatformTrustApi, undefined).SecTrustCreateWithCertificates), "SecTrustCreateWithCertificates") orelse return null,
+        .SecTrustEvaluateWithError = security.lookup(@TypeOf(@as(PlatformTrustApi, undefined).SecTrustEvaluateWithError), "SecTrustEvaluateWithError") orelse return null,
+    };
+}
+
+/// Evaluate the COMPLETE presented peer chain (`presented[0]` is the leaf)
+/// against the platform's trust policy for the typed reference `identity`.
+/// The platform verdict is authoritative: success is returned only when
+/// SecTrust itself accepts the chain under SecPolicyCreateSSL; every other
+/// outcome — platform denial, an empty chain, an unavailable framework, or a
+/// construction/evaluation failure — is `error.CertificatePlatformTrustDenied`.
+pub fn evaluatePlatformTrust(
+    presented: []const Certificate,
+    identity: Certificate.ReferenceIdentity,
+) EvaluatePlatformTrustError!void {
+    // Off-macOS there is no platform facility — evaluation is denial (the
+    // bundle path builder is the policy there), and the comptime gate keeps
+    // the Darwin-only machinery out of cross-target analysis entirely.
+    if (comptime builtin.os.tag != .macos) return error.CertificatePlatformTrustDenied;
+
+    const api = platformTrustApi() orelse return error.CertificatePlatformTrustDenied;
+    if (presented.len == 0) return error.CertificatePlatformTrustDenied;
+
+    // The SecCertificate objects for the whole presented flight. Any
+    // construction failure along the way is denial.
+    var cert_refs_buf: [max_platform_chain_len]CfRef = undefined;
+    if (presented.len > cert_refs_buf.len) return error.CertificatePlatformTrustDenied;
+    const cert_refs = cert_refs_buf[0..presented.len];
+    var constructed: usize = 0;
+    defer for (cert_refs[0..constructed]) |ref| api.CFRelease(ref);
+    for (presented, 0..) |cert, i| {
+        const der_bytes = certDerBytes(cert) orelse return error.CertificatePlatformTrustDenied;
+        const cf_data = api.CFDataCreate(null, der_bytes.ptr, @intCast(der_bytes.len)) orelse
+            return error.CertificatePlatformTrustDenied;
+        defer api.CFRelease(cf_data);
+        cert_refs[i] = api.SecCertificateCreateWithData(null, cf_data) orelse
+            return error.CertificatePlatformTrustDenied;
+        constructed += 1;
+    }
+
+    const cf_chain = api.CFArrayCreate(null, cert_refs.ptr, @intCast(cert_refs.len), api.kCFTypeArrayCallBacks) orelse
+        return error.CertificatePlatformTrustDenied;
+    defer api.CFRelease(cf_chain);
+
+    // The SSL policy for the TYPED identity: a DNS name is passed through
+    // byte-identically; an IP identity is formatted as its address string so
+    // the platform evaluates it as an IP policy (no DNS hostname synthesis).
+    var hostname_buf: [64]u8 = undefined;
+    const hostname_z: [:0]const u8 = switch (identity) {
+        .dns => |name| nameZ(&hostname_buf, name) orelse return error.CertificatePlatformTrustDenied,
+        .ip => |ip| ipNameZ(&hostname_buf, ip),
+    };
+    const cf_hostname = api.CFStringCreateWithCString(null, hostname_z, kCFStringEncodingUTF8) orelse
+        return error.CertificatePlatformTrustDenied;
+    defer api.CFRelease(cf_hostname);
+
+    const policy = api.SecPolicyCreateSSL(true, cf_hostname) orelse
+        return error.CertificatePlatformTrustDenied;
+    defer api.CFRelease(policy);
+
+    var trust: CfRef = null;
+    if (api.SecTrustCreateWithCertificates(cf_chain, policy, &trust) != 0)
+        return error.CertificatePlatformTrustDenied;
+    if (trust == null) return error.CertificatePlatformTrustDenied;
+    defer api.CFRelease(trust);
+
+    if (!api.SecTrustEvaluateWithError(trust, null))
+        return error.CertificatePlatformTrustDenied;
+}
+
+const max_platform_chain_len = 16;
+
+/// The full DER bytes of a certificate within its containing buffer.
+fn certDerBytes(cert: Certificate) ?[]const u8 {
+    const elem = Certificate.der.Element.parse(cert.buffer, cert.index) catch return null;
+    return cert.buffer[cert.index..elem.slice.end];
+}
+
+fn nameZ(buf: []u8, name: []const u8) ?[:0]const u8 {
+    if (name.len == 0 or name.len >= buf.len) return null;
+    if (mem.indexOfScalar(u8, name, 0) != null) return null;
+    @memcpy(buf[0..name.len], name);
+    buf[name.len] = 0;
+    return buf[0..name.len :0];
+}
+
+/// Format an IP identity as its canonical address string for
+/// SecPolicyCreateSSL: dotted-quad for v4, eight full hex groups for v6 —
+/// both are address strings the platform's SSL policy treats as IP reference
+/// identities, never as DNS names.
+fn ipNameZ(buf: []u8, ip: Certificate.ReferenceIdentity.Ip) [:0]const u8 {
+    var stream: std.Io.Writer = .fixed(buf);
+    switch (ip) {
+        .v4 => |octets| {
+            stream.print("{d}.{d}.{d}.{d}", .{ octets[0], octets[1], octets[2], octets[3] }) catch unreachable;
+        },
+        .v6 => |octets| {
+            var i: usize = 0;
+            while (i < 16) : (i += 2) {
+                if (i != 0) stream.writeByte(':') catch unreachable;
+                stream.print("{x}", .{std.mem.readInt(u16, octets[i..][0..2], .big)}) catch unreachable;
+            }
+        },
+    }
+    const written = stream.buffered();
+    buf[written.len] = 0;
+    return buf[0..written.len :0];
+}
+
+// ---------------------------------------------------------------------------
 // P0-16 TLS path remediation — macOS platform-trust seam (RED-FIRST).
 //
 // D5: `rescanMac` parses the SystemRootCertificates / System keychain X509
@@ -153,7 +339,6 @@ test "P0-16 T12/D5: macOS platform trust is evaluated through the SecTrust seam 
     if (builtin.os.tag != .macos) return error.SkipZigTest;
 
     const p016 = @import("../p016_test_fixtures.zig");
-    const Certificate = std.crypto.Certificate;
 
     const leaf: Certificate = .{ .buffer = &p016.forged_victim_der, .index = 0 };
     const attacker: Certificate = .{ .buffer = &p016.attacker_ee_der, .index = 0 };

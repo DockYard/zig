@@ -22,6 +22,19 @@ const Writer = std.Io.Writer;
 const Reader = std.Io.Reader;
 const HostName = std.Io.net.HostName;
 
+/// Type the TLS reference identity for a URL host: an IP literal verifies
+/// against binary iPAddress SANs (and emits no SNI), everything else is a
+/// DNS name.
+fn tlsHostIdentity(host_bytes: []const u8) std.crypto.tls.Client.Options.Host {
+    if (std.Io.net.IpAddress.parseIp4(host_bytes, 0)) |address|
+        return .{ .ip = .{ .v4 = address.ip4.bytes } }
+    else |_| {}
+    if (std.Io.net.IpAddress.parseIp6(host_bytes, 0)) |address|
+        return .{ .ip = .{ .v6 = address.ip6.bytes } }
+    else |_| {}
+    return .{ .dns = host_bytes };
+}
+
 pub const disable_tls = std.options.http_disable_tls;
 
 /// Used for all client allocations. Must be thread-safe.
@@ -343,7 +356,7 @@ pub const Connection = struct {
                     &tls.connection.stream_reader.interface,
                     &tls.connection.stream_writer.interface,
                     .{
-                        .host = .{ .explicit = remote_host.bytes },
+                        .host = tlsHostIdentity(remote_host.bytes),
                         .ca = .{ .bundle = .{
                             .gpa = client.allocator,
                             .io = client.io,
