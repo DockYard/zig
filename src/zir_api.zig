@@ -94,7 +94,7 @@ pub const ZirContext = struct {
     is_incremental: bool = false,
     /// Per-context scope token (hex) for the `zap_structs` source
     /// directory. Struct sources registered through
-    /// `addStructSourceImpl` are written to
+    /// `stageTrustedStructSource` are written to
     /// `<local_cache>/zap_structs/<scope>/<name>.zig`.
     ///
     /// Two compilation contexts routinely share one local cache while
@@ -939,23 +939,6 @@ pub export fn zir_compilation_add_struct(
     source_path: [*:0]const u8,
 ) callconv(.c) i32 {
     addStructImpl(ctx, mem.sliceTo(name, 0), mem.sliceTo(source_path, 0)) catch return -1;
-    return 0;
-}
-
-/// Register a Zap struct from an in-memory source buffer instead of a file path.
-/// The source is written to a file in the compilation's cache directory,
-/// then registered as a dependency of the root.
-/// `name` is the import name (null-terminated C string).
-/// `source_ptr`/`source_len` is the Zig source code.
-/// Returns 0 on success, -1 on error.
-pub export fn zir_compilation_add_struct_source(
-    ctx: ?*ZirContext,
-    name: [*:0]const u8,
-    source_ptr: [*]const u8,
-    source_len: u32,
-) callconv(.c) i32 {
-    const c = ctx orelse return -1;
-    addStructSourceImpl(c, mem.sliceTo(name, 0), source_ptr[0..source_len]) catch return -1;
     return 0;
 }
 
@@ -2621,7 +2604,16 @@ fn addStructImpl(ctx: *ZirContext, name: []const u8, source_path: []const u8) !v
     }
 }
 
-fn addStructSourceImpl(ctx: *ZirContext, name: []const u8, source: []const u8) !void {
+/// Test-only helper: stage a trusted source buffer to the canonical
+/// `<local_cache>/zap_structs/<scope>/<name>.zig` location, then register
+/// it through the path-based `addStructImpl` — the sole registration
+/// entry. There is deliberately NO production entry point that accepts an
+/// in-memory source buffer: every byte sequence that reaches the Zig
+/// parser must come from a driver-validated on-disk file, so that no
+/// caller-controlled buffer is ever handed compiler authority through
+/// this API. Synthetic modules are injected as typed ZIR via
+/// `zir_builder_inject_struct` instead.
+fn stageTrustedStructSource(ctx: *ZirContext, name: []const u8, source: []const u8) !void {
     const ar = ctx.arena();
 
     // Build a path within the local cache directory for the source file.
@@ -2638,19 +2630,19 @@ fn addStructSourceImpl(ctx: *ZirContext, name: []const u8, source: []const u8) !
     const io = ctx.io();
     const cwd = Dir.cwd();
     cwd.createDirPath(io, sub_dir) catch |err| {
-        logErr("addStructSource: createDirPath failed: {s}", .{@errorName(err)});
+        logErr("stageTrustedStructSource: createDirPath failed: {s}", .{@errorName(err)});
         return error.OutOfMemory;
     };
 
     // Write the source to disk.
     {
         var file = cwd.createFile(io, full_path, .{}) catch |err| {
-            logErr("addStructSource: createFile failed: {s}", .{@errorName(err)});
+            logErr("stageTrustedStructSource: createFile failed: {s}", .{@errorName(err)});
             return error.OutOfMemory;
         };
         defer file.close(io);
         file.writeStreamingAll(io, source) catch |err| {
-            logErr("addStructSource: writeStreaming failed: {s}", .{@errorName(err)});
+            logErr("stageTrustedStructSource: writeStreaming failed: {s}", .{@errorName(err)});
             return error.OutOfMemory;
         };
     }
@@ -3118,7 +3110,7 @@ fn createImpl(
     // Struct-level imports are unaffected by the stub's directory: each
     // Zap struct module builds its own `Compilation.Path` independently
     // in `addStructImpl` (from the struct's own source dirname, or
-    // `dirs.local_cache.path` in `addStructSourceImpl`) and structs are
+    // `dirs.local_cache.path` in `stageTrustedStructSource`) and structs are
     // wired through `root_mod.deps`, never via filesystem-relative
     // `@import` against the root stub. The on-disk stub exists only for
     // the root `File`'s identity/digest and `openInfo` readback; its ZIR
@@ -3343,11 +3335,10 @@ fn addZirImpl(ctx: *ZirContext, name: []const u8, data: *const ZirData) !void {
 /// Inject finalized ZIR into a NAMED struct (not root).
 ///
 /// If the struct has already been registered via
-/// `addStructImpl`/`addStructSourceImpl` (the production Zap driver always
-/// does this — it discovers every struct from `program.functions` /
-/// `program.type_defs` and calls `zir_compilation_add_struct_source`
-/// before `zir_builder_inject_struct`), this attaches the ZIR to the
-/// existing struct module.
+/// `addStructImpl`/`stageTrustedStructSource` (the production Zap driver
+/// registers trusted on-disk sources through the path-based
+/// `zir_compilation_add_struct` before `zir_builder_inject_struct`), this
+/// attaches the ZIR to the existing struct module.
 ///
 /// If the struct is NOT yet present in `root_mod.deps`, this primitive is
 /// now self-completing: it registers the struct into the module /
@@ -3363,7 +3354,7 @@ fn addZirImpl(ctx: *ZirContext, name: []const u8, data: *const ZirData) !void {
 /// .status = .never_loaded`; the stub-source / tree / ZIR are filled in
 /// below), so reusing it with the canonical synthetic pure-stub path
 /// (`<local_cache>/zap_structs/<scope>/<name>.zig`, the same per-context
-/// convention `addStructSourceImpl` uses) is exactly correct for a struct that exists
+/// convention `stageTrustedStructSource` uses) is exactly correct for a struct that exists
 /// only as injected ZIR. This generalizes to N-struct `anytype` chains:
 /// each injected struct self-registers on first injection.
 fn addZirToStructImpl(ctx: *ZirContext, name: []const u8, data: *const ZirData) !void {
@@ -3668,6 +3659,224 @@ pub export fn zir_builder_end_named_struct_decl(
     const b = getBuilder(handle) orelse return -1;
     b.endNamedStructDecl() catch return -1;
     return 0;
+}
+
+/// Decode the C-ABI calling-convention contract: 0 selects the default
+/// (identical to the non-Ex entry points); any other value is
+/// `@intFromEnum(std.builtin.CallingConvention) + 1`. Only the C calling
+/// convention is currently supported — it is the only convention the
+/// typed declaration consumers (callconv(.c) adapters) require.
+fn callconvFromAbi(value: u32) error{UnsupportedCallingConvention}!?std.builtin.CallingConvention {
+    if (value == 0) return null;
+    const c_tag: u32 = @intFromEnum(std.meta.activeTag(std.builtin.CallingConvention.c));
+    if (value - 1 == c_tag) return std.builtin.CallingConvention.c;
+    return error.UnsupportedCallingConvention;
+}
+
+/// Begin a streaming named union decl `pub const <name> = union(enum) { … };`.
+/// Variant payloads are added via `zir_builder_union_decl_field_static`
+/// (primitive Ref) or the `zir_builder_begin_union_decl_field_body` /
+/// `zir_builder_end_union_decl_field_body` pair (compound type body);
+/// finish with `zir_builder_end_union_decl`. Variant names are
+/// length-delimited byte strings stored in the ZIR string table — they
+/// are DATA, never re-lexed as source. Returns 0 on success, -1 on error.
+pub export fn zir_builder_begin_union_decl(
+    handle: ?*ZirBuilderHandle,
+    name_ptr: [*]const u8,
+    name_len: u32,
+) callconv(.c) i32 {
+    const b = getBuilder(handle) orelse return -1;
+    b.beginUnionDecl(name_ptr[0..name_len]) catch return -1;
+    return 0;
+}
+
+/// Add a primitive-payload variant (a static type Ref) to the open union
+/// decl. Returns 0 on success, -1 on error.
+pub export fn zir_builder_union_decl_field_static(
+    handle: ?*ZirBuilderHandle,
+    name_ptr: [*]const u8,
+    name_len: u32,
+    type_ref: u32,
+) callconv(.c) i32 {
+    const b = getBuilder(handle) orelse return -1;
+    b.unionDeclFieldStatic(name_ptr[0..name_len], @enumFromInt(type_ref)) catch return -1;
+    return 0;
+}
+
+/// Begin recording one compound variant's payload type body for the open
+/// union decl. Subsequent `zir_builder_emit_*` calls capture into this
+/// variant's type body. Finish with
+/// `zir_builder_end_union_decl_field_body`. Returns 0 on success, -1 on
+/// error.
+pub export fn zir_builder_begin_union_decl_field_body(
+    handle: ?*ZirBuilderHandle,
+    name_ptr: [*]const u8,
+    name_len: u32,
+) callconv(.c) i32 {
+    const b = getBuilder(handle) orelse return -1;
+    _ = b.beginUnionDeclFieldBody(name_ptr[0..name_len]) catch return -1;
+    return 0;
+}
+
+/// Finish recording a compound union variant's payload type body.
+/// `final_ref` is the Ref the body produces (the resolved payload type).
+/// Returns 0 on success, -1 on error.
+pub export fn zir_builder_end_union_decl_field_body(
+    handle: ?*ZirBuilderHandle,
+    final_ref: u32,
+) callconv(.c) i32 {
+    const b = getBuilder(handle) orelse return -1;
+    const body = b.active_body orelse return -1;
+    b.endUnionDeclFieldBody(body, @enumFromInt(final_ref)) catch return -1;
+    return 0;
+}
+
+/// Emit the accumulated union decl and register it in the current scope.
+/// Returns 0 on success, -1 on error.
+pub export fn zir_builder_end_union_decl(
+    handle: ?*ZirBuilderHandle,
+) callconv(.c) i32 {
+    const b = getBuilder(handle) orelse return -1;
+    b.endUnionDecl() catch return -1;
+    return 0;
+}
+
+/// Begin a streaming named enum decl `pub const <name> = enum { … };`.
+/// Enumerands are added via `zir_builder_enum_decl_field`; finish with
+/// `zir_builder_end_enum_decl`. Names are length-delimited byte strings
+/// stored in the ZIR string table — DATA, never re-lexed. Returns 0 on
+/// success, -1 on error.
+pub export fn zir_builder_begin_enum_decl(
+    handle: ?*ZirBuilderHandle,
+    name_ptr: [*]const u8,
+    name_len: u32,
+) callconv(.c) i32 {
+    const b = getBuilder(handle) orelse return -1;
+    b.beginEnumDecl(name_ptr[0..name_len]) catch return -1;
+    return 0;
+}
+
+/// Add one enumerand to the open enum decl. Returns 0 on success, -1 on
+/// error.
+pub export fn zir_builder_enum_decl_field(
+    handle: ?*ZirBuilderHandle,
+    name_ptr: [*]const u8,
+    name_len: u32,
+) callconv(.c) i32 {
+    const b = getBuilder(handle) orelse return -1;
+    b.enumDeclField(name_ptr[0..name_len]) catch return -1;
+    return 0;
+}
+
+/// Emit the accumulated enum decl and register it in the current scope.
+/// Returns 0 on success, -1 on error.
+pub export fn zir_builder_end_enum_decl(
+    handle: ?*ZirBuilderHandle,
+) callconv(.c) i32 {
+    const b = getBuilder(handle) orelse return -1;
+    b.endEnumDecl() catch return -1;
+    return 0;
+}
+
+/// Begin recording the body of a container-level comptime block
+/// `comptime { … };`. Subsequent `zir_builder_emit_*` calls capture into
+/// the block body; finish with `zir_builder_end_comptime_decl`. Semantics
+/// are identical to the source form: Sema analyzes the body in a comptime
+/// unit when the enclosing namespace is resolved, so a comptime-known-
+/// false assertion inside fails the compilation. Returns 0 on success,
+/// -1 on error.
+pub export fn zir_builder_begin_comptime_decl(
+    handle: ?*ZirBuilderHandle,
+) callconv(.c) i32 {
+    const b = getBuilder(handle) orelse return -1;
+    _ = b.beginComptimeDecl() catch return -1;
+    return 0;
+}
+
+/// Finish recording a container-level comptime block and register the
+/// unnamed `.@"comptime"`-kind declaration in the current scope. Returns
+/// 0 on success, -1 on error.
+pub export fn zir_builder_end_comptime_decl(
+    handle: ?*ZirBuilderHandle,
+) callconv(.c) i32 {
+    const b = getBuilder(handle) orelse return -1;
+    const body = b.active_body orelse return -1;
+    b.endComptimeDecl(body) catch return -1;
+    return 0;
+}
+
+/// Begin recording the value body of a typed constant declaration
+/// `pub const <name>: <type> = <expr>;`. Identical to
+/// `zir_builder_begin_const_decl`, but the declaration carries an explicit
+/// result-type annotation (`type_ref`), so Sema coerces the initializer
+/// to the annotated type. Finish with `zir_builder_end_const_decl`.
+/// Returns 0 on success, -1 on error.
+pub export fn zir_builder_begin_const_decl_typed(
+    handle: ?*ZirBuilderHandle,
+    name_ptr: [*]const u8,
+    name_len: u32,
+    type_ref: u32,
+) callconv(.c) i32 {
+    const b = getBuilder(handle) orelse return -1;
+    _ = b.beginConstDeclTyped(name_ptr[0..name_len], @enumFromInt(type_ref)) catch return -1;
+    return 0;
+}
+
+/// Begin a function declaration with an explicit calling convention.
+/// `callconv` is 0 for the default (identical to
+/// `zir_builder_begin_func`), else
+/// `@intFromEnum(std.builtin.CallingConvention) + 1`. Currently only the
+/// C calling convention is supported; any other value fails. Returns 0 on
+/// success, -1 on error.
+pub export fn zir_builder_begin_func_ex(
+    handle: ?*ZirBuilderHandle,
+    name_ptr: [*]const u8,
+    name_len: u32,
+    ret_type: u32,
+    cc_abi: u32,
+) callconv(.c) i32 {
+    const b = getBuilder(handle) orelse return -1;
+    const name = name_ptr[0..name_len];
+    const rt: zir_builder.ReturnType = @enumFromInt(ret_type);
+    const cc = callconvFromAbi(cc_abi) catch return -1;
+    if (cc) |convention| {
+        _ = b.beginFunctionEx(name, rt, convention) catch return -1;
+    } else {
+        _ = b.beginFunction(name, rt) catch return -1;
+    }
+    return 0;
+}
+
+/// Emit `*const fn(P0, P1, ...) callconv(cc) Ret` — a pointer to a bare
+/// function TYPE with an explicit calling convention. `callconv` follows
+/// the same contract as `zir_builder_begin_func_ex` (0 = default, else
+/// `@intFromEnum(CallingConvention) + 1`; only `.c` is supported).
+/// Returns `@intFromEnum(Ref)` of the pointer type, or `0xFFFFFFFF` on
+/// error.
+pub export fn zir_builder_emit_func_ptr_type_ex(
+    handle: ?*ZirBuilderHandle,
+    param_type_refs_ptr: [*]const u32,
+    param_type_refs_len: u32,
+    ret_type: u32,
+    cc_abi: u32,
+) callconv(.c) u32 {
+    const b = getBuilder(handle) orelse return 0xFFFFFFFF;
+    const body = b.active_body orelse return 0xFFFFFFFF;
+    const cc = callconvFromAbi(cc_abi) catch return 0xFFFFFFFF;
+    var param_refs: std.ArrayListUnmanaged(Zir.Inst.Ref) = .empty;
+    defer param_refs.deinit(b.gpa);
+    param_refs.ensureTotalCapacity(b.gpa, param_type_refs_len) catch return 0xFFFFFFFF;
+    var i: u32 = 0;
+    while (i < param_type_refs_len) : (i += 1) {
+        param_refs.appendAssumeCapacity(@enumFromInt(param_type_refs_ptr[i]));
+    }
+    const ret_ref: Zir.Inst.Ref = @enumFromInt(ret_type);
+    if (cc) |convention| {
+        const ref = body.addFuncPtrTypeEx(param_refs.items, ret_ref, convention) catch return 0xFFFFFFFF;
+        return @intFromEnum(ref);
+    }
+    const ref = body.addFuncPtrType(param_refs.items, ret_ref) catch return 0xFFFFFFFF;
+    return @intFromEnum(ref);
 }
 
 /// Begin recording the value body of a named comptime constant
@@ -5209,8 +5418,8 @@ pub export fn zir_builder_inject(
 }
 
 /// Inject finalized ZIR into a named struct (not root).
-/// The struct must have been registered first via zir_compilation_add_struct or
-/// zir_compilation_add_struct_source. The builder handle is consumed.
+/// The struct must have been registered first via zir_compilation_add_struct,
+/// or it self-registers on first injection. The builder handle is consumed.
 pub export fn zir_builder_inject_struct(
     builder_handle: ?*ZirBuilderHandle,
     compilation_handle: ?*ZirContext,
@@ -5239,27 +5448,43 @@ pub export fn zir_builder_inject_struct(
 
 /// Emit a `decl_ref` instruction that yields a reference to a named declaration.
 /// Used to get a function Ref without calling it (for use with call_ref inside branches).
+///
+/// When no declaration body is active, the instruction is emitted
+/// untracked and queued for the next `zir_builder_begin_const_decl_typed`
+/// to drain into the typed declaration's type body — this is how a
+/// type-reference (e.g. a vtable struct's `decl_val`) crosses into a typed
+/// const declaration. Any other untracked use is a caller bug: an
+/// instruction that belongs to no body cannot be referenced from one.
 pub export fn zir_builder_emit_decl_ref(
     handle: ?*ZirBuilderHandle,
     name_ptr: [*]const u8,
     name_len: u32,
 ) callconv(.c) u32 {
     const b = getBuilder(handle) orelse return 0xFFFFFFFF;
-    const body = b.active_body orelse return 0xFFFFFFFF;
     const name = name_ptr[0..name_len];
-    const ref = body.addDeclRef(name) catch return 0xFFFFFFFF;
+    if (b.active_body) |body| {
+        const ref = body.addDeclRef(name) catch return 0xFFFFFFFF;
+        return @intFromEnum(ref);
+    }
+    const ref = b.addDeclRefUntracked(name) catch return 0xFFFFFFFF;
     return @intFromEnum(ref);
 }
 
+/// Emit a `decl_val` instruction that yields the value of a named
+/// declaration. Same untracked-emission contract as
+/// `zir_builder_emit_decl_ref`.
 pub export fn zir_builder_emit_decl_val(
     handle: ?*ZirBuilderHandle,
     name_ptr: [*]const u8,
     name_len: u32,
 ) callconv(.c) u32 {
     const b = getBuilder(handle) orelse return 0xFFFFFFFF;
-    const body = b.active_body orelse return 0xFFFFFFFF;
     const name = name_ptr[0..name_len];
-    const ref = body.addDeclVal(name) catch return 0xFFFFFFFF;
+    if (b.active_body) |body| {
+        const ref = body.addDeclVal(name) catch return 0xFFFFFFFF;
+        return @intFromEnum(ref);
+    }
+    const ref = b.addDeclValUntracked(name) catch return 0xFFFFFFFF;
     return @intFromEnum(ref);
 }
 
@@ -5429,6 +5654,24 @@ pub export fn zir_builder_emit_single_const_ptr_type(
     const body = b.active_body orelse return 0xFFFFFFFF;
     const pointee_ref: Zir.Inst.Ref = @enumFromInt(pointee);
     const ref = body.addSingleConstPtrType(pointee_ref) catch return 0xFFFFFFFF;
+    return @intFromEnum(ref);
+}
+
+/// Emit `*T` / `*const T` — a single-element pointer with caller-selected
+/// mutability (`is_mutable != 0` for `*T`). Required for type-erased
+/// receiver positions such as `?*anyopaque`: `?anyopaque` is not a legal
+/// type, so the pointer layer must be explicit before applying
+/// `zir_builder_emit_optional_type`. Returns a Ref to the pointer type,
+/// or `0xFFFFFFFF` on error.
+pub export fn zir_builder_emit_single_ptr_type(
+    handle: ?*ZirBuilderHandle,
+    pointee: u32,
+    is_mutable: u32,
+) callconv(.c) u32 {
+    const b = getBuilder(handle) orelse return 0xFFFFFFFF;
+    const body = b.active_body orelse return 0xFFFFFFFF;
+    const pointee_ref: Zir.Inst.Ref = @enumFromInt(pointee);
+    const ref = body.addSinglePtrType(pointee_ref, is_mutable != 0) catch return 0xFFFFFFFF;
     return @intFromEnum(ref);
 }
 
@@ -6729,11 +6972,11 @@ test "zir_api: add_struct_source reuses existing module registration" {
     );
     defer zir_compilation_destroy(ctx);
 
-    try addStructSourceImpl(ctx, "Bool", "comptime {}\n");
+    try stageTrustedStructSource(ctx, "Bool", "comptime {}\n");
     const first_mod = ctx.root_mod.deps.get("Bool") orelse return error.MissingRoot;
     const first_file = try testStructFile(ctx, "Bool");
 
-    try addStructSourceImpl(ctx, "Bool", "comptime {}\n");
+    try stageTrustedStructSource(ctx, "Bool", "comptime {}\n");
     const second_mod = ctx.root_mod.deps.get("Bool") orelse return error.MissingRoot;
     const second_file = try testStructFile(ctx, "Bool");
 
@@ -6801,7 +7044,7 @@ test "zir_api: sibling contexts sharing a local cache keep private same-name str
     defer zir_compilation_destroy(first_ctx);
 
     const gate_on_source = "pub const runtime_concurrency_active: bool = true;\n";
-    try addStructSourceImpl(first_ctx, "zap_runtime", gate_on_source);
+    try stageTrustedStructSource(first_ctx, "zap_runtime", gate_on_source);
 
     const second_ctx = try createImpl(
         zig_lib_dir,
@@ -6822,7 +7065,7 @@ test "zir_api: sibling contexts sharing a local cache keep private same-name str
     defer zir_compilation_destroy(second_ctx);
 
     const gate_off_source = "pub const runtime_concurrency_active: bool = false;\n";
-    try addStructSourceImpl(second_ctx, "zap_runtime", gate_off_source);
+    try stageTrustedStructSource(second_ctx, "zap_runtime", gate_off_source);
 
     // The two contexts must not share a backing file path.
     const first_scoped_path = try std.fs.path.join(allocator, &.{
@@ -6893,7 +7136,7 @@ test "zir_api: incremental update consumes injected prev_zir through updateZirRe
     );
     defer zir_compilation_destroy(ctx);
 
-    try addStructSourceImpl(ctx, "zap_runtime", "pub fn noop() void {}\n");
+    try stageTrustedStructSource(ctx, "zap_runtime", "pub fn noop() void {}\n");
 
     {
         var builder = try zir_builder.Builder.init(allocator);
@@ -6987,8 +7230,8 @@ test "zir_api: selected injected update reanalyzes changed function bodies" {
     );
     defer zir_compilation_destroy(ctx);
 
-    try addStructSourceImpl(ctx, "zap_runtime", "pub fn noop() void {}\n");
-    try addStructSourceImpl(ctx, "Subject", "pub fn value() u8 { return 1; }\n");
+    try stageTrustedStructSource(ctx, "zap_runtime", "pub fn noop() void {}\n");
+    try stageTrustedStructSource(ctx, "Subject", "pub fn value() u8 { return 1; }\n");
 
     {
         var builder = try zir_builder.Builder.init(allocator);
@@ -7087,8 +7330,8 @@ test "zir_api: incremental MachO LLVM relink refreshes executable artifact" {
     );
     defer zir_compilation_destroy(ctx);
 
-    try addStructSourceImpl(ctx, "zap_runtime", "pub fn noop() void {}\n");
-    try addStructSourceImpl(ctx, "Subject", "pub fn value() i64 { return 1; }\n");
+    try stageTrustedStructSource(ctx, "zap_runtime", "pub fn noop() void {}\n");
+    try stageTrustedStructSource(ctx, "Subject", "pub fn value() i64 { return 1; }\n");
 
     {
         var builder = try zir_builder.Builder.init(allocator);
@@ -7192,8 +7435,8 @@ test "zir_api: selected update finalizes unused injected module prev_zir" {
     );
     defer zir_compilation_destroy(ctx);
 
-    try addStructSourceImpl(ctx, "zap_runtime", "pub fn noop() void {}\n");
-    try addStructSourceImpl(ctx, "UnusedStruct", "pub fn unused() void {}\n");
+    try stageTrustedStructSource(ctx, "zap_runtime", "pub fn noop() void {}\n");
+    try stageTrustedStructSource(ctx, "UnusedStruct", "pub fn unused() void {}\n");
 
     {
         var builder = try zir_builder.Builder.init(allocator);
@@ -7305,7 +7548,7 @@ test "zir_api: abort update restores prepared ZIR before update" {
     );
     defer zir_compilation_destroy(ctx);
 
-    try addStructSourceImpl(ctx, "zap_runtime", "pub fn noop() void {}\n");
+    try stageTrustedStructSource(ctx, "zap_runtime", "pub fn noop() void {}\n");
 
     {
         var builder = try zir_builder.Builder.init(allocator);
@@ -7393,7 +7636,7 @@ test "zir_api: injected executable update succeeds" {
     );
     defer zir_compilation_destroy(ctx);
 
-    try addStructSourceImpl(ctx, "zap_runtime", "pub fn noop() void {}\n");
+    try stageTrustedStructSource(ctx, "zap_runtime", "pub fn noop() void {}\n");
 
     var builder = try zir_builder.Builder.init(allocator);
     defer builder.deinit();
@@ -7468,7 +7711,7 @@ test "zir_api: function value passed as callback argument" {
     defer zir_compilation_destroy(ctx);
 
     // No runtime needed for this test.
-    try addStructSourceImpl(ctx, "zap_runtime", "pub fn noop() void {}\n");
+    try stageTrustedStructSource(ctx, "zap_runtime", "pub fn noop() void {}\n");
 
     var builder = try zir_builder.Builder.init(allocator);
     defer builder.deinit();
@@ -7564,7 +7807,7 @@ test "zir_api: cross-struct callback via anytype" {
     );
     defer zir_compilation_destroy(ctx);
 
-    try addStructSourceImpl(ctx, "zap_runtime", "pub fn noop() void {}\n");
+    try stageTrustedStructSource(ctx, "zap_runtime", "pub fn noop() void {}\n");
 
     // --- Struct "Helper": has apply(value, callback: anytype) ---
     {
@@ -7673,7 +7916,7 @@ test "zir_api: three-struct anytype chain (caller -> wrapper -> inner)" {
     );
     defer zir_compilation_destroy(ctx);
 
-    try addStructSourceImpl(ctx, "zap_runtime", "pub fn noop() void {}\n");
+    try stageTrustedStructSource(ctx, "zap_runtime", "pub fn noop() void {}\n");
 
     // --- Struct "Inner": has invoke(value: i64, callback: anytype) -> i64
     {
@@ -8049,7 +8292,11 @@ test "P0-08 typed struct: callconv fn-pointer fields plus comptime offsetOf guar
     try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_decl(module_builder, "VTable".ptr, "VTable".len));
     try std.testing.expectEqual(@as(i32, 0), zir_builder_named_struct_field_static(module_builder, "__box_header__".ptr, "__box_header__".len, @intFromEnum(Zir.Inst.Ref.u64_type)));
     try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_field_body(module_builder, "drop".ptr, "drop".len));
-    const receiver_type = zir_builder_emit_optional_type(module_builder, @intFromEnum(Zir.Inst.Ref.anyopaque_type));
+    // `?*anyopaque` — `?anyopaque` is not a legal type, so the mutable
+    // pointer layer is explicit before the optional.
+    const receiver_ptr = zir_builder_emit_single_ptr_type(module_builder, @intFromEnum(Zir.Inst.Ref.anyopaque_type), 1);
+    try std.testing.expect(receiver_ptr != 0xFFFFFFFF);
+    const receiver_type = zir_builder_emit_optional_type(module_builder, receiver_ptr);
     try std.testing.expect(receiver_type != 0xFFFFFFFF);
     const drop_params = [_]u32{receiver_type};
     const drop_type = zir_builder_emit_func_ptr_type_ex(module_builder, &drop_params, drop_params.len, @intFromEnum(Zir.Inst.Ref.void_type), p008_callconv_c);
@@ -8171,7 +8418,9 @@ test "P0-08 typed vtable instance: const decl with decl_ref slots and callconv(.
     try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_decl(module_builder, "BoxVTable".ptr, "BoxVTable".len));
     inline for (.{ "drop", "retain" }) |slot_name| {
         try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_field_body(module_builder, slot_name.ptr, slot_name.len));
-        const slot_params = [_]u32{@intFromEnum(Zir.Inst.Ref.anyopaque_type)};
+        const receiver_ptr = zir_builder_emit_single_ptr_type(module_builder, @intFromEnum(Zir.Inst.Ref.anyopaque_type), 1);
+        try std.testing.expect(receiver_ptr != 0xFFFFFFFF);
+        const slot_params = [_]u32{receiver_ptr};
         const slot_type = zir_builder_emit_func_ptr_type_ex(module_builder, &slot_params, slot_params.len, @intFromEnum(Zir.Inst.Ref.void_type), p008_callconv_c);
         try std.testing.expect(slot_type != 0xFFFFFFFF);
         try std.testing.expectEqual(@as(i32, 0), zir_builder_end_named_struct_field_body(module_builder, slot_type));
@@ -8180,7 +8429,17 @@ test "P0-08 typed vtable instance: const decl with decl_ref slots and callconv(.
 
     inline for (.{ "boxDrop", "boxRetain" }) |fn_name| {
         try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_func_ex(module_builder, fn_name.ptr, fn_name.len, @intFromEnum(Zir.Inst.Ref.void_type), p008_callconv_c));
-        try std.testing.expect(zir_builder_emit_param(module_builder, "box".ptr, "box".len, @intFromEnum(Zir.Inst.Ref.anyopaque_type)) != 0xFFFFFFFF);
+        // The param type `*anyopaque` is instruction-computed. Param type
+        // bodies must be self-contained — Nav analysis resolves them while
+        // constructing the fn type, before the runtime body is ever
+        // analyzed — so the type instruction is harvested out of the
+        // runtime body and placed in the param's own type body.
+        const box_ptr = zir_builder_emit_single_ptr_type(module_builder, @intFromEnum(Zir.Inst.Ref.anyopaque_type), 1);
+        try std.testing.expect(box_ptr != 0xFFFFFFFF);
+        const box_ptr_inst = zir_builder_pop_body_inst(module_builder);
+        try std.testing.expect(box_ptr_inst != 0xFFFFFFFF);
+        const box_type_insts = [_]u32{box_ptr_inst};
+        try std.testing.expect(zir_builder_emit_param_type_body(module_builder, "box".ptr, "box".len, &box_type_insts, box_type_insts.len, box_ptr) != 0xFFFFFFFF);
         try std.testing.expectEqual(@as(i32, 0), zir_builder_emit_ret_void(module_builder));
         try std.testing.expectEqual(@as(i32, 0), zir_builder_end_func(module_builder));
     }
@@ -8208,9 +8467,13 @@ test "P0-08 typed vtable instance: const decl with decl_ref slots and callconv(.
     try p008EmitStdAssert(main_body, has_instance);
     // Reading a slot through the instance proves Sema resolved the typed
     // const declaration's shape — field type, calling convention and all.
+    // A bare slot read is a non-void value, so it is consumed through a
+    // self-equality assertion rather than discarded (Zig rejects ignored
+    // non-void values).
     const instance = try main_body.addFieldPtrLoad(mod_ref, "box_vtable");
     const drop_slot = try main_body.addFieldPtrLoad(instance, "drop");
-    _ = try main_body.addEnsureResultUsed(drop_slot);
+    const drop_self_eq = try main_body.addBinOp(.cmp_eq, drop_slot, drop_slot);
+    try p008EmitStdAssert(main_body, drop_self_eq);
     try main_body.addRetImplicit();
     try builder.endFunction(main_body);
     const fzir = try builder.finalize();

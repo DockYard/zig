@@ -222,6 +222,37 @@ pub const Builder = struct {
     named_struct_name: ?[]const u8 = null,
     named_struct_fields: std.ArrayListUnmanaged(RootField) = .empty,
 
+    /// Accumulator for the streaming NAMED union-decl API
+    /// (`beginUnionDecl` … `endUnionDecl`). Mirrors the named-struct
+    /// accumulator: each variant carries a `RootField.Body` that is either
+    /// a `.static_ref` payload type (a primitive Ref) or a `.recorded`
+    /// multi-instruction type body captured between
+    /// `beginUnionDeclFieldBody` and `endUnionDeclFieldBody` (nominal
+    /// types reached through `decl_val`/`import`, optionals, fn-ptr types,
+    /// and any other compound payload). Only one union decl may be open at
+    /// a time. Variant names are length-delimited byte strings interned
+    /// into `string_bytes` verbatim — they are DATA, never re-lexed.
+    union_decl_name: ?[]const u8 = null,
+    union_decl_fields: std.ArrayListUnmanaged(RootField) = .empty,
+
+    /// Accumulator for the streaming NAMED enum-decl API
+    /// (`beginEnumDecl` … `endEnumDecl`). Enum fields carry no type or
+    /// value bodies, so only the names accumulate. Names are
+    /// length-delimited byte strings interned verbatim — DATA, never
+    /// re-lexed. Only one enum decl may be open at a time.
+    enum_decl_name: ?[]const u8 = null,
+    enum_decl_fields: std.ArrayListUnmanaged([]const u8) = .empty,
+
+    /// Instruction indices emitted while NO declaration body is active
+    /// (currently only `decl_val` / `decl_ref` — the type references a
+    /// caller resolves before opening a typed const declaration). A
+    /// decl-scope consumer that needs those instructions inside a body
+    /// (today: `beginConstDeclTyped`, which replays them into the
+    /// declaration's type body) drains this list. Instructions left here
+    /// at `finalize` are dead — they belong to no body and Sema never
+    /// analyzes them.
+    untracked_insts: std.ArrayListUnmanaged(u32) = .empty,
+
     /// Field information for the file's root struct_decl.
     /// When `root_fields.items.len > 0`, finalize() emits the root struct_decl
     /// with both decls and fields (small = has_decls_len | has_fields_len).
@@ -305,9 +336,23 @@ pub const Builder = struct {
             }
         }
         self.named_struct_fields.deinit(self.gpa);
+        if (self.union_decl_name) |n| self.gpa.free(n);
+        for (self.union_decl_fields.items) |field| {
+            self.gpa.free(field.name);
+            switch (field.body) {
+                .static_ref => {},
+                .recorded => |rec| self.gpa.free(rec.instructions),
+            }
+        }
+        self.union_decl_fields.deinit(self.gpa);
+        if (self.enum_decl_name) |n| self.gpa.free(n);
+        for (self.enum_decl_fields.items) |field_name| self.gpa.free(field_name);
+        self.enum_decl_fields.deinit(self.gpa);
+        self.untracked_insts.deinit(self.gpa);
         if (self.active_body) |body| {
             body.body_inst_indices.deinit(self.gpa);
             body.param_inst_indices.deinit(self.gpa);
+            body.typed_const_type_body_insts.deinit(self.gpa);
             self.gpa.destroy(body);
         }
     }
@@ -507,6 +552,18 @@ pub const Builder = struct {
         defer self.gpa.free(recorded_instructions);
         const value_body_len: u32 = @intCast(recorded_instructions.len + 1);
 
+        // Typed const declarations (`pub const <name>: <type> = <expr>`)
+        // carry a type body — the type's prefix instructions (if any)
+        // followed by a `break_inline` of the annotated type Ref
+        // targeting the same declaration placeholder.
+        var type_break_inst: u32 = 0;
+        if (body.typed_const_type_ref) |type_ref| {
+            const type_break_payload_idx: u32 = @intCast(self.extra.items.len);
+            try self.extra.append(self.gpa, @bitCast(@as(i32, std.math.maxInt(i32))));
+            try self.extra.append(self.gpa, decl_inst);
+            type_break_inst = try self.addInst(.break_inline, encodeBreak(type_ref, type_break_payload_idx));
+        }
+
         const decl_hash = self.syntheticFunctionHash(
             body,
             self.extra.items.len,
@@ -518,18 +575,34 @@ pub const Builder = struct {
 
         try appendSrcHash(&self.extra, self.gpa, decl_hash);
 
-        // flags (packed Declaration.Flags as 2 u32s): id=pub_const_simple(7)
-        // in the top 5 bits of the u64, src_line=0, src_column=0.
-        // flags_0 = 0, flags_1 = 7 << 27 = 0x38000000.
+        // flags (packed Declaration.Flags as 2 u32s): id in the top 5 bits
+        // of the u64, src_line=0, src_column=0.
+        //   pub_const_simple (7)  → flags_1 = 7 << 27 = 0x38000000
+        //   pub_const_typed  (8)  → flags_1 = 8 << 27 = 0x40000000
         try self.extra.append(self.gpa, 0);
-        try self.extra.append(self.gpa, 0x38000000);
+        try self.extra.append(self.gpa, if (body.typed_const_type_ref != null)
+            @as(u32, 0x40000000)
+        else
+            @as(u32, 0x38000000));
 
         // name: NullTerminatedString
         const name_idx = try self.internString(body.name);
         try self.extra.append(self.gpa, name_idx);
 
-        // value_body_len
-        try self.extra.append(self.gpa, value_body_len);
+        if (body.typed_const_type_ref != null) {
+            // type_body_len, then value_body_len
+            try self.extra.append(self.gpa, @intCast(body.typed_const_type_body_insts.items.len + 1));
+            try self.extra.append(self.gpa, value_body_len);
+            // type_body: prefix instructions, then the break_inline of
+            // the annotated type
+            for (body.typed_const_type_body_insts.items) |type_inst| {
+                try self.extra.append(self.gpa, type_inst);
+            }
+            try self.extra.append(self.gpa, type_break_inst);
+        } else {
+            // value_body_len
+            try self.extra.append(self.gpa, value_body_len);
+        }
 
         // value_body: recorded expression instructions, then break_inline.
         for (recorded_instructions) |inst_idx| {
@@ -548,6 +621,7 @@ pub const Builder = struct {
         self.gpa.free(body.name);
         body.body_inst_indices.deinit(self.gpa);
         body.param_inst_indices.deinit(self.gpa);
+        body.typed_const_type_body_insts.deinit(self.gpa);
         self.active_body = null;
         self.gpa.destroy(body);
     }
@@ -740,6 +814,42 @@ pub const Builder = struct {
         return finishSrcHash(&hasher);
     }
 
+    /// Content hash for a streamed union decl (`beginUnionDecl` …
+    /// `endUnionDecl`). Covers the decl name, every variant name, and the
+    /// full per-variant type bodies (static Ref or recorded instructions)
+    /// so incremental invalidation tracks any change to the union's shape
+    /// — including variant renames that leave the instruction list
+    /// untouched (names live in `extra`, not in the body instructions).
+    fn syntheticUnionDeclHash(
+        self: *const Builder,
+        name: []const u8,
+        fields: []const RootField,
+        body_lens: []const u32,
+        body_insts: []const u32,
+    ) std.zig.SrcHash {
+        var hasher = std.zig.SrcHasher.init(.{});
+        hasher.update("zap-zir-union-decl-v1");
+        hashBytes(&hasher, name);
+        hashU32(&hasher, @intCast(fields.len));
+        for (fields) |field| {
+            hashBytes(&hasher, field.name);
+            switch (field.body) {
+                .static_ref => |type_ref| {
+                    hashU8(&hasher, 0);
+                    hashRef(&hasher, type_ref);
+                },
+                .recorded => |recorded| {
+                    hashU8(&hasher, 1);
+                    hashRef(&hasher, recorded.final_ref);
+                    self.hashInstructionIndices(&hasher, recorded.instructions);
+                },
+            }
+        }
+        hashU32Slice(&hasher, body_lens);
+        self.hashInstructionIndices(&hasher, body_insts);
+        return finishSrcHash(&hasher);
+    }
+
     /// Begin building a function. Returns a FuncBody for adding body instructions.
     ///
     /// The approach: we emit the declaration instruction immediately as a placeholder,
@@ -779,9 +889,70 @@ pub const Builder = struct {
         return body;
     }
 
+    /// Begin building a function with an explicit calling convention —
+    /// `fn <name>(…) callconv(cc) Ret`. Identical recording to
+    /// `beginFunction`; `endFunction` emits a `func_fancy` instruction
+    /// (carrying the cc) instead of the plain `func` instruction. Only
+    /// the C calling convention is supported: it maps to the same
+    /// `builtin_value(calling_convention)` + `decl_literal("c")`
+    /// instruction pair AstGen emits for `callconv(.c)`, and no consumer
+    /// needs a computed cc body yet.
+    pub fn beginFunctionEx(self: *Builder, name: []const u8, ret_type: ReturnType, cc: std.builtin.CallingConvention) !*FuncBody {
+        if (std.meta.activeTag(cc) != std.meta.activeTag(std.builtin.CallingConvention.c))
+            return error.UnsupportedCallingConvention;
+        const body = try self.beginFunction(name, ret_type);
+        body.cc = cc;
+        return body;
+    }
+
+    /// Emit the `callconv(.c)` operand instructions — the exact pair
+    /// AstGen produces for an explicit `.c` callconv expression with the
+    /// `CallingConvention` result type:
+    ///   `%ty  = extended(builtin_value(calling_convention))`
+    ///   `%cc  = decl_literal(%ty, "c")`
+    /// Returns the instruction index of the `decl_literal`; the caller
+    /// places both instructions into the body that contains the
+    /// `func_fancy` referencing them (they must precede it).
+    fn emitCallingConventionC(self: *Builder) !u32 {
+        const cc_type_inst = try self.addInst(.extended, encodeExtended(
+            @intFromEnum(Zir.Inst.Extended.builtin_value),
+            @intFromEnum(Zir.Inst.BuiltinValue.calling_convention),
+            0, // src_node (synthetic)
+        ));
+        const name_idx = try self.internString("c");
+        const payload_idx: u32 = @intCast(self.extra.items.len);
+        try self.extra.append(self.gpa, @intFromEnum(instRef(cc_type_inst)));
+        try self.extra.append(self.gpa, name_idx);
+        return self.addInst(.decl_literal, encodePlNode(.zero, payload_idx));
+    }
+
+    /// Emit a `decl_val` instruction while NO declaration body is active
+    /// and record it in `untracked_insts` for the next decl-scope consumer
+    /// (`beginConstDeclTyped`) to drain into a body. Referencing an
+    /// instruction that belongs to no body from inside a body crashes
+    /// Sema's `resolveInst`, so untracked emission is only meaningful for
+    /// instructions a consumer will replay — arbitrary fire-and-forget
+    /// emission here is a caller bug.
+    pub fn addDeclValUntracked(self: *Builder, name: []const u8) !Zir.Inst.Ref {
+        const start = try self.internString(name);
+        const idx = try self.addInst(.decl_val, encodeStrTok(start, .zero));
+        try self.untracked_insts.append(self.gpa, idx);
+        return instRef(idx);
+    }
+
+    /// `decl_ref` (address-of) analogue of `addDeclValUntracked`.
+    pub fn addDeclRefUntracked(self: *Builder, name: []const u8) !Zir.Inst.Ref {
+        const start = try self.internString(name);
+        const idx = try self.addInst(.decl_ref, encodeStrTok(start, .zero));
+        try self.untracked_insts.append(self.gpa, idx);
+        return instRef(idx);
+    }
+
     /// End building a function. Emits func, break_inline, and all extra payloads.
     pub fn endFunction(self: *Builder, body: *FuncBody) !void {
         std.debug.assert(self.active_body == body);
+
+        if (body.cc != null) return self.endFunctionFancy(body);
 
         const decl_inst = body.decl_inst;
 
@@ -1028,6 +1199,162 @@ pub const Builder = struct {
         self.data.items[decl_inst] = encodeDeclaration(0, decl_payload_idx);
 
         // Track this declaration for the root struct_decl
+        try self.decl_indices.append(self.gpa, decl_inst);
+
+        // Clean up
+        body.body_inst_indices.deinit(self.gpa);
+        body.param_inst_indices.deinit(self.gpa);
+        body.tuple_ret_types.deinit(self.gpa);
+        body.tuple_element_type_refs.deinit(self.gpa);
+        body.custom_ret_type_body.deinit(self.gpa);
+        self.gpa.destroy(body);
+        self.active_body = null;
+    }
+
+    /// End a function that was begun with an explicit calling convention
+    /// (`beginFunctionEx`). Emits `func_fancy` — the ZIR function
+    /// instruction with a cc slot — instead of the plain `func`
+    /// instruction. Restricted to the simple return-type forms (void or a
+    /// single Ref): the extended ret-ty body encodings (error union,
+    /// optional, imported, union, tuple, custom, decl_val) have no
+    /// callconv consumer and are rejected here rather than silently
+    /// dropped.
+    fn endFunctionFancy(self: *Builder, body: *FuncBody) !void {
+        std.debug.assert(self.active_body == body);
+        std.debug.assert(body.cc != null);
+        std.debug.assert(body.error_union_ret_type_inst == null);
+        std.debug.assert(body.optional_ret_type_inst == null);
+        std.debug.assert(body.imported_ret_type_inst == null);
+        std.debug.assert(body.union_ret_type_inst == null);
+        std.debug.assert(body.tuple_ret_type_inst == null);
+        std.debug.assert(body.custom_ret_type_result == null);
+        std.debug.assert(body.decl_val_ret_type_inst == null);
+        std.debug.assert(!body.is_generic_return);
+
+        const decl_inst = body.decl_inst;
+
+        // If no explicit return was added, emit ret_implicit
+        if (!body.has_explicit_return) {
+            const ret_inst = try self.addInst(.ret_implicit, encodeUnTok(.zero, .void_value));
+            try body.body_inst_indices.append(self.gpa, ret_inst);
+        }
+
+        const body_len: u32 = @intCast(body.body_inst_indices.items.len);
+        const has_ret_ty_ref = body.ret_type != .void;
+
+        // The `callconv(.c)` operand instructions. In AstGen's lowering
+        // of a callconv fn DECLARATION these form the func_fancy's
+        // trailing cc_body — [builtin_value(calling_convention),
+        // decl_literal("c"), break_inline(func, cc_val)] — analyzed by
+        // Sema as a self-contained generic body, never polluting the
+        // declaration's value body (whose leading instructions must be
+        // the params: `getParamBody` indexes the value body by parameter
+        // position).
+        const cc_type_inst = try self.addInst(.extended, encodeExtended(
+            @intFromEnum(Zir.Inst.Extended.builtin_value),
+            @intFromEnum(Zir.Inst.BuiltinValue.calling_convention),
+            0, // src_node (synthetic)
+        ));
+        const cc_name_idx = try self.internString("c");
+        const cc_payload_idx: u32 = @intCast(self.extra.items.len);
+        try self.extra.append(self.gpa, @intFromEnum(instRef(cc_type_inst)));
+        try self.extra.append(self.gpa, cc_name_idx);
+        const cc_val_inst = try self.addInst(.decl_literal, encodePlNode(.zero, cc_payload_idx));
+
+        // The cc body's break targets the func_fancy instruction, which
+        // follows it immediately.
+        const func_inst_predicted: u32 = @intCast(self.tags.items.len + 1);
+        const cc_break_payload_idx: u32 = @intCast(self.extra.items.len);
+        try self.extra.append(self.gpa, @bitCast(@as(i32, std.math.maxInt(i32))));
+        try self.extra.append(self.gpa, func_inst_predicted);
+        const cc_break_inst = try self.addInst(.break_inline, encodeBreak(instRef(cc_val_inst), cc_break_payload_idx));
+
+        // FuncFancy payload: param_block (Index), body_len (u32), bits (u32).
+        const func_payload_idx: u32 = @intCast(self.extra.items.len);
+        try self.extra.append(self.gpa, decl_inst); // param_block
+        try self.extra.append(self.gpa, body_len);
+        const bits: u32 = @bitCast(Zir.Inst.FuncFancy.Bits{
+            .is_var_args = false,
+            .is_inferred_error = false,
+            .is_noinline = false,
+            .has_cc_ref = false,
+            .has_cc_body = true,
+            .has_ret_ty_ref = has_ret_ty_ref,
+            .has_ret_ty_body = false,
+            .has_any_noalias = false,
+            .ret_ty_is_generic = false,
+        });
+        try self.extra.append(self.gpa, bits);
+
+        // Trailing: cc_body_len + cc_body, then the return type Ref (if
+        // non-void).
+        try self.extra.append(self.gpa, 3);
+        try self.extra.append(self.gpa, cc_type_inst);
+        try self.extra.append(self.gpa, cc_val_inst);
+        try self.extra.append(self.gpa, cc_break_inst);
+        if (has_ret_ty_ref) {
+            try self.extra.append(self.gpa, @intFromEnum(body.ret_type));
+        }
+
+        // body instruction indices
+        for (body.body_inst_indices.items) |idx| {
+            try self.extra.append(self.gpa, idx);
+        }
+
+        // SrcLocs (3 u32s, all zero for synthetic ZIR)
+        try self.extra.append(self.gpa, 0);
+        try self.extra.append(self.gpa, 0);
+        try self.extra.append(self.gpa, 0);
+
+        const function_hash = self.syntheticFunctionHash(
+            body,
+            self.extra.items.len,
+            self.tags.items.len,
+        );
+
+        // proto_hash (4 u32s) — same synthetic hash that backs the
+        // declaration, so incremental invalidation tracks cc changes.
+        try appendSrcHash(&self.extra, self.gpa, function_hash);
+
+        // Emit the func_fancy instruction.
+        const func_inst = try self.addInst(.func_fancy, encodePlNode(.zero, func_payload_idx));
+        std.debug.assert(func_inst == func_inst_predicted);
+
+        // Build Break payload in extra
+        const break_payload_idx: u32 = @intCast(self.extra.items.len);
+        try self.extra.append(self.gpa, @bitCast(@as(i32, std.math.maxInt(i32))));
+        try self.extra.append(self.gpa, decl_inst);
+
+        // Emit break_inline instruction
+        const func_ref = instRef(func_inst);
+        const break_inst = try self.addInst(.break_inline, encodeBreak(func_ref, break_payload_idx));
+
+        // Build Declaration payload in extra — identical pub_const_simple
+        // scaffolding to endFunction.
+        const decl_payload_idx: u32 = @intCast(self.extra.items.len);
+
+        try appendSrcHash(&self.extra, self.gpa, function_hash);
+
+        try self.extra.append(self.gpa, 0);
+        try self.extra.append(self.gpa, 0x38000000);
+
+        const name_idx = try self.internString(body.name);
+        try self.extra.append(self.gpa, name_idx);
+
+        // value_body: params first (getParamBody indexes the value body
+        // by parameter position), then func_fancy, break_inline. The cc
+        // instructions live in the func_fancy's trailing cc_body, not
+        // here.
+        const num_params: u32 = @intCast(body.param_inst_indices.items.len);
+        try self.extra.append(self.gpa, num_params + 2);
+
+        for (body.param_inst_indices.items) |param_idx| {
+            try self.extra.append(self.gpa, param_idx);
+        }
+        try self.extra.append(self.gpa, func_inst);
+        try self.extra.append(self.gpa, break_inst);
+
+        self.data.items[decl_inst] = encodeDeclaration(0, decl_payload_idx);
         try self.decl_indices.append(self.gpa, decl_inst);
 
         // Clean up
@@ -1731,6 +2058,375 @@ pub const Builder = struct {
         try self.decl_indices.append(self.gpa, decl_inst);
     }
 
+    /// Begin a streaming NAMED union-decl `pub const <name> = union(enum) { … };`
+    /// at the current namespace scope. Variant payload types are then added
+    /// one at a time via `unionDeclFieldStatic` (primitive Ref) or the
+    /// `beginUnionDeclFieldBody`/`endUnionDeclFieldBody` pair (a compound
+    /// type body). Finish with `endUnionDecl`.
+    ///
+    /// This is a direct exposure of ZIR's native `union_decl` extended
+    /// instruction (kind `.tagged_enum`), so the emitted type keeps the
+    /// exact nominal identity an AstGen-produced `union(enum)` would have.
+    /// Variant names are length-delimited byte strings stored in
+    /// `string_bytes` — they are DATA and are never tokenized, so bytes
+    /// that would be syntax in source text (quotes, newlines, braces)
+    /// inertly round-trip through the string table.
+    pub fn beginUnionDecl(self: *Builder, name: []const u8) !void {
+        std.debug.assert(self.union_decl_name == null);
+        std.debug.assert(self.union_decl_fields.items.len == 0);
+        self.union_decl_name = try self.gpa.dupe(u8, name);
+    }
+
+    /// Add a primitive-payload variant (a well-known static type Ref) to
+    /// the open union decl.
+    pub fn unionDeclFieldStatic(
+        self: *Builder,
+        field_name: []const u8,
+        type_ref: Zir.Inst.Ref,
+    ) !void {
+        std.debug.assert(self.union_decl_name != null);
+        const name_copy = try self.gpa.dupe(u8, field_name);
+        errdefer self.gpa.free(name_copy);
+        try self.union_decl_fields.append(self.gpa, .{
+            .name = name_copy,
+            .body = .{ .static_ref = type_ref },
+        });
+    }
+
+    /// Begin recording the payload type body of one compound variant of
+    /// the open union decl. Subsequent `zir_builder_emit_*` calls capture
+    /// into this variant's type body (identical recording machinery to
+    /// `beginNamedStructFieldBody`). Finish with `endUnionDeclFieldBody`.
+    pub fn beginUnionDeclFieldBody(self: *Builder, field_name: []const u8) !*FuncBody {
+        std.debug.assert(self.union_decl_name != null);
+        std.debug.assert(self.active_body == null);
+
+        const name_copy = try self.gpa.dupe(u8, field_name);
+        errdefer self.gpa.free(name_copy);
+
+        const body = try self.gpa.create(FuncBody);
+        errdefer self.gpa.destroy(body);
+
+        body.* = FuncBody{
+            .builder = self,
+            .body_inst_indices = .empty,
+            .param_inst_indices = .empty,
+            .name = name_copy,
+            .decl_inst = 0, // unused for a transient field-type body
+            .restore_inst = 0,
+            .has_explicit_return = true,
+            .ret_type = .void,
+        };
+
+        self.active_body = body;
+        return body;
+    }
+
+    /// Finish recording a compound union variant's payload type body.
+    /// `final_ref` is the Ref the body produces (the resolved payload
+    /// type). Mirrors `endNamedStructFieldBody`.
+    pub fn endUnionDeclFieldBody(self: *Builder, body: *FuncBody, final_ref: Zir.Inst.Ref) !void {
+        std.debug.assert(self.active_body == body);
+        std.debug.assert(self.union_decl_name != null);
+
+        const recorded_instructions = try body.body_inst_indices.toOwnedSlice(self.gpa);
+        errdefer self.gpa.free(recorded_instructions);
+
+        try self.union_decl_fields.append(self.gpa, .{
+            .name = body.name, // ownership transferred into union_decl_fields
+            .body = .{ .recorded = .{
+                .instructions = recorded_instructions,
+                .final_ref = final_ref,
+            } },
+        });
+
+        body.body_inst_indices.deinit(self.gpa);
+        body.param_inst_indices.deinit(self.gpa);
+        self.active_body = null;
+        self.gpa.destroy(body);
+    }
+
+    /// Emit the accumulated union decl `pub const <name> = union(enum) { … };`
+    /// and register it in the current scope's `decl_indices`. Per-variant
+    /// type bodies follow the same shape as `endNamedStructDecl` fields: 1
+    /// for a `.static_ref` payload (the lone `break_inline`), or
+    /// `instructions.len + 1` for a `.recorded` payload. The declaration
+    /// scaffolding (declaration placeholder + value body + pub_const_simple
+    /// payload) mirrors `endNamedStructDecl` exactly, so Sema resolves
+    /// `@import(module).<name>` to one nominal union type.
+    pub fn endUnionDecl(self: *Builder) !void {
+        std.debug.assert(self.union_decl_name != null);
+        const name = self.union_decl_name.?;
+        defer {
+            self.gpa.free(name);
+            self.union_decl_name = null;
+            for (self.union_decl_fields.items) |field| {
+                self.gpa.free(field.name);
+                switch (field.body) {
+                    .static_ref => {},
+                    .recorded => |rec| self.gpa.free(rec.instructions),
+                }
+            }
+            self.union_decl_fields.clearRetainingCapacity();
+        }
+
+        const fields = self.union_decl_fields.items;
+        const fields_len: u32 = @intCast(fields.len);
+
+        // Declaration placeholder (fixed up below), as in endNamedStructDecl.
+        const decl_inst = try self.addInst(.declaration, encodeDeclaration(0, 0));
+
+        // Per-variant payload type bodies: emit each variant's trailing
+        // break_inline now, and record the per-variant body length + the
+        // flat body-instruction list.
+        var per_field_body_lens: std.ArrayListUnmanaged(u32) = .empty;
+        defer per_field_body_lens.deinit(self.gpa);
+        var per_field_body_insts: std.ArrayListUnmanaged(u32) = .empty;
+        defer per_field_body_insts.deinit(self.gpa);
+        try per_field_body_lens.ensureTotalCapacity(self.gpa, fields_len);
+
+        for (fields) |field| {
+            const final_ref: Zir.Inst.Ref = switch (field.body) {
+                .static_ref => |r| r,
+                .recorded => |rec| rec.final_ref,
+            };
+            const brk_payload_idx: u32 = @intCast(self.extra.items.len);
+            try self.extra.append(self.gpa, @bitCast(@as(i32, std.math.maxInt(i32))));
+            try self.extra.append(self.gpa, 0); // placeholder; fixed to union_decl below
+            const brk_inst = try self.addInst(.break_inline, encodeBreak(final_ref, brk_payload_idx));
+
+            switch (field.body) {
+                .static_ref => {
+                    per_field_body_lens.appendAssumeCapacity(1);
+                    try per_field_body_insts.append(self.gpa, brk_inst);
+                },
+                .recorded => |rec| {
+                    per_field_body_lens.appendAssumeCapacity(@intCast(rec.instructions.len + 1));
+                    try per_field_body_insts.appendSlice(self.gpa, rec.instructions);
+                    try per_field_body_insts.append(self.gpa, brk_inst);
+                },
+            }
+        }
+
+        // union_decl extended instruction payload.
+        const union_payload_idx: u32 = @intCast(self.extra.items.len);
+        const fields_hash = self.syntheticUnionDeclHash(
+            name,
+            fields,
+            per_field_body_lens.items,
+            per_field_body_insts.items,
+        );
+
+        try appendSrcHash(&self.extra, self.gpa, fields_hash);
+        try self.extra.append(self.gpa, 0); // src_line
+        try self.extra.append(self.gpa, 0); // src_node
+
+        // Trailing lengths: has_fields_len only (no captures, no decls,
+        // no arg type for kind .tagged_enum).
+        try self.extra.append(self.gpa, fields_len);
+
+        // variant names — length-delimited string-table entries (DATA).
+        for (fields) |field| {
+            const name_idx = try self.internString(field.name);
+            try self.extra.append(self.gpa, name_idx);
+        }
+
+        // variant type body lengths
+        for (per_field_body_lens.items) |body_len| {
+            try self.extra.append(self.gpa, body_len);
+        }
+
+        // variant type bodies — flat concatenation. Each recorded break
+        // payload was written with block_inst = 0 above; fix every
+        // variant's terminating break to target the union_decl.
+        const union_decl_idx: u32 = @intCast(self.tags.items.len);
+        for (per_field_body_insts.items) |inst| {
+            try self.extra.append(self.gpa, inst);
+        }
+        {
+            var cursor: usize = 0;
+            for (per_field_body_lens.items) |body_len| {
+                cursor += body_len;
+                const break_inst = per_field_body_insts.items[cursor - 1];
+                const break_data = self.data.items[break_inst];
+                self.extra.items[break_data.@"break".payload_index + 1] = union_decl_idx;
+            }
+        }
+
+        const small: u16 = @bitCast(Zir.Inst.UnionDecl.Small{
+            .has_captures_len = false,
+            .has_decls_len = false,
+            .has_fields_len = true,
+            .name_strategy = .parent,
+            .kind = .tagged_enum,
+            .any_field_aligns = false,
+            .any_field_values = false,
+        });
+        _ = try self.addInst(
+            .extended,
+            encodeExtended(@intFromEnum(Zir.Inst.Extended.union_decl), small, union_payload_idx),
+        );
+
+        // Declaration value body: union_decl + break_inline.
+        const union_decl_ref = instRef(union_decl_idx);
+        const decl_break_payload_idx: u32 = @intCast(self.extra.items.len);
+        try self.extra.append(self.gpa, @bitCast(@as(i32, std.math.maxInt(i32))));
+        try self.extra.append(self.gpa, decl_inst);
+        const decl_break_inst = try self.addInst(.break_inline, encodeBreak(union_decl_ref, decl_break_payload_idx));
+
+        const decl_payload_idx: u32 = @intCast(self.extra.items.len);
+        try appendSrcHash(&self.extra, self.gpa, fields_hash);
+        try self.extra.append(self.gpa, 0);
+        try self.extra.append(self.gpa, 0x38000000); // pub_const_simple
+        const decl_name_idx = try self.internString(name);
+        try self.extra.append(self.gpa, decl_name_idx);
+        try self.extra.append(self.gpa, 2); // value_body_len
+        try self.extra.append(self.gpa, union_decl_idx);
+        try self.extra.append(self.gpa, decl_break_inst);
+
+        self.data.items[decl_inst] = encodeDeclaration(0, decl_payload_idx);
+        try self.decl_indices.append(self.gpa, decl_inst);
+    }
+
+    /// Begin a streaming NAMED enum-decl `pub const <name> = enum { … };`
+    /// at the current namespace scope. Enumerands are added one at a time
+    /// via `enumDeclField`; finish with `endEnumDecl`. Direct exposure of
+    /// ZIR's native `enum_decl` extended instruction; names are
+    /// length-delimited string-table DATA, never tokenized.
+    pub fn beginEnumDecl(self: *Builder, name: []const u8) !void {
+        std.debug.assert(self.enum_decl_name == null);
+        std.debug.assert(self.enum_decl_fields.items.len == 0);
+        self.enum_decl_name = try self.gpa.dupe(u8, name);
+    }
+
+    /// Add one enumerand to the open enum decl.
+    pub fn enumDeclField(self: *Builder, field_name: []const u8) !void {
+        std.debug.assert(self.enum_decl_name != null);
+        const name_copy = try self.gpa.dupe(u8, field_name);
+        errdefer self.gpa.free(name_copy);
+        try self.enum_decl_fields.append(self.gpa, name_copy);
+    }
+
+    /// Emit the accumulated enum decl and register it in the current
+    /// scope's `decl_indices`. Same payload shape as `addEnumTypeDecl`.
+    pub fn endEnumDecl(self: *Builder) !void {
+        std.debug.assert(self.enum_decl_name != null);
+        const name = self.enum_decl_name.?;
+        const names = self.enum_decl_fields.items;
+        defer {
+            self.gpa.free(name);
+            self.enum_decl_name = null;
+            for (names) |field_name| self.gpa.free(field_name);
+            self.enum_decl_fields.clearRetainingCapacity();
+        }
+        try self.addEnumTypeDecl(name, names);
+    }
+
+    /// Begin recording the value body of a container-level comptime block
+    /// `comptime { … };`. Subsequent `zir_builder_emit_*` calls capture
+    /// into the block's body; finish with `endComptimeDecl`.
+    ///
+    /// Semantics are identical to the text form: the declaration is
+    /// emitted with kind `.@"comptime"` (no name, no type body), so Sema
+    /// analyzes the body in a comptime unit when the enclosing namespace
+    /// is resolved — a comptime-known-false `std.debug.assert` inside
+    /// fails the compilation exactly as the source form does.
+    pub fn beginComptimeDecl(self: *Builder) !*FuncBody {
+        std.debug.assert(self.active_body == null);
+
+        const decl_inst = try self.addInst(.declaration, encodeDeclaration(0, 0));
+
+        const body = try self.gpa.create(FuncBody);
+        errdefer self.gpa.destroy(body);
+
+        body.* = FuncBody{
+            .builder = self,
+            .body_inst_indices = .empty,
+            .param_inst_indices = .empty,
+            .name = "",
+            .decl_inst = decl_inst,
+            .restore_inst = 0,
+            .has_explicit_return = true,
+            .ret_type = .void,
+            .extra_start = self.extra.items.len,
+            .string_start = self.string_bytes.items.len,
+        };
+
+        self.active_body = body;
+        return body;
+    }
+
+    /// Finish recording a container-level comptime block. Emits the
+    /// terminating `break_inline void_value` and the unnamed
+    /// `.@"comptime"`-kind declaration payload, and registers the
+    /// declaration in the current scope's `decl_indices`.
+    pub fn endComptimeDecl(self: *Builder, body: *FuncBody) !void {
+        std.debug.assert(self.active_body == body);
+
+        const decl_inst = body.decl_inst;
+
+        const break_payload_idx: u32 = @intCast(self.extra.items.len);
+        try self.extra.append(self.gpa, @bitCast(@as(i32, std.math.maxInt(i32))));
+        try self.extra.append(self.gpa, decl_inst);
+        const break_inst = try self.addInst(.break_inline, encodeBreak(.void_value, break_payload_idx));
+
+        const recorded_instructions = try body.body_inst_indices.toOwnedSlice(self.gpa);
+        defer self.gpa.free(recorded_instructions);
+        const value_body_len: u32 = @intCast(recorded_instructions.len + 1);
+
+        const decl_hash = self.syntheticFunctionHash(
+            body,
+            self.extra.items.len,
+            self.tags.items.len,
+        );
+
+        const decl_payload_idx: u32 = @intCast(self.extra.items.len);
+        try appendSrcHash(&self.extra, self.gpa, decl_hash);
+
+        // flags (packed Declaration.Flags as 2 u32s): id = .@"comptime" (3)
+        // in the top 5 bits of the u64; comptime declarations carry no
+        // name, no type body, and no special bodies.
+        try self.extra.append(self.gpa, 0);
+        try self.extra.append(self.gpa, 0x18000000);
+
+        try self.extra.append(self.gpa, value_body_len);
+        for (recorded_instructions) |inst_idx| {
+            try self.extra.append(self.gpa, inst_idx);
+        }
+        try self.extra.append(self.gpa, break_inst);
+
+        self.data.items[decl_inst] = encodeDeclaration(0, decl_payload_idx);
+        try self.decl_indices.append(self.gpa, decl_inst);
+
+        body.body_inst_indices.deinit(self.gpa);
+        body.param_inst_indices.deinit(self.gpa);
+        self.active_body = null;
+        self.gpa.destroy(body);
+    }
+
+    /// Begin recording the value body of a typed constant declaration
+    /// `pub const <name>: <type> = <expr>;` at the current namespace
+    /// scope. Identical to `beginConstDecl`, but the declaration is
+    /// emitted with the `pub_const_typed` repr: a 1-instruction type body
+    /// (`break_inline` of `type_ref`) precedes the value body, so Sema
+    /// coerces the initializer to the annotated type — the exact
+    /// semantics of the source form. Finish with `endConstDecl`.
+    pub fn beginConstDeclTyped(self: *Builder, decl_name: []const u8, type_ref: Zir.Inst.Ref) !*FuncBody {
+        const body = try self.beginConstDecl(decl_name);
+        body.typed_const_type_ref = type_ref;
+        if (type_ref.toIndex() != null) {
+            // The annotated type is instruction-computed: the caller
+            // emitted its instructions untracked (no active body)
+            // immediately before this call. Drain them into the
+            // declaration's type body, and replay them at the head of the
+            // value body so value-body references to the type resolve.
+            body.typed_const_type_body_insts = self.untracked_insts;
+            self.untracked_insts = .empty;
+            try body.body_inst_indices.appendSlice(self.gpa, body.typed_const_type_body_insts.items);
+        }
+        return body;
+    }
+
     /// Add a named struct type declaration to the struct.
     /// Emits a struct_decl extended instruction inside a declaration,
     /// making it a struct-level named type. Field types are specified
@@ -2098,6 +2794,31 @@ pub const FuncBody = struct {
     /// collect exactly the top-level instructions for a branch body, excluding
     /// internal sub-body instructions (e.g. call arg bodies).
     non_body_capture: ?*std.ArrayListUnmanaged(u32) = null,
+
+    /// When set (a const declaration begun via `beginConstDeclTyped`),
+    /// `endConstDecl` emits the `pub_const_typed` declaration repr with a
+    /// type body that resolves to this Ref, giving the initializer the
+    /// source form's explicit result-type annotation.
+    typed_const_type_ref: ?Zir.Inst.Ref = null,
+
+    /// The type body's prefix instructions for a typed const declaration
+    /// — the untracked instructions (e.g. a `decl_val` naming the type)
+    /// the caller emitted while no body was active, drained from
+    /// `Builder.untracked_insts` by `beginConstDeclTyped`. They form the
+    /// type body ahead of its terminating `break_inline`, and they are
+    /// also replayed at the head of the VALUE body (via
+    /// `body_inst_indices`) so value-body instructions that reference the
+    /// type — e.g. a `struct_init` whose result type operand is the same
+    /// `decl_val` — resolve under Sema's per-body `inst_map`.
+    typed_const_type_body_insts: std.ArrayListUnmanaged(u32) = .empty,
+
+    /// When set (a function begun via `beginFunctionEx`), `endFunction`
+    /// emits a `func_fancy` instruction carrying this calling convention
+    /// instead of the plain `func` instruction. Only `.c` is currently
+    /// supported — it maps to the static `calling_convention_c` builtin
+    /// Ref; every other convention needs a cc body, which no consumer
+    /// requires yet.
+    cc: ?std.builtin.CallingConvention = null,
 
     /// Emit an instruction into the builder and track it as a body instruction
     /// (unless body_tracking is false, in which case it may be captured via
@@ -2591,18 +3312,28 @@ pub const FuncBody = struct {
     /// the recursive-struct storage strategy to break layout cycles
     /// (`Tree { left :: ?Tree }` → field storage `?*const Tree`).
     pub fn addSingleConstPtrType(self: *FuncBody, pointee: Zir.Inst.Ref) !Zir.Inst.Ref {
+        return self.addSinglePtrType(pointee, false);
+    }
+
+    /// Emit `*T` / `*const T` — a single-element pointer with
+    /// caller-selected mutability, address-space-default, no
+    /// sentinel/alignment metadata. The mutable form is required for
+    /// type-erased receiver positions such as `?*anyopaque` (an optional
+    /// of a mutable single-item pointer); `?anyopaque` itself is not a
+    /// legal Zig type, so the pointer layer must be explicit.
+    pub fn addSinglePtrType(self: *FuncBody, pointee: Zir.Inst.Ref, is_mutable: bool) !Zir.Inst.Ref {
         // Layout of the `ptr_type` instruction's data:
         //   .ptr_type = .{ .flags = ..., .size = .One, .payload_index = N }
         // where payload at extra[N] is { elem_type, then optional
         // sentinel/align/etc. depending on flag bits }. We only need
-        // the elem_type because every flag bit is false for a plain
-        // `*const T`.
+        // the elem_type because every other flag bit is false for a plain
+        // single pointer.
         const payload_idx: u32 = @intCast(self.builder.extra.items.len);
         try self.builder.extra.append(self.builder.gpa, @intFromEnum(pointee));
         return self.emitBodyInst(.ptr_type, .{ .ptr_type = .{
             .flags = .{
                 .is_allowzero = false,
-                .is_mutable = false,
+                .is_mutable = is_mutable,
                 .is_volatile = false,
                 .has_sentinel = false,
                 .has_align = false,
@@ -2753,6 +3484,126 @@ pub const FuncBody = struct {
         // omitting it makes that field alias the next instruction's extra
         // (and shifts/garbles type resolution). `src_node = 0` is the
         // synthetic-ZIR node offset used everywhere else.
+        const ptr_payload_idx: u32 = @intCast(b.extra.items.len);
+        try b.extra.append(gpa, @intFromEnum(block_ref)); // elem_type
+        try b.extra.append(gpa, 0); // src_node (Ast.Node.Offset, synthetic)
+        return self.emitBodyInst(.ptr_type, .{ .ptr_type = .{
+            .flags = .{
+                .is_allowzero = false,
+                .is_mutable = false,
+                .is_volatile = false,
+                .has_sentinel = false,
+                .has_align = false,
+                .has_addrspace = false,
+                .has_bit_range = false,
+            },
+            .size = .one,
+            .payload_index = ptr_payload_idx,
+        } });
+    }
+
+    /// Emit `*const fn(P0, P1, ...) callconv(cc) Ret` — a pointer to a
+    /// bare function TYPE with an explicit calling convention. Identical
+    /// shape to `addFuncPtrType`, except the inner function-type
+    /// instruction is `func_fancy` (body_len = 0, cc slot populated)
+    /// instead of `func`. Only `.c` is supported — it maps to the static
+    /// `calling_convention_c` builtin Ref.
+    pub fn addFuncPtrTypeEx(
+        self: *FuncBody,
+        param_types: []const Zir.Inst.Ref,
+        ret_type: Zir.Inst.Ref,
+        cc: std.builtin.CallingConvention,
+    ) !Zir.Inst.Ref {
+        if (std.meta.activeTag(cc) != std.meta.activeTag(std.builtin.CallingConvention.c))
+            return error.UnsupportedCallingConvention;
+        const b = self.builder;
+        const gpa = b.gpa;
+
+        // Same block_inline shape as addFuncPtrType, plus the callconv
+        // operand pair: [builtin_value, decl_literal, params...,
+        // func_fancy, break_inline].
+        const block_body_len: u32 = @intCast(param_types.len + 4);
+
+        const block_payload_idx: u32 = @intCast(b.extra.items.len);
+        try b.extra.append(gpa, block_body_len);
+        const first_body_slot: u32 = @intCast(b.extra.items.len);
+        var slot_i: u32 = 0;
+        while (slot_i < block_body_len) : (slot_i += 1) {
+            try b.extra.append(gpa, 0);
+        }
+
+        const block_idx = try b.addInst(.block_inline, Builder.encodePlNode(.zero, block_payload_idx));
+        if (self.body_tracking) {
+            try self.body_inst_indices.append(gpa, block_idx);
+        } else if (self.non_body_capture) |capture| {
+            try capture.append(gpa, block_idx);
+        }
+        const block_ref = Builder.instRef(block_idx);
+
+        // The `callconv(.c)` operand instructions live INSIDE the block's
+        // own body (like the params below), referenced by the func_fancy.
+        const cc_val_inst = try b.emitCallingConventionC();
+
+        var param_inst_indices = try std.ArrayListUnmanaged(u32).initCapacity(gpa, param_types.len);
+        defer param_inst_indices.deinit(gpa);
+        for (param_types) |param_type_ref| {
+            const param_inst_idx: u32 = @intCast(b.tags.items.len + 1);
+
+            const break_payload_idx: u32 = @intCast(b.extra.items.len);
+            try b.extra.append(gpa, @bitCast(@as(i32, std.math.maxInt(i32))));
+            try b.extra.append(gpa, param_inst_idx);
+            const break_idx = try b.addInst(.break_inline, Builder.encodeBreak(param_type_ref, break_payload_idx));
+
+            const param_payload_idx: u32 = @intCast(b.extra.items.len);
+            try b.extra.append(gpa, 0); // empty param name (NullTerminatedString 0 = "")
+            try b.extra.append(gpa, 1); // body_len = 1 (just the break_inline)
+            try b.extra.append(gpa, break_idx);
+
+            const param_idx = try b.addInst(.param, Builder.encodePlTok(.zero, param_payload_idx));
+            std.debug.assert(param_idx == param_inst_idx);
+            param_inst_indices.appendAssumeCapacity(param_idx);
+        }
+
+        // Build the `func_fancy` (function TYPE with cc: body_len = 0)
+        // payload in extra: param_block, body_len, bits, then the trailing
+        // cc Ref and return type Ref.
+        const func_payload_idx: u32 = @intCast(b.extra.items.len);
+        try b.extra.append(gpa, block_idx); // param_block
+        try b.extra.append(gpa, 0); // body_len = 0 → function TYPE
+        const bits: u32 = @bitCast(Zir.Inst.FuncFancy.Bits{
+            .is_var_args = false,
+            .is_inferred_error = false,
+            .is_noinline = false,
+            .has_cc_ref = true,
+            .has_cc_body = false,
+            .has_ret_ty_ref = true,
+            .has_ret_ty_body = false,
+            .has_any_noalias = false,
+            .ret_ty_is_generic = false,
+        });
+        try b.extra.append(gpa, bits);
+        try b.extra.append(gpa, @intFromEnum(Builder.instRef(cc_val_inst)));
+        try b.extra.append(gpa, @intFromEnum(ret_type));
+        const func_idx = try b.addInst(.func_fancy, Builder.encodePlNode(.zero, func_payload_idx));
+        const func_ref = Builder.instRef(func_idx);
+
+        // `break_inline(block_inline, func_fancy)`.
+        const func_break_payload_idx: u32 = @intCast(b.extra.items.len);
+        try b.extra.append(gpa, @bitCast(@as(i32, std.math.maxInt(i32))));
+        try b.extra.append(gpa, block_idx);
+        const func_break_idx = try b.addInst(.break_inline, Builder.encodeBreak(func_ref, func_break_payload_idx));
+
+        // Back-patch the block_inline body slots.
+        b.extra.items[first_body_slot] = cc_val_inst - 1; // builtin_value(calling_convention)
+        b.extra.items[first_body_slot + 1] = cc_val_inst; // decl_literal "c"
+        for (param_inst_indices.items, 0..) |param_idx, i| {
+            b.extra.items[first_body_slot + 2 + i] = param_idx;
+        }
+        b.extra.items[first_body_slot + 2 + param_types.len] = func_idx;
+        b.extra.items[first_body_slot + 2 + param_types.len + 1] = func_break_idx;
+
+        // `*const <func type>` — see addFuncPtrType for the PtrType
+        // payload contract (both elem_type AND src_node words).
         const ptr_payload_idx: u32 = @intCast(b.extra.items.len);
         try b.extra.append(gpa, @intFromEnum(block_ref)); // elem_type
         try b.extra.append(gpa, 0); // src_node (Ast.Node.Offset, synthetic)
