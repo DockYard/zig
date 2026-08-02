@@ -22,7 +22,6 @@ comptime {
     _ = &api.zir_compilation_destroy;
     _ = &api.zir_compilation_print_errors;
     _ = &api.zir_compilation_add_struct;
-    _ = &api.zir_compilation_add_struct_source;
     _ = &api.zir_compilation_prepare_update;
     _ = &api.zir_compilation_prepare_update_selected;
     _ = &api.zir_compilation_abort_update;
