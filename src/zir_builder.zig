@@ -322,7 +322,7 @@ pub const Builder = struct {
         for (self.root_fields.items) |field| {
             self.gpa.free(field.name);
             switch (field.body) {
-                .static_ref => {},
+                .static_ref, .untyped => {},
                 .recorded => |rec| self.gpa.free(rec.instructions),
             }
         }
@@ -331,7 +331,7 @@ pub const Builder = struct {
         for (self.named_struct_fields.items) |field| {
             self.gpa.free(field.name);
             switch (field.body) {
-                .static_ref => {},
+                .static_ref, .untyped => {},
                 .recorded => |rec| self.gpa.free(rec.instructions),
             }
         }
@@ -340,7 +340,7 @@ pub const Builder = struct {
         for (self.union_decl_fields.items) |field| {
             self.gpa.free(field.name);
             switch (field.body) {
-                .static_ref => {},
+                .static_ref, .untyped => {},
                 .recorded => |rec| self.gpa.free(rec.instructions),
             }
         }
@@ -364,7 +364,7 @@ pub const Builder = struct {
         for (self.root_fields.items) |field| {
             self.gpa.free(field.name);
             switch (field.body) {
-                .static_ref => {},
+                .static_ref, .untyped => {},
                 .recorded => |rec| self.gpa.free(rec.instructions),
             }
         }
@@ -749,6 +749,7 @@ pub const Builder = struct {
                     hashU8(&hasher, 0);
                     hashRef(&hasher, type_ref);
                 },
+                .untyped => hashU8(&hasher, 2),
                 .recorded => |recorded| {
                     hashU8(&hasher, 1);
                     hashRef(&hasher, recorded.final_ref);
@@ -838,6 +839,7 @@ pub const Builder = struct {
                     hashU8(&hasher, 0);
                     hashRef(&hasher, type_ref);
                 },
+                .untyped => hashU8(&hasher, 2),
                 .recorded => |recorded| {
                     hashU8(&hasher, 1);
                     hashRef(&hasher, recorded.final_ref);
@@ -1459,6 +1461,7 @@ pub const Builder = struct {
                 const final_ref: Zir.Inst.Ref = switch (field.body) {
                     .static_ref => |r| r,
                     .recorded => |rec| rec.final_ref,
+                    .untyped => unreachable, // union-only
                 };
 
                 const brk_payload_idx: u32 = @intCast(self.extra.items.len);
@@ -1483,6 +1486,7 @@ pub const Builder = struct {
                         try per_field_body_insts.appendSlice(self.gpa, rec.instructions);
                         try per_field_body_insts.append(self.gpa, brk_inst);
                     },
+                    .untyped => unreachable, // union-only
                 }
             }
         }
@@ -1991,7 +1995,7 @@ pub const Builder = struct {
             for (self.named_struct_fields.items) |field| {
                 self.gpa.free(field.name);
                 switch (field.body) {
-                    .static_ref => {},
+                    .static_ref, .untyped => {},
                     .recorded => |rec| self.gpa.free(rec.instructions),
                 }
             }
@@ -2016,6 +2020,7 @@ pub const Builder = struct {
             const final_ref: Zir.Inst.Ref = switch (field.body) {
                 .static_ref => |r| r,
                 .recorded => |rec| rec.final_ref,
+                .untyped => unreachable, // union-only
             };
             const brk_payload_idx: u32 = @intCast(self.extra.items.len);
             try self.extra.append(self.gpa, @bitCast(@as(i32, std.math.maxInt(i32))));
@@ -2032,6 +2037,7 @@ pub const Builder = struct {
                     try per_field_body_insts.appendSlice(self.gpa, rec.instructions);
                     try per_field_body_insts.append(self.gpa, brk_inst);
                 },
+                .untyped => unreachable, // union-only
             }
         }
 
@@ -2144,6 +2150,26 @@ pub const Builder = struct {
         });
     }
 
+    /// Add a PAYLOAD-LESS variant to the open union decl — AstGen's
+    /// shape for `Name,` in a `union(enum)`: no type body at all
+    /// (`field_type_body_len = 0`), so Sema defaults the payload type to
+    /// `void`. This is NOT interchangeable with an explicit `void` type
+    /// body: the body-less form is the exact instruction shape the
+    /// parser produces for unit variants, and typed emissions that must
+    /// match AstGen-produced ZIR use it for unit variants.
+    pub fn unionDeclFieldUntyped(
+        self: *Builder,
+        field_name: []const u8,
+    ) !void {
+        std.debug.assert(self.union_decl_name != null);
+        const name_copy = try self.gpa.dupe(u8, field_name);
+        errdefer self.gpa.free(name_copy);
+        try self.union_decl_fields.append(self.gpa, .{
+            .name = name_copy,
+            .body = .untyped,
+        });
+    }
+
     /// Begin recording the payload type body of one compound variant of
     /// the open union decl. Subsequent `zir_builder_emit_*` calls capture
     /// into this variant's type body (identical recording machinery to
@@ -2214,7 +2240,7 @@ pub const Builder = struct {
             for (self.union_decl_fields.items) |field| {
                 self.gpa.free(field.name);
                 switch (field.body) {
-                    .static_ref => {},
+                    .static_ref, .untyped => {},
                     .recorded => |rec| self.gpa.free(rec.instructions),
                 }
             }
@@ -2237,9 +2263,16 @@ pub const Builder = struct {
         try per_field_body_lens.ensureTotalCapacity(self.gpa, fields_len);
 
         for (fields) |field| {
+            if (field.body == .untyped) {
+                // Payload-less variant (`Name,`): no type body at all —
+                // Sema defaults the payload type to `void`.
+                per_field_body_lens.appendAssumeCapacity(0);
+                continue;
+            }
             const final_ref: Zir.Inst.Ref = switch (field.body) {
                 .static_ref => |r| r,
                 .recorded => |rec| rec.final_ref,
+                .untyped => unreachable,
             };
             const brk_payload_idx: u32 = @intCast(self.extra.items.len);
             try self.extra.append(self.gpa, @bitCast(@as(i32, std.math.maxInt(i32))));
@@ -2256,6 +2289,7 @@ pub const Builder = struct {
                     try per_field_body_insts.appendSlice(self.gpa, rec.instructions);
                     try per_field_body_insts.append(self.gpa, brk_inst);
                 },
+                .untyped => unreachable,
             }
         }
 
@@ -2297,6 +2331,8 @@ pub const Builder = struct {
         {
             var cursor: usize = 0;
             for (per_field_body_lens.items) |body_len| {
+                // A payload-less variant has no type body — nothing to fix.
+                if (body_len == 0) continue;
                 cursor += body_len;
                 const break_inst = per_field_body_insts.items[cursor - 1];
                 const break_data = self.data.items[break_inst];
@@ -2758,6 +2794,10 @@ pub const RootField = struct {
     pub const Body = union(enum) {
         static_ref: Zir.Inst.Ref,
         recorded: Recorded,
+        /// Payload-less union variant (`Name,` in a `union(enum)`) — no
+        /// type body at all; Sema defaults the payload type to `void`.
+        /// Only legal in union decls.
+        untyped,
     };
 
     pub const Recorded = struct {
@@ -3475,10 +3515,17 @@ pub const FuncBody = struct {
         // The param body is a single `break_inline` whose operand is the
         // parameter type Ref (a well-known primitive Ref or a previously
         // emitted type instruction's Ref). The empty `_` name matches
-        // AstGen's anonymous function-type parameters.
+        // AstGen's anonymous function-type parameters. A `.none` param
+        // ref requests an `anytype` parameter — AstGen's `param_anytype`
+        // shape for an untyped fn-proto parameter.
         var param_inst_indices = try std.ArrayListUnmanaged(u32).initCapacity(gpa, param_types.len);
         defer param_inst_indices.deinit(gpa);
         for (param_types) |param_type_ref| {
+            if (param_type_ref == .none) {
+                const param_idx = try b.addInst(.param_anytype, Builder.encodeStrTok(0, .zero));
+                param_inst_indices.appendAssumeCapacity(param_idx);
+                continue;
+            }
             const param_inst_idx: u32 = @intCast(b.tags.items.len + 1);
 
             const break_payload_idx: u32 = @intCast(b.extra.items.len);
@@ -3498,17 +3545,25 @@ pub const FuncBody = struct {
 
         // Build the `func` (function TYPE: body_len = 0) payload in extra:
         //   ret_ty (packed RetTy), param_block (Index), body_len (u32),
-        //   then the trailing simple-Ref return type.
+        //   then the trailing simple-Ref return type. A `.none` return
+        //   ref requests a generic (inferred, `-> anytype`) return:
+        //   is_generic set with body_len 0 and no trailing Ref.
         const func_payload_idx: u32 = @intCast(b.extra.items.len);
-        // ret_ty: body_len = 1 (a simple Ref), is_generic = false → u32 1.
-        try b.extra.append(gpa, 1);
+        if (ret_type == .none) {
+            try b.extra.append(gpa, @as(u32, 1) << 31);
+        } else {
+            // ret_ty: body_len = 1 (a simple Ref), is_generic = false → u32 1.
+            try b.extra.append(gpa, 1);
+        }
         // param_block: the enclosing block_inline instruction.
         try b.extra.append(gpa, block_idx);
         // body_len = 0 → this is a function TYPE, not a declaration; the
         // SrcLocs and proto_hash trailing fields are omitted.
         try b.extra.append(gpa, 0);
-        // Trailing simple-Ref return type.
-        try b.extra.append(gpa, @intFromEnum(ret_type));
+        // Trailing simple-Ref return type (omitted for a generic return).
+        if (ret_type != .none) {
+            try b.extra.append(gpa, @intFromEnum(ret_type));
+        }
         const func_idx = try b.addInst(.func, Builder.encodePlNode(.zero, func_payload_idx));
         const func_ref = Builder.instRef(func_idx);
 
@@ -3598,6 +3653,12 @@ pub const FuncBody = struct {
         var param_inst_indices = try std.ArrayListUnmanaged(u32).initCapacity(gpa, param_types.len);
         defer param_inst_indices.deinit(gpa);
         for (param_types) |param_type_ref| {
+            if (param_type_ref == .none) {
+                // anytype parameter — see addFuncPtrType.
+                const param_idx = try b.addInst(.param_anytype, Builder.encodeStrTok(0, .zero));
+                param_inst_indices.appendAssumeCapacity(param_idx);
+                continue;
+            }
             const param_inst_idx: u32 = @intCast(b.tags.items.len + 1);
 
             const break_payload_idx: u32 = @intCast(b.extra.items.len);
@@ -3617,7 +3678,8 @@ pub const FuncBody = struct {
 
         // Build the `func_fancy` (function TYPE with cc: body_len = 0)
         // payload in extra: param_block, body_len, bits, then the trailing
-        // cc Ref and return type Ref.
+        // cc Ref and return type Ref (omitted for a generic `.none`
+        // return, which takes a ret_ty body of length 0).
         const func_payload_idx: u32 = @intCast(b.extra.items.len);
         try b.extra.append(gpa, block_idx); // param_block
         try b.extra.append(gpa, 0); // body_len = 0 → function TYPE
@@ -3627,14 +3689,16 @@ pub const FuncBody = struct {
             .is_noinline = false,
             .has_cc_ref = true,
             .has_cc_body = false,
-            .has_ret_ty_ref = true,
+            .has_ret_ty_ref = ret_type != .none,
             .has_ret_ty_body = false,
             .has_any_noalias = false,
-            .ret_ty_is_generic = false,
+            .ret_ty_is_generic = ret_type == .none,
         });
         try b.extra.append(gpa, bits);
         try b.extra.append(gpa, @intFromEnum(Builder.instRef(cc_val_inst)));
-        try b.extra.append(gpa, @intFromEnum(ret_type));
+        if (ret_type != .none) {
+            try b.extra.append(gpa, @intFromEnum(ret_type));
+        }
         const func_idx = try b.addInst(.func_fancy, Builder.encodePlNode(.zero, func_payload_idx));
         const func_ref = Builder.instRef(func_idx);
 

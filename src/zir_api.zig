@@ -3703,6 +3703,21 @@ pub export fn zir_builder_union_decl_field_static(
     return 0;
 }
 
+/// Add a PAYLOAD-LESS variant to the open union decl — AstGen's shape
+/// for `Name,` in a `union(enum)`: no type body at all, so Sema defaults
+/// the payload type to `void`. This is the exact instruction shape the
+/// parser produces for unit variants (an explicit `void` type body is a
+/// DIFFERENT shape). Returns 0 on success, -1 on error.
+pub export fn zir_builder_union_decl_field_untyped(
+    handle: ?*ZirBuilderHandle,
+    name_ptr: [*]const u8,
+    name_len: u32,
+) callconv(.c) i32 {
+    const b = getBuilder(handle) orelse return -1;
+    b.unionDeclFieldUntyped(name_ptr[0..name_len]) catch return -1;
+    return 0;
+}
+
 /// Begin recording one compound variant's payload type body for the open
 /// union decl. Subsequent `zir_builder_emit_*` calls capture into this
 /// variant's type body. Finish with
@@ -6323,6 +6338,24 @@ pub export fn zir_builder_emit_bit_size_of(
     const t_ref: Zir.Inst.Ref = @enumFromInt(type_ref);
     const ref = body.addBitSizeOf(t_ref) catch return 0xFFFFFFFF;
     return @intFromEnum(ref);
+}
+
+/// Append an already-emitted instruction to the active body's recorded
+/// instruction list. Compound type-construction instructions that were
+/// emitted UNTRACKED (e.g. `zir_builder_emit_tuple_decl_untracked`,
+/// which deliberately stays out of `param_inst_indices`) must be tracked
+/// into the enclosing synthetic type body — a union variant's payload
+/// body, a named-struct field's type body — or Sema's per-body
+/// `inst_map` cannot resolve the type body's terminating break operand.
+/// Returns 0 on success, -1 on error.
+pub export fn zir_builder_track_body_inst(
+    handle: ?*ZirBuilderHandle,
+    inst_index: u32,
+) callconv(.c) i32 {
+    const b = getBuilder(handle) orelse return -1;
+    const body = b.active_body orelse return -1;
+    body.body_inst_indices.append(b.gpa, inst_index) catch return -1;
+    return 0;
 }
 
 /// Emit `@offsetOf(type_ref, field_name)`. Returns `@intFromEnum(Ref)` or `0xFFFFFFFF` on error.
