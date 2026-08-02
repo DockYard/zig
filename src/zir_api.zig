@@ -666,6 +666,21 @@ pub export fn zir_compilation_update(ctx: *ZirContext) i32 {
     return zirCompilationUpdateImpl(ctx, .none);
 }
 
+/// Diagnostic-dump stderr gate, mirroring the Zap-side diagnostic-sink
+/// pattern (`zap/src/diagnostics.zig`'s `diagnostic_stderr_enabled`).
+/// The automatic error-bundle dumps inside `zirCompilationUpdateImpl`
+/// exist for interactive embedders that read the process stderr; the
+/// structured `ZapForkDiag` buffer and the explicit
+/// `zir_compilation_print_errors` export are the capturable channels,
+/// and the Zap driver already surfaces failures through them. A unit
+/// test that exercises an EXPECTED compilation failure would otherwise
+/// write the anticipated error bundle to stderr — which the Zig test
+/// runner (`--listen=-`) reports as a spurious "failed command"
+/// artifact on a PASSING test. Defaults to `false` under
+/// `builtin.is_test`; production builds (the static library) default to
+/// `true` and keep the existing stderr behavior unchanged.
+var diagnostic_stderr_enabled: bool = !builtin.is_test;
+
 /// Run semantic analysis, codegen, and linking with Zig's native progress
 /// renderer enabled. This is intended for interactive embedders that have
 /// already established stderr as a terminal and cleared their own progress
@@ -696,7 +711,7 @@ fn zirCompilationUpdateImpl(ctx: *ZirContext, prog_node: std.Progress.Node) i32 
         defer error_bundle.deinit(ctx.gpa);
         const count = error_bundle.errorMessageCount();
         logErr("error count from update catch: {d}", .{count});
-        if (count > 0) {
+        if (count > 0 and diagnostic_stderr_enabled) {
             var stderr_buf2: [256]u8 = undefined;
             const stderr_locked2 = std.debug.lockStderr(&stderr_buf2);
             defer std.debug.unlockStderr();
@@ -717,7 +732,7 @@ fn zirCompilationUpdateImpl(ctx: *ZirContext, prog_node: std.Progress.Node) i32 
             return -1;
         };
         defer error_bundle.deinit(ctx.gpa);
-        dumpErrorBundle(error_bundle);
+        if (diagnostic_stderr_enabled) dumpErrorBundle(error_bundle);
         return -1;
     }
     // Post-link artifact verification (mirrors the object-compile
@@ -8432,6 +8447,18 @@ test "P0-08 typed comptime decl: violated layout guard fails compilation" {
     try addZirFromFinalized(ctx, fzir);
 
     try std.testing.expect(zir_compilation_update(ctx) != 0);
+}
+
+test "P0-08 expected-failure updates do not dump the error bundle to stderr under test" {
+    // The `diagnostic_stderr_enabled` gate mirrors the Zap-side
+    // diagnostic-sink pattern: under `builtin.is_test` the automatic
+    // error-bundle dump in `zirCompilationUpdateImpl` is suppressed so
+    // an EXPECTED compilation failure (like the violated layout guard
+    // above) does not write to the process stderr — the Zig test
+    // runner (`--listen=-`) otherwise reports the anticipated dump as
+    // a spurious "failed command" artifact on a passing test.
+    try std.testing.expect(builtin.is_test);
+    try std.testing.expectEqual(false, diagnostic_stderr_enabled);
 }
 
 test "P0-08 typed vtable instance: const decl with decl_ref slots and callconv(.c) adapters" {
