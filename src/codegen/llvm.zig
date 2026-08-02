@@ -2021,6 +2021,22 @@ pub const Object = struct {
         return o.debug_types.items[@intFromEnum(index)];
     }
 
+    /// Intern a struct/union/enum field name as debug-metadata, or return
+    /// `null` when the name is unrepresentable in the metadata string table.
+    /// `Builder.metadataString` requires non-empty bytes; an empty field
+    /// name arises when the name carries bytes the identifier channel
+    /// cannot represent (upstream rejects NUL bytes in identifiers at the
+    /// lexer — a non-source producer can still land one in the type
+    /// system, where ZIR's NUL-terminated string reads alias it to the
+    /// empty name). Debug info is best-effort metadata and never a
+    /// correctness input, so the member/enumerator degrades to unnamed
+    /// instead of trapping the compiler. Every non-empty byte pattern —
+    /// quotes, newlines, controls, non-UTF-8 — passes through byte-exactly.
+    fn lowerDebugFieldName(o: *Object, field_name: []const u8) Allocator.Error!?Builder.Metadata.String {
+        if (field_name.len == 0) return null;
+        return try o.builder.metadataString(field_name);
+    }
+
     /// In codegen logic, instead of calling this directly, use `getDebugType` to get a forward
     /// reference which will be populated only when all necessary type resolution is complete.
     fn lowerDebugType(
@@ -2425,7 +2441,7 @@ pub const Object = struct {
                             const field_offset = struct_type.field_offsets.get(ip)[field_index];
                             const field_name = struct_type.field_names.get(ip)[field_index];
                             fields.appendAssumeCapacity(try o.builder.debugMemberType(
-                                try o.builder.metadataString(field_name.toSlice(ip)),
+                                try o.lowerDebugFieldName(field_name.toSlice(ip)),
                                 null, // file
                                 ty_fwd_ref,
                                 0, // line
@@ -2531,7 +2547,7 @@ pub const Object = struct {
 
                     const field_name = enum_tag_ty.enumFieldName(field_index, zcu);
                     fields.appendAssumeCapacity(try o.builder.debugMemberType(
-                        try o.builder.metadataString(field_name.toSlice(ip)),
+                        try o.lowerDebugFieldName(field_name.toSlice(ip)),
                         null, // file
                         payload_fwd_ref,
                         0, // line
@@ -2646,7 +2662,7 @@ pub const Object = struct {
                         else => Value.fromInterned(enum_type.field_values.get(ip)[field_index]).toBigInt(&space, zcu),
                     };
                     out.* = try o.builder.debugEnumerator(
-                        try o.builder.metadataString(field_name.toSlice(ip)),
+                        try o.lowerDebugFieldName(field_name.toSlice(ip)),
                         int_info.signedness == .unsigned,
                         int_info.bits,
                         field_val,

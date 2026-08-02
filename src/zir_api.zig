@@ -8064,6 +8064,24 @@ const p008_adversarial_field_name =
 const p008_adversarial_enum_field =
     "be\"ta\n};fn pwnedEnumDecl() void {}\nconst PwnedE = struct {\n@\"q";
 
+/// Multi-byte adversarial field-name classes from the Zap P0-08 audit
+/// corpus: Zig keywords, digit-leading, comment openers, separators,
+/// quote/brace mixes, Unicode controls, and non-ASCII UTF-8. Every one is
+/// plain string-table data through the typed path.
+const p008_allbyte_multi_names = [_][]const u8{
+    "pub",
+    "1abc",
+    "//",
+    "/*",
+    "a b",
+    "h\xC3\xA9llo",
+    ";,",
+    "a\"}b",
+    "\xE2\x80\xA8",
+    "union(enum)",
+    "export var x",
+};
+
 /// C-ABI calling-convention contract for `zir_builder_begin_func_ex` and
 /// `zir_builder_emit_func_ptr_type_ex`: 0 selects the default (identical to
 /// the non-Ex entry points); any other value is
@@ -8263,6 +8281,85 @@ test "P0-08 typed union_decl: adversarial field-name bytes are data, never re-le
     const matches = try main_body.addBinOp(.cmp_eq, payload, seven);
     try p008EmitStdAssert(main_body, matches);
 
+    try main_body.addRetImplicit();
+    try builder.endFunction(main_body);
+    const fzir = try builder.finalize();
+    try addZirFromFinalized(ctx, fzir);
+
+    const update_result = zir_compilation_update(ctx);
+    if (update_result != 0) zir_compilation_print_errors(ctx);
+    try std.testing.expectEqual(@as(i32, 0), update_result);
+
+    try p008RunExpectExit0(allocator, io, env.output_path);
+}
+
+test "P0-08 typed union_decl: all-byte field-name corpus lowers debug info without panic" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var env = try p008Setup(allocator, io, &tmp, "p008_union_allbyte");
+    defer env.restore(io);
+    defer zir_compilation_destroy(env.ctx);
+    const ctx = env.ctx;
+
+    // The full 0x00-0xFF single-byte field-name class plus the multi-byte
+    // adversarial classes as union variant names — the Zap P0-08 audit
+    // corpus shape. Debug-mode codegen lowers the union's debug type over
+    // every one of these names: each non-empty name interns byte-exactly
+    // into the debug metadata string table, while the NUL byte — which
+    // cannot survive the NUL-terminated identifier channel (upstream
+    // rejects NUL in identifiers at the lexer) and aliases to the empty
+    // name — degrades to an unnamed debug member instead of trapping
+    // `Builder.metadataString`'s non-empty contract. Pre-fix, the 0x00
+    // variant panicked LLVM debug-info lowering with 'reached unreachable
+    // code' at `Builder.metadataString` from
+    // `codegen.llvm.Object.lowerDebugType`.
+    const module_builder = zir_builder_create() orelse return error.Unexpected;
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_union_decl(module_builder, "Corpus".ptr, "Corpus".len));
+
+    var field_names: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer {
+        for (field_names.items) |field_name| allocator.free(field_name);
+        field_names.deinit(allocator);
+    }
+    var byte: u16 = 0;
+    while (byte <= 0xFF) : (byte += 1) {
+        const field_name = try allocator.dupe(u8, &.{@intCast(byte)});
+        try field_names.append(allocator, field_name);
+    }
+    for (p008_allbyte_multi_names) |multi_name| {
+        try field_names.append(allocator, try allocator.dupe(u8, multi_name));
+    }
+
+    for (field_names.items) |field_name| {
+        try std.testing.expectEqual(
+            @as(i32, 0),
+            zir_builder_union_decl_field_static(module_builder, field_name.ptr, @intCast(field_name.len), @intFromEnum(Zir.Inst.Ref.i64_type)),
+        );
+    }
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_union_decl(module_builder));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_inject_struct(module_builder, ctx, "P008AllByteMod"));
+
+    // Construct every variant through its byte-exact name and read the
+    // payload back the same way: name-based resolution round-trips for the
+    // whole byte class (the NUL-named variant resolves through the empty
+    // alias consistently on both sides).
+    var builder = try zir_builder.Builder.init(allocator);
+    defer builder.deinit();
+    const main_body = try builder.beginFunction("main", .void);
+    const mod_ref = try main_body.addImport("P008AllByteMod");
+    const corpus_ref = try main_body.addFieldPtrLoad(mod_ref, "Corpus");
+    for (field_names.items, 0..) |field_name, index| {
+        const payload = try main_body.addInt(@intCast(index));
+        const name_ref = try main_body.addStr(field_name);
+        const value = try main_body.addUnionInit(corpus_ref, name_ref, payload);
+        const read_back = try main_body.addFieldPtrLoad(value, field_name);
+        const matches = try main_body.addBinOp(.cmp_eq, read_back, payload);
+        try p008EmitStdAssert(main_body, matches);
+    }
     try main_body.addRetImplicit();
     try builder.endFunction(main_body);
     const fzir = try builder.finalize();
