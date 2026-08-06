@@ -159,6 +159,11 @@ const dev = @import("dev.zig");
 test {
     _ = Package;
     _ = @import("codegen.zig");
+    // P0-14: the stack-clash / emitted-probe contract. Lives in its own
+    // file because it spans `target.zig`'s admission predicate,
+    // `Package/Module.zig`'s resolution, and `codegen/llvm.zig`'s
+    // attribute emission — no single one of those owns the invariant.
+    _ = @import("stack_probing_test.zig");
 }
 
 const thread_stack_size = 60 << 20;

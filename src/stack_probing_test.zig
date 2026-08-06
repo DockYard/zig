@@ -1,0 +1,833 @@
+//! P0-14 — stack-clash protection: the emitted-probe contract.
+//!
+//! Zap runs user code, its concurrency kernel, and the Zig standard
+//! library on POOLED FIBER STACKS whose only overflow defence is a
+//! single PROT_NONE guard region at the low end of a back-to-back
+//! mapping. That defence is sound only while no function can move SP
+//! past the guard in one step: a prologue that decrements SP by more
+//! than the guard length and THEN stores writes straight through the
+//! guard into whatever mapping sits below — on Zap's pool, the
+//! neighbouring fiber's live stack.
+//!
+//! Establishing that invariant is generic compiler mechanics and lives
+//! here, in the fork, not in Zap: it is a property of every object the
+//! fork emits for a stack-checked module, on every architecture.
+//!
+//! ## The three defects these tests pin
+//!
+//! * **Stack probing is refused outright on aarch64.**
+//!   `target.supportsStackProbing` admits `stage2_llvm` only for
+//!   `.x86`/`.x86_64`, so `Package.Module.create` either returns
+//!   `error.StackCheckUnsupportedByTarget` (explicit request) or
+//!   silently resolves `stack_check = false` (inherited). aarch64 is
+//!   Zap's primary target, so the protection there is not merely weak,
+//!   it is structurally unreachable. Reproduced directly:
+//!   `zig build-obj x.zig -target aarch64-macos -O ReleaseFast
+//!   -fstack-check` → "the selected target does not support stack
+//!   checking".
+//!
+//! * **The probe attribute is spelled in a form AArch64 cannot lower.**
+//!   `codegen/llvm.zig` emits `probe-stack="__zig_probe_stack"`. LLVM's
+//!   AArch64 backend accepts only `probe-stack="inline-asm"` and aborts
+//!   the compiler on the symbol form ("LLVM ERROR: Unsupported stack
+//!   probing method", reproduced through `llc` on
+//!   aarch64-apple-macosx11.0.0); and `__zig_probe_stack` is defined by
+//!   `compiler_rt/stack_probe.zig` for `.x86`/`.x86_64` ONLY, so on
+//!   aarch64 the named symbol does not even exist. Admitting aarch64
+//!   without fixing the spelling would trade a silent gap for a crash.
+//!
+//! * **The emitted code's posture is decided by optimize mode, not by
+//!   policy.** On x86_64-linux-gnu with `-fstack-check`, Debug emits an
+//!   inline `testl` probe loop while ReleaseSafe/ReleaseFast/
+//!   ReleaseSmall each emit a `__zig_probe_stack` PLT call — three
+//!   different mechanisms from one flag, one of which (the libcall)
+//!   cannot exist on the primary architecture. A memory-safety boundary
+//!   must be one mechanism in every mode (INV-11).
+//!
+//! ## What "correct" means here
+//!
+//! Probe stride is pinned at 4096 bytes: the minimum page size across
+//! supported targets (Linux 4 KiB, Darwin 16 KiB), so a stride that
+//! clears a one-page guard is impossible anywhere. Every function
+//! participates — a depth bound is unenforceable across a separately
+//! linked object graph that includes the standard library and
+//! compiler_rt — and functions whose whole frame is below the stride
+//! must be byte-identical with and without the policy, so the cost
+//! falls exactly on the frames that create the hazard.
+//!
+//! The target shape these cells demand, confirmed through `llc` with
+//! `probe-stack="inline-asm"` + `stack-probe-size="4096"`:
+//!
+//! ```
+//!   aarch64:  sub x9, sp, #24, lsl #12     ; the final SP, computed
+//!             sub sp, sp, #1, lsl #12      ; one stride at a time
+//!             cmp sp, x9
+//!             str xzr, [sp]                ; TOUCH before descending
+//!             b.ne <loop>
+//!   x86_64:   subq $4096, %rsp
+//!             movq $0, (%rsp)
+//!             cmpq %r11, %rsp
+//!             jne <loop>
+//! ```
+//!
+//! The emitted-instruction cells compile through the RUNNING compiler
+//! (`std.process.executablePathAlloc`) rather than asserting on IR
+//! strings: what protects the guard is the machine code, and only the
+//! machine code proves it.
+
+const std = @import("std");
+const builtin = @import("builtin");
+
+const target_util = @import("target.zig");
+const Package = @import("Package.zig");
+const Compilation = @import("Compilation.zig");
+const zir_api = @import("zir_api.zig");
+const build_options = @import("build_options");
+
+/// The probe stride the policy pins (INV-2): the minimum page size over
+/// supported targets, so one probe per stride can never step over a
+/// guard region of one OS page on any of them.
+const probe_stride_bytes: u64 = 4096;
+
+/// The LLVM function-attribute value that lowers to an inline probe
+/// sequence on BOTH supported architectures. The alternative spelling
+/// (`__zig_probe_stack`) names a compiler_rt symbol that exists only on
+/// x86/x86_64 and makes LLVM's AArch64 backend abort.
+const inline_probe_attribute_value = "inline-asm";
+
+// ---------------------------------------------------------------------------
+// RED-1 — target admission
+// ---------------------------------------------------------------------------
+
+fn resolveQuery(query: std.Target.Query) !std.Target {
+    return std.zig.system.resolveTargetQuery(std.testing.io, query);
+}
+
+test "P0-14: supportsStackProbing admits aarch64 under the LLVM backend" {
+    // aarch64-macos is Zap's PRIMARY target and the one whose fiber
+    // stacks the audit demonstrated a live cross-fiber write on. A
+    // `false` here is the root cause: it makes `Package.Module.create`
+    // pin `stack_check = false` for every aarch64 module, so
+    // `codegen/llvm.zig` never reaches its attribute-emission site.
+    const macos = try resolveQuery(.{ .cpu_arch = .aarch64, .os_tag = .macos, .abi = .none });
+    try std.testing.expect(target_util.supportsStackProbing(&macos, .stage2_llvm));
+
+    // Arch-driven, not OS-driven: the same architecture on Linux must
+    // answer identically, or the "fix" is an OS carve-out rather than
+    // backend support.
+    const linux_gnu = try resolveQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu });
+    try std.testing.expect(target_util.supportsStackProbing(&linux_gnu, .stage2_llvm));
+
+    // The self-hosted aarch64 backend already emits a probe loop
+    // (`codegen/aarch64/Select.zig`); it must keep saying yes.
+    try std.testing.expect(target_util.supportsStackProbing(&macos, .stage2_aarch64));
+
+    // INV-12 (matrix parity): x86_64 must not regress while aarch64 is
+    // being admitted — one policy knob, both architectures.
+    const x86_64_linux_target = try resolveQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });
+    try std.testing.expect(target_util.supportsStackProbing(&x86_64_linux_target, .stage2_llvm));
+}
+
+/// Build a `Compilation.Config` for an object compile at `optimize` on
+/// `target`, shaped like the concurrency-kernel object compile
+/// (`zir_api.resolveObjectCompilationConfig`) — the object whose
+/// stack-check posture INV-3 is actually about.
+///
+/// `use_llvm` is pinned TRUE and `emit_bin` FALSE so the resolution
+/// exercises the LLVM backend's admission predicate in every build of
+/// this test binary, including one compiled without the LLVM libraries.
+/// Letting the config choose would silently select the self-hosted
+/// aarch64 backend — which already supports probing — and the cell
+/// would pass while the defect (LLVM refuses aarch64) stood untouched.
+/// `emit_bin = false` is what makes `use_llvm = true` legal without the
+/// libraries; nothing here emits an artifact, so it costs nothing.
+fn llvmBackendObjectConfig(
+    resolved_target: Package.Module.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) !Compilation.Config {
+    return Compilation.Config.resolve(.{
+        .output_mode = .Obj,
+        .resolved_target = resolved_target,
+        .is_test = false,
+        .have_zcu = true,
+        .emit_bin = false,
+        .root_optimize_mode = optimize,
+        .root_strip = false,
+        .link_libc = false,
+        .link_mode = null,
+        .lto = .none,
+        .use_llvm = true,
+    });
+}
+
+fn aarch64MacosTarget() !Package.Module.ResolvedTarget {
+    return .{
+        .result = try resolveQuery(.{ .cpu_arch = .aarch64, .os_tag = .macos, .abi = .none }),
+        .is_native_os = builtin.target.os.tag == .macos,
+        .is_native_abi = false,
+        .is_explicit_dynamic_linker = false,
+    };
+}
+
+test "P0-14: Module.create honours an explicit stack_check request on aarch64" {
+    // The end-to-end consequence of the predicate above. Today this
+    // returns `error.StackCheckUnsupportedByTarget`, which is how an
+    // explicit security request becomes a build failure; when inherited
+    // rather than explicit, the same predicate silently resolves
+    // `stack_check = false`, which is how it becomes a silent hole
+    // (INV-8: no target-silent-downgrade).
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const resolved_target = try aarch64MacosTarget();
+    const config = try llvmBackendObjectConfig(resolved_target, .ReleaseFast);
+
+    const module = try Package.Module.create(arena, .{
+        .paths = .{
+            .root = Compilation.Path.zig_lib_root,
+            .root_src_path = "std/std.zig",
+        },
+        .fully_qualified_name = "root",
+        .cc_argv = &.{},
+        .inherited = .{
+            .resolved_target = resolved_target,
+            .stack_check = true,
+        },
+        .global = config,
+        .parent = null,
+    });
+
+    try std.testing.expect(module.stack_check);
+}
+
+test "P0-14: an inherited stack_check request is not silently downgraded on aarch64" {
+    // INV-8's other half. A module that inherits `stack_check = true`
+    // from its parent must carry it; the pre-fix predicate drops the
+    // inherited value on the floor with no diagnostic, which is exactly
+    // how the concurrency-kernel object ends up unprobed even once a
+    // policy is threaded to its root module.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const resolved_target = try aarch64MacosTarget();
+    const config = try llvmBackendObjectConfig(resolved_target, .ReleaseFast);
+
+    const parent = try Package.Module.create(arena, .{
+        .paths = .{
+            .root = Compilation.Path.zig_lib_root,
+            .root_src_path = "std/std.zig",
+        },
+        .fully_qualified_name = "root",
+        .cc_argv = &.{},
+        .inherited = .{
+            .resolved_target = resolved_target,
+            .stack_check = true,
+        },
+        .global = config,
+        .parent = null,
+    });
+
+    const child = try Package.Module.create(arena, .{
+        .paths = .{
+            .root = Compilation.Path.zig_lib_root,
+            .root_src_path = "std/heap.zig",
+        },
+        .fully_qualified_name = "root.child",
+        .cc_argv = &.{},
+        .inherited = .{},
+        .global = config,
+        .parent = parent,
+    });
+
+    try std.testing.expect(child.stack_check);
+}
+
+test "P0-14: the aarch64 stack-check posture is identical in all four optimize modes" {
+    // INV-11 (mode-independence). Stack-clash protection is a memory
+    // boundary, not a safety check ReleaseFast may elide, so a module
+    // that asks for it must get it in every mode — and the ask must not
+    // fail in any of them.
+    for ([_]std.builtin.OptimizeMode{ .Debug, .ReleaseSafe, .ReleaseFast, .ReleaseSmall }) |optimize| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const resolved_target = try aarch64MacosTarget();
+        const config = try llvmBackendObjectConfig(resolved_target, optimize);
+
+        const module = Package.Module.create(arena, .{
+            .paths = .{
+                .root = Compilation.Path.zig_lib_root,
+                .root_src_path = "std/std.zig",
+            },
+            .fully_qualified_name = "root",
+            .cc_argv = &.{},
+            .inherited = .{
+                .resolved_target = resolved_target,
+                .stack_check = true,
+            },
+            .global = config,
+            .parent = null,
+        }) catch |err| {
+            std.debug.print(
+                "\n=== P0-14 ({s}): aarch64 module creation refused stack checking: {s} ===\n",
+                .{ @tagName(optimize), @errorName(err) },
+            );
+            return error.TestUnexpectedResult;
+        };
+
+        if (!module.stack_check) {
+            std.debug.print(
+                "\n=== P0-14 ({s}): aarch64 module SILENTLY resolved stack_check = false ===\n",
+                .{@tagName(optimize)},
+            );
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// INV-3 / DEFECT-7 — the policy must have an ABI carrier
+// ---------------------------------------------------------------------------
+
+test "P0-14: the object-compile ABI carries a stack-check policy" {
+    // Stack-check policy is a property of EVERY separately linked
+    // object that can execute on a fiber, not of the root module alone:
+    // the Zap user binary, the concurrency-kernel object, and the Zig
+    // std/compiler_rt modules those pull in must all carry the same
+    // effective policy, because a single unprobed object in the link
+    // defeats the invariant.
+    //
+    // Today there is no way to state it. `zap_fork_compile_zig_to_object`
+    // — the primitive that builds the kernel object — takes debug-info,
+    // frame-pointer, CPU-features, and libc decisions, and NO stack-check
+    // parameter; `compileToObjectImpl` passes only `.resolved_target` to
+    // `Package.Module.create`. So INV-3 is structurally unreachable
+    // regardless of what `target.zig` and `codegen/llvm.zig` do.
+    //
+    // This cell demands the carrier exist, following the established
+    // `DebugInfoPolicy`/`FramePointerPolicy` pattern: a u8-backed enum
+    // with a `default` zero value, so an older embedder linked against a
+    // newer fork keeps historical behaviour rather than aborting.
+    if (!stack_check_policy_exists) {
+        std.debug.print(
+            "\n=== P0-14 NO STACK-CHECK ABI (INV-3 / DEFECT-7) ===\n" ++
+                "zir_api exposes no `StackCheckPolicy`, and `zap_fork_compile_zig_to_object`\n" ++
+                "takes no stack-check parameter, so the concurrency-kernel object cannot be\n" ++
+                "told to probe no matter what the backend supports.\n",
+            .{},
+        );
+        return error.TestUnexpectedResult;
+    }
+
+    const Policy = @field(zir_api, "StackCheckPolicy");
+    try std.testing.expectEqual(u8, @typeInfo(Policy).@"enum".tag_type);
+    try std.testing.expectEqual(@as(u8, 0), @intFromEnum(@field(Policy, "default")));
+    // `on` and `off` are the two explicit decisions a caller can pin;
+    // `default` defers to the per-module derivation.
+    try std.testing.expect(@hasField(Policy, "on"));
+    try std.testing.expect(@hasField(Policy, "off"));
+}
+
+/// Whether the fork exposes the stack-check ABI carrier yet. Every cell
+/// that would have to NAME `zir_api.StackCheckPolicy` is written against
+/// this flag so its absence is a reported test failure rather than a
+/// compile error that blocks the whole test binary — the other P0-14
+/// cells must still be able to report their own red.
+const stack_check_policy_exists = @hasDecl(zir_api, "StackCheckPolicy");
+
+// ---------------------------------------------------------------------------
+// RED-2 — attribute spelling
+// ---------------------------------------------------------------------------
+
+/// The single probe-attribute emission site, read as source. The
+/// spelling is not observable from a unit test without standing up a
+/// whole LLVM module, and the emitted-code cells below already prove
+/// the BEHAVIOUR; this cell pins the MECHANISM so a future edit cannot
+/// reintroduce the symbol form — which aborts LLVM on aarch64 — while
+/// the behavioural cells happen to be skipped (a no-LLVM build).
+fn readLlvmCodegenSource(allocator: std.mem.Allocator) ![]u8 {
+    var src_dir = try std.Io.Dir.cwd().openDir(std.Options.debug_io, "src/codegen", .{});
+    defer src_dir.close(std.Options.debug_io);
+    return src_dir.readFileAlloc(std.Options.debug_io, "llvm.zig", allocator, .limited(32 * 1024 * 1024));
+}
+
+test "P0-14: the probe attribute is emitted as inline-asm with a pinned stride" {
+    const allocator = std.testing.allocator;
+    const source = readLlvmCodegenSource(allocator) catch return error.SkipZigTest;
+    defer allocator.free(source);
+
+    // `probe-stack="inline-asm"` is the ONLY spelling AArch64 lowers;
+    // it also removes x86_64's compiler_rt dependency, so one mechanism
+    // serves the whole matrix (INV-12).
+    try std.testing.expect(std.mem.indexOf(u8, source, "\"" ++ inline_probe_attribute_value ++ "\"") != null);
+
+    // The stride must be stated, not left to LLVM's per-target default
+    // (a full page — exactly the granularity a one-page guard cannot
+    // survive on a 4 KiB-page target).
+    try std.testing.expect(std.mem.indexOf(u8, source, "stack-probe-size") != null);
+
+    // NEGATIVE CONTROL: the symbol form must be gone. Emitting it for
+    // aarch64 aborts LLVM with "Unsupported stack probing method", and
+    // the named symbol is defined by compiler_rt for x86/x86_64 only —
+    // so on the primary target it is both fatal and undefined.
+    try std.testing.expect(std.mem.indexOf(u8, source, "__zig_probe_stack") == null);
+}
+
+// ---------------------------------------------------------------------------
+// RED-3 / RED-9 / RED-12 — emitted-instruction proof
+// ---------------------------------------------------------------------------
+//
+// These cells compile through `zap_fork_compile_zig_to_object` — the
+// SAME in-process primitive that produces Zap's concurrency-kernel
+// object, and therefore the exact path INV-3 is about. Two reasons it
+// is the right seam rather than shelling out to an installed compiler:
+//
+//   * it exercises THIS source tree, so a fix to `target.zig` /
+//     `codegen/llvm.zig` is observable without reinstalling, and
+//   * DEFECT-7 is precisely that this primitive carries no stack-check
+//     policy at all (`compileToObjectImpl` passes only
+//     `.resolved_target` to `Package.Module.create`), so the cells
+//     below fail today for the structural reason, not an incidental
+//     one.
+
+/// The `arch_tag`/`os_tag`/`abi_tag` wire values for one matrix cell.
+const ObjectTarget = struct {
+    name: []const u8,
+    arch: std.Target.Cpu.Arch,
+    os: std.Target.Os.Tag,
+    abi: std.Target.Abi,
+
+    fn wire(self: ObjectTarget) zir_api.ZapForkTarget {
+        return .{
+            .arch_tag = @intFromEnum(self.arch),
+            .os_tag = @intFromEnum(self.os),
+            .abi_tag = @intFromEnum(self.abi),
+            ._reserved = 0,
+        };
+    }
+};
+
+/// What a cell asks of the object compile. Deliberately a LOCAL enum
+/// rather than `zir_api.StackCheckPolicy`: the cells must be able to
+/// state the request before the ABI carrier exists.
+const StackCheckRequest = enum { on, off };
+
+const aarch64_macos: ObjectTarget = .{ .name = "aarch64-macos", .arch = .aarch64, .os = .macos, .abi = .none };
+const aarch64_linux: ObjectTarget = .{ .name = "aarch64-linux-gnu", .arch = .aarch64, .os = .linux, .abi = .gnu };
+const x86_64_linux: ObjectTarget = .{ .name = "x86_64-linux-gnu", .arch = .x86_64, .os = .linux, .abi = .gnu };
+
+/// A fixture whose functions span the interesting frame sizes.
+///
+/// Each buffer's address ESCAPES through `p014Sink`: without the escape
+/// the optimizer proves the buffer dead and deletes the frame entirely,
+/// and the cell would assert on a prologue that no longer exists.
+/// Verified on this tree — with the escape, ReleaseFast keeps
+/// `sub sp, sp, #0x18, lsl #12` (98304 bytes = 24 strides) followed
+/// immediately by `strb w0, [sp]`: the exact clash shape.
+const frame_fixture_source =
+    \\/// Consumes the buffer so its address escapes and the frame is
+    \\/// real in every optimize mode.
+    \\pub noinline fn p014Sink(pointer: [*]u8, length: usize) u8 {
+    \\    return pointer[0] +% pointer[length - 1];
+    \\}
+    \\
+    \\/// 96 KiB — 24 probe strides.
+    \\pub export fn p014FrameSmallDeep(seed: u8) u8 {
+    \\    var buffer: [96 * 1024]u8 = undefined;
+    \\    buffer[0] = seed;
+    \\    buffer[buffer.len - 1] = seed +% 1;
+    \\    return p014Sink(&buffer, buffer.len);
+    \\}
+    \\
+    \\/// 1 MiB — 256 probe strides, the whole production fiber stack.
+    \\pub export fn p014FrameVeryDeep(seed: u8) u8 {
+    \\    var buffer: [1024 * 1024]u8 = undefined;
+    \\    buffer[0] = seed;
+    \\    buffer[buffer.len - 1] = seed +% 1;
+    \\    return p014Sink(&buffer, buffer.len);
+    \\}
+    \\
+    \\/// Below the stride: ZERO probes, and byte-identical to the
+    \\/// unprobed control (INV-6 / RED-12a).
+    \\pub export fn p014FrameBelowStride(seed: u8) u8 {
+    \\    var buffer: [64]u8 = undefined;
+    \\    buffer[0] = seed;
+    \\    buffer[buffer.len - 1] = seed +% 1;
+    \\    return p014Sink(&buffer, buffer.len);
+    \\}
+;
+
+/// Compile `frame_fixture_source` for `target` at `optimize` through
+/// the kernel-object primitive, returning the object path.
+///
+/// `stack_check` is the policy this program must ADD: today the
+/// primitive has no such parameter, so a `true` request cannot be
+/// expressed and the cells below fail at the call. That compile error
+/// IS the red signal for DEFECT-7 (no ABI carrier for stack-check
+/// policy), and the parameter name here is the contract the fork work
+/// must satisfy.
+fn compileFixtureObject(
+    allocator: std.mem.Allocator,
+    tmp: *std.testing.TmpDir,
+    target: ObjectTarget,
+    optimize: zir_api.ZapForkOptimize,
+    stack_check: StackCheckRequest,
+) ![]u8 {
+    if (!stack_check_policy_exists) {
+        std.debug.print(
+            "\n=== P0-14 NO STACK-CHECK ABI ({s} {s}) ===\n" ++
+                "`zap_fork_compile_zig_to_object` has no stack-check parameter, so a\n" ++
+                "`{s}` request cannot even be expressed to the kernel-object compile.\n",
+            .{ target.name, @tagName(optimize), @tagName(stack_check) },
+        );
+        return error.TestUnexpectedResult;
+    }
+    const io = std.testing.io;
+
+    const source_name = "p014_frames.zig";
+    try tmp.dir.writeFile(io, .{ .sub_path = source_name, .data = frame_fixture_source });
+
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(tmp_path);
+
+    const source_path = try std.fs.path.joinZ(allocator, &.{ tmp_path, source_name });
+    defer allocator.free(source_path);
+
+    const object_name = try std.fmt.allocPrint(allocator, "p014-{s}-{s}-{s}.o", .{
+        target.name,
+        @tagName(optimize),
+        @tagName(stack_check),
+    });
+    defer allocator.free(object_name);
+    const object_path = try std.fs.path.joinZ(allocator, &.{ tmp_path, object_name });
+    errdefer allocator.free(object_path);
+
+    const zig_lib_dir = try testRepoLibDirZ(allocator, io);
+    defer allocator.free(zig_lib_dir);
+
+    const cache_dir = try std.fs.path.joinZ(allocator, &.{ tmp_path, "cache" });
+    defer allocator.free(cache_dir);
+    try tmp.dir.createDirPath(io, "cache");
+
+    var diagnostic_buffer: [4096]u8 = undefined;
+    @memset(&diagnostic_buffer, 0);
+
+    const wire_target = target.wire();
+    // The trailing argument is the policy this program must add. It is
+    // spelled through `@call` with a comptime-built argument tuple so
+    // the source stays compilable before the parameter exists (the
+    // guard above has already failed the cell by then).
+    const result = if (comptime stack_check_policy_exists)
+        @call(.auto, zir_api.zap_fork_compile_zig_to_object, .{
+            source_path.ptr,
+            &wire_target,
+            optimize,
+            object_path.ptr,
+            diagnostic_buffer[0..].ptr,
+            diagnostic_buffer.len,
+            zig_lib_dir.ptr,
+            cache_dir.ptr,
+            cache_dir.ptr,
+            @as(?[*:0]const u8, null),
+            zir_api.ZapForkLinkLibc.default,
+            @field(@field(zir_api, "StackCheckPolicy"), @tagName(stack_check)),
+        })
+    else
+        unreachable;
+    if (result != .Ok) {
+        std.debug.print(
+            "\n=== P0-14 ({s} {s} stack_check={s}): object compile failed: {s} ===\n{s}\n",
+            .{
+                target.name,
+                @tagName(optimize),
+                @tagName(stack_check),
+                @tagName(result),
+                std.mem.sliceTo(diagnostic_buffer[0..].ptr, 0),
+            },
+        );
+        return error.TestUnexpectedResult;
+    }
+
+    return allocator.dupe(u8, object_path);
+}
+
+/// The repo's `lib/` directory as a NUL-terminated path, mirroring
+/// `testRepoLibDir` (which the zir_api cells use) for the C-ABI call.
+fn testRepoLibDirZ(allocator: std.mem.Allocator, io: std.Io) ![:0]u8 {
+    const cwd = std.Io.Dir.cwd();
+    return cwd.realPathFileAllocZ(io, "lib", allocator) catch |err| switch (err) {
+        error.FileNotFound => blk: {
+            const src_dir = std.fs.path.dirname(@src().file) orelse break :blk error.FileNotFound;
+            const lib_path = try std.fs.path.join(allocator, &.{ src_dir, "..", "lib" });
+            defer allocator.free(lib_path);
+            break :blk cwd.realPathFileAllocZ(io, lib_path, allocator);
+        },
+        else => err,
+    };
+}
+
+/// One decoded SP decrement, in bytes. `dynamic` marks a
+/// register-operand form (`sub sp, sp, x9` / `subq %rax, %rsp`) whose
+/// size is a runtime value — unbounded, so it can only ever be safe
+/// behind a probe loop (INV-5).
+const SpStep = struct {
+    address: u64,
+    bytes: u64,
+    dynamic: bool,
+    text: []const u8,
+};
+
+fn parseListingAddress(line: []const u8) u64 {
+    const colon = std.mem.indexOfScalar(u8, line, ':') orelse return 0;
+    const address_text = std.mem.trim(u8, line[0..colon], " \t");
+    return std.fmt.parseInt(u64, address_text, 16) catch 0;
+}
+
+/// Every SP decrement in an `objdump -d` listing, for either supported
+/// architecture. The AArch64 immediate form carries an optional
+/// `lsl #12`; the x86_64 form is `subq $<imm>, %rsp`. A register
+/// operand on either becomes a `dynamic` step.
+fn collectSpSteps(allocator: std.mem.Allocator, listing: []const u8) ![]SpStep {
+    var steps: std.ArrayListUnmanaged(SpStep) = .empty;
+    errdefer steps.deinit(allocator);
+
+    var line_iter = std.mem.splitScalar(u8, listing, '\n');
+    while (line_iter.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+
+        // AArch64: `sub\tsp, sp, #0x18, lsl #12` or `sub\tsp, sp, x9`.
+        if (std.mem.indexOf(u8, line, "sub\tsp, sp, ")) |sub_at| {
+            const operand = line[sub_at + "sub\tsp, sp, ".len ..];
+            if (operand.len == 0) continue;
+            if (operand[0] != '#') {
+                try steps.append(allocator, .{
+                    .address = parseListingAddress(line),
+                    .bytes = std.math.maxInt(u64),
+                    .dynamic = true,
+                    .text = line,
+                });
+                continue;
+            }
+            var end: usize = 1;
+            while (end < operand.len and (std.ascii.isHex(operand[end]) or operand[end] == 'x')) end += 1;
+            const immediate = std.fmt.parseInt(u64, operand[1..end], 0) catch continue;
+            const shifted = std.mem.indexOf(u8, operand, "lsl #12") != null;
+            try steps.append(allocator, .{
+                .address = parseListingAddress(line),
+                .bytes = if (shifted) immediate << 12 else immediate,
+                .dynamic = false,
+                .text = line,
+            });
+            continue;
+        }
+
+        // x86_64: `subq\t$0x18000, %rsp` or `subq\t%rax, %rsp`.
+        if (std.mem.indexOf(u8, line, "subq\t")) |sub_at| {
+            const operand = line[sub_at + "subq\t".len ..];
+            if (operand.len == 0) continue;
+            if (std.mem.indexOf(u8, operand, "%rsp") == null) continue;
+            if (operand[0] != '$') {
+                try steps.append(allocator, .{
+                    .address = parseListingAddress(line),
+                    .bytes = std.math.maxInt(u64),
+                    .dynamic = true,
+                    .text = line,
+                });
+                continue;
+            }
+            var end: usize = 1;
+            while (end < operand.len and (std.ascii.isHex(operand[end]) or operand[end] == 'x')) end += 1;
+            const immediate = std.fmt.parseInt(u64, operand[1..end], 0) catch continue;
+            try steps.append(allocator, .{
+                .address = parseListingAddress(line),
+                .bytes = immediate,
+                .dynamic = false,
+                .text = line,
+            });
+        }
+    }
+    return steps.toOwnedSlice(allocator);
+}
+
+/// Extract the disassembly of ONE function from an objdump listing —
+/// from the label line naming `symbol` to the next label. Handles both
+/// the Mach-O (`_name:`) and ELF (`<name>:`) label spellings.
+fn extractFunctionListing(listing: []const u8, symbol: []const u8) ?[]const u8 {
+    var start: ?usize = null;
+    var offset: usize = 0;
+    var line_iter = std.mem.splitScalar(u8, listing, '\n');
+    while (line_iter.next()) |raw_line| {
+        const line_start = offset;
+        offset += raw_line.len + 1;
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        const is_label = line.len != 0 and line[line.len - 1] == ':' and
+            std.mem.indexOfScalar(u8, line, '\t') == null;
+        if (!is_label) continue;
+        if (start) |begin| return listing[begin..line_start];
+        if (std.mem.indexOf(u8, line, symbol) != null) start = offset;
+    }
+    if (start) |begin| return listing[begin..];
+    return null;
+}
+
+/// Disassemble an object. `--macho` is selected by the OBJECT's format
+/// (the target being compiled for), not the host's: a Mach-O object
+/// cross-compiled on Linux still needs the flag, and an ELF object
+/// produced on Darwin must not get it.
+fn disassembleObject(
+    allocator: std.mem.Allocator,
+    object_path: []const u8,
+    target: ObjectTarget,
+) ![]u8 {
+    const argv: []const []const u8 = if (target.os == .macos)
+        &.{ "objdump", "-d", "--macho", object_path }
+    else
+        &.{ "objdump", "-d", object_path };
+    const result = std.process.run(allocator, std.testing.io, .{
+        .argv = argv,
+        .stdout_limit = .limited(256 * 1024 * 1024),
+        .stderr_limit = .limited(1024 * 1024),
+    }) catch return error.SkipZigTest;
+    allocator.free(result.stderr);
+    return result.stdout;
+}
+
+/// True when the listing contains a probe TOUCH: a store or load
+/// through SP whose whole purpose is to fault if the page is a guard.
+/// LLVM's inline-asm lowering emits `str xzr, [sp]` (aarch64) /
+/// `movq $0, (%rsp)` (x86_64); the self-hosted aarch64 backend uses the
+/// `ldr xzr, [sp]` load form. Any of them touches the page.
+fn listingHasProbeTouch(listing: []const u8) bool {
+    return std.mem.indexOf(u8, listing, "str\txzr, [sp") != null or
+        std.mem.indexOf(u8, listing, "ldr\txzr, [sp") != null or
+        std.mem.indexOf(u8, listing, "movq\t$0, (%rsp)") != null;
+}
+
+/// Fail on any SP decrement in `function_listing` that exceeds the
+/// probe stride, or that moves SP by a runtime amount. Under the
+/// policy, a compliant prologue reaches a deep frame by REPEATING a
+/// stride-sized step with a touch between each (INV-4), so the large
+/// single step must not exist at all.
+fn assertEveryStepWithinStride(
+    allocator: std.mem.Allocator,
+    function_listing: []const u8,
+    label: []const u8,
+) !void {
+    const steps = try collectSpSteps(allocator, function_listing);
+    defer allocator.free(steps);
+    for (steps) |step| {
+        if (!step.dynamic and step.bytes <= probe_stride_bytes) continue;
+        if (step.dynamic) {
+            std.debug.print(
+                "\n=== P0-14 UNBOUNDED SP STEP ({s}) ===\n0x{x}: {s}\nmoves SP by a RUNTIME amount with no probe loop; no static bound can cover it.\n",
+                .{ label, step.address, step.text },
+            );
+        } else {
+            std.debug.print(
+                "\n=== P0-14 UNPROBED SP STEP ({s}) ===\n0x{x}: {s}\nsteps {d} bytes ({d} probe strides) in ONE instruction; the guard is one page.\n",
+                .{ label, step.address, step.text, step.bytes, step.bytes / probe_stride_bytes },
+            );
+        }
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn runFixedFrameCell(target: ObjectTarget, optimize: zir_api.ZapForkOptimize) !void {
+    if (!build_options.have_llvm) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const checked_object = try compileFixtureObject(allocator, &tmp, target, optimize, .on);
+    defer allocator.free(checked_object);
+
+    const listing = try disassembleObject(allocator, checked_object, target);
+    defer allocator.free(listing);
+
+    // (a) Every deep frame carries a probe touch, and (b) no single SP
+    // step clears the stride.
+    for ([_][]const u8{ "p014FrameSmallDeep", "p014FrameVeryDeep" }) |symbol| {
+        const function_listing = extractFunctionListing(listing, symbol) orelse {
+            std.debug.print(
+                "\n=== P0-14 ({s} {s}): no disassembly for {s} ===\n",
+                .{ target.name, @tagName(optimize), symbol },
+            );
+            return error.TestUnexpectedResult;
+        };
+        if (!listingHasProbeTouch(function_listing)) {
+            std.debug.print(
+                "\n=== P0-14 MISSING PROBE ({s} {s}) ===\n{s} moves SP without touching any intervening page:\n{s}\n",
+                .{ target.name, @tagName(optimize), symbol, function_listing },
+            );
+            return error.TestUnexpectedResult;
+        }
+        try assertEveryStepWithinStride(allocator, function_listing, symbol);
+    }
+
+    // (c) The sub-stride frame is byte-identical to the unprobed
+    // control: probing may not perturb small frames at all (INV-6).
+    const control_object = try compileFixtureObject(allocator, &tmp, target, optimize, .off);
+    defer allocator.free(control_object);
+
+    const control_listing = try disassembleObject(allocator, control_object, target);
+    defer allocator.free(control_listing);
+
+    const checked_small = extractFunctionListing(listing, "p014FrameBelowStride") orelse
+        return error.TestUnexpectedResult;
+    const control_small = extractFunctionListing(control_listing, "p014FrameBelowStride") orelse
+        return error.TestUnexpectedResult;
+    if (!std.mem.eql(u8, checked_small, control_small)) {
+        std.debug.print(
+            "\n=== P0-14 SMALL-FRAME COST ({s} {s}) ===\nprobed:\n{s}\ncontrol:\n{s}\n",
+            .{ target.name, @tagName(optimize), checked_small, control_small },
+        );
+        return error.TestUnexpectedResult;
+    }
+}
+
+// INV-11: the SAME posture in all four modes on the primary target.
+
+test "P0-14 aarch64-macos Debug: deep frames probe, small frames are free" {
+    try runFixedFrameCell(aarch64_macos, .Debug);
+}
+
+test "P0-14 aarch64-macos ReleaseSafe: deep frames probe, small frames are free" {
+    try runFixedFrameCell(aarch64_macos, .ReleaseSafe);
+}
+
+test "P0-14 aarch64-macos ReleaseFast: deep frames probe, small frames are free" {
+    try runFixedFrameCell(aarch64_macos, .ReleaseFast);
+}
+
+test "P0-14 aarch64-macos ReleaseSmall: deep frames probe, small frames are free" {
+    try runFixedFrameCell(aarch64_macos, .ReleaseSmall);
+}
+
+test "P0-14 aarch64-linux-gnu ReleaseFast: the fix is arch-driven, not OS-driven" {
+    try runFixedFrameCell(aarch64_linux, .ReleaseFast);
+}
+
+// INV-12 / RED-9: x86_64 must reach the SAME posture through the SAME
+// knob. Today Debug emits an inline `testl` loop while the three
+// release modes each emit a `__zig_probe_stack` PLT call — two
+// mechanisms from one flag, one of which cannot exist on aarch64.
+
+test "P0-14 x86_64-linux-gnu Debug: probing is mode-independent" {
+    try runFixedFrameCell(x86_64_linux, .Debug);
+}
+
+test "P0-14 x86_64-linux-gnu ReleaseSafe: probing is mode-independent" {
+    try runFixedFrameCell(x86_64_linux, .ReleaseSafe);
+}
+
+test "P0-14 x86_64-linux-gnu ReleaseFast: probing is mode-independent" {
+    try runFixedFrameCell(x86_64_linux, .ReleaseFast);
+}
+
+test "P0-14 x86_64-linux-gnu ReleaseSmall: probing is mode-independent" {
+    try runFixedFrameCell(x86_64_linux, .ReleaseSmall);
+}
