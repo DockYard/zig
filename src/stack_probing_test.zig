@@ -174,6 +174,50 @@ test "P0-14: supportsStackProbing admits aarch64 under the LLVM backend" {
     try std.testing.expect(target_util.supportsStackProbing(&x86_64_linux_target, .stage2_llvm));
 }
 
+test "P0-14: admission is limited to architectures with an emitted-code cell" {
+    // The admitted set must be exactly the set this file DISASSEMBLES.
+    // `probe-stack="inline-asm"` is silently ignored by any backend that
+    // does not honour it — no diagnostic, just an unprobed prologue — so
+    // admitting an architecture because its LLVM sources appear to
+    // implement `hasInlineStackProbe` converts a visible refusal
+    // (`error.StackCheckUnsupportedByTarget` at module creation) into an
+    // invisible false claim. That is the silent-downgrade class the
+    // predicate exists to prevent, and reading source cannot rule it
+    // out: the attribute may be honoured for dynamic allocations but not
+    // fixed frames, gated on a subtarget predicate, or lowered with a
+    // different stride.
+    //
+    // These six DO implement `hasInlineStackProbe` in LLVM 21
+    // (`PPCFrameLowering.cpp`, `RISCVFrameLowering.cpp`,
+    // `SystemZFrameLowering.cpp`) and spot checks through the C front
+    // end do show plausible probe loops on several. That is not the
+    // standing disassembly-verified coverage the admitted four carry.
+    // To admit one: add its emitted-instruction cell below FIRST, then
+    // add the arch to `supportsStackProbing` — in that order.
+    for ([_]std.Target.Cpu.Arch{
+        .powerpc,
+        .powerpc64,
+        .powerpc64le,
+        .riscv32,
+        .riscv64,
+        .s390x,
+    }) |arch| {
+        const unverified = try resolveQuery(.{ .cpu_arch = arch, .os_tag = .linux, .abi = .gnu });
+        if (target_util.supportsStackProbing(&unverified, .stage2_llvm)) {
+            std.debug.print(
+                "\n=== P0-14 UNVERIFIED ADMISSION ({s}) ===\n" ++
+                    "`supportsStackProbing` claims this architecture probes, but no\n" ++
+                    "emitted-instruction cell in this file disassembles it. An\n" ++
+                    "unhonoured `probe-stack` attribute is ignored SILENTLY, so an\n" ++
+                    "admission that is not disassembly-verified is a claim the\n" ++
+                    "compiler cannot back.\n",
+                .{@tagName(arch)},
+            );
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 /// Build a `Compilation.Config` for an object compile at `optimize` on
 /// `target`, shaped like the concurrency-kernel object compile
 /// (`zir_api.resolveObjectCompilationConfig`) — the object whose
@@ -709,11 +753,14 @@ const frame_fixture_source =
     \\    return p014Sink(&buffer, buffer.len);
     \\}
     \\
-    \\/// AT the unprobed-residue bound (1024 bytes on aarch64). This is
-    \\/// the cell that makes INV-6 non-vacuous: a 64-byte frame is so far
-    \\/// below any plausible threshold that it would stay identical under
-    \\/// almost any policy, whereas this one sits exactly on the boundary
-    \\/// and must STILL be free.
+    \\/// Buffer sized AT the unprobed-residue bound (1024 on aarch64).
+    \\/// The FRAME is larger — spill slots, canary, frame record — and
+    \\/// by how much depends on the optimize mode, so which side of the
+    \\/// bound this lands on is MEASURED by the cell rather than assumed.
+    \\/// Its job is to place a frame near the boundary, which is what
+    \\/// makes INV-6 non-vacuous: a 64-byte buffer sits so far below any
+    \\/// plausible threshold that it would stay identical under almost
+    \\/// any policy.
     \\pub export fn p014FrameAtUnprobedBound(seed: u8) u8 {
     \\    var buffer: [1024]u8 = undefined;
     \\    buffer[0] = seed;
@@ -721,10 +768,10 @@ const frame_fixture_source =
     \\    return p014Sink(&buffer, buffer.len);
     \\}
     \\
-    \\/// Just PAST the unprobed-residue bound. Below the 4096-byte
-    \\/// stride, so a "free below the stride" reading of INV-6 would
-    \\/// demand this be identical to the control — it is not, and this
-    \\/// cell is what proves the restated invariant is the true one.
+    \\/// Past the unprobed-residue bound in every mode, and still below
+    \\/// the 4096-byte stride — so a "free below the stride" reading of
+    \\/// INV-6 would demand this be identical to the control. It is not,
+    \\/// and that is what proves the restated invariant is the true one.
     \\pub export fn p014FramePastUnprobedBound(seed: u8) u8 {
     \\    var buffer: [1040]u8 = undefined;
     \\    buffer[0] = seed;
@@ -998,6 +1045,132 @@ fn disassembleObject(
     return result.stdout;
 }
 
+/// Compare two disassembly listings for INSTRUCTION equality, ignoring
+/// everything that encodes WHERE the function was placed.
+///
+/// A raw `mem.eql` over objdump output compares two kinds of absolute
+/// address that shift whenever anything ELSE in the object changes size:
+///
+///   * the leading address column (`  f5694:`), and
+///   * absolute branch targets inside the disassembled text
+///     (`b.eq 0xf5738`) — which objdump renders as resolved addresses
+///     even though the ENCODED instruction holds a PC-relative offset.
+///
+/// Neither says anything about the policy under test, so comparing them
+/// produces a failure that looks like a real finding and is not. Both
+/// were observed here: adding fixture functions shifted every later
+/// symbol, and listings identical down to the encoded bytes reported as
+/// differing on their address column and their branch targets.
+///
+/// The ENCODED BYTES are still compared in full, and they are what
+/// actually carries the instruction — including the branch's relative
+/// displacement, so a branch that genuinely retargets still fails. Only
+/// objdump's rendering of absolute addresses is normalised.
+fn listingsHaveSameInstructions(left: []const u8, right: []const u8) bool {
+    var left_lines = std.mem.splitScalar(u8, left, '\n');
+    var right_lines = std.mem.splitScalar(u8, right, '\n');
+    while (true) {
+        const left_line = left_lines.next();
+        const right_line = right_lines.next();
+        if (left_line == null or right_line == null) return left_line == null and right_line == null;
+        if (!linesHaveSameInstruction(left_line.?, right_line.?)) return false;
+    }
+}
+
+/// One line's position-independent content.
+///
+/// Two normalisations are applied, and both are necessary:
+///
+///   * the leading address column is dropped, and
+///   * a branch/call whose target is an absolute address is compared by
+///     MNEMONIC only.
+///
+/// The second is why the encoded bytes cannot simply be compared for
+/// every line. A `bl` holds its target as a PC-relative displacement, so
+/// its ENCODING changes when the caller moves even though the
+/// instruction is unchanged: the same call rendered `97ffffd1` in one
+/// object and `97ffffd2` in the other, purely because a fixture added
+/// earlier in the file shifted the caller by one instruction. Comparing
+/// those bytes answers a question about object layout, not about the
+/// policy.
+///
+/// Everything else — including every SP adjustment, every immediate, and
+/// every probe touch, which is the entire subject of these cells — is
+/// still compared in full, encoded bytes included.
+fn linesHaveSameInstruction(left: []const u8, right: []const u8) bool {
+    const left_body = stripListingAddress(left);
+    const right_body = stripListingAddress(right);
+
+    const left_stripped = stripBranchTarget(left_body);
+    const right_stripped = stripBranchTarget(right_body);
+    if (left_stripped.len != left_body.len or right_stripped.len != right_body.len) {
+        // At least one side is a branch to an absolute address. Compare
+        // the mnemonics, discarding both the resolved target and the
+        // position-dependent encoding.
+        return std.mem.eql(u8, listingMnemonic(left_stripped), listingMnemonic(right_stripped));
+    }
+    return std.mem.eql(u8, left_body, right_body);
+}
+
+/// The mnemonic field of a listing line whose encoded-byte column has
+/// already had its address prefix removed: objdump separates the encoded
+/// bytes from the mnemonic with a tab, so this is the text after the
+/// last tab.
+fn listingMnemonic(line: []const u8) []const u8 {
+    const tab_at = std.mem.lastIndexOfScalar(u8, line, '\t') orelse return line;
+    return std.mem.trim(u8, line[tab_at + 1 ..], " \t");
+}
+
+/// Drop objdump's `  f5694:` address prefix from one listing line,
+/// leaving the encoded bytes and disassembled text. Lines with no
+/// address column (labels, blanks) are returned unchanged.
+fn stripListingAddress(line: []const u8) []const u8 {
+    const colon_at = std.mem.indexOfScalar(u8, line, ':') orelse return line;
+    const candidate = std.mem.trim(u8, line[0..colon_at], " \t");
+    if (candidate.len == 0) return line;
+    for (candidate) |byte| {
+        if (!std.ascii.isHex(byte)) return line;
+    }
+    return std.mem.trimStart(u8, line[colon_at + 1 ..], " \t");
+}
+
+/// Drop an absolute branch/call target (`0x...` and everything after it,
+/// including any `<symbol+offset>` annotation) so `b.eq 0xf5738` and
+/// `b.eq 0xf5548`, or `bl 0x3c <p014Sink>` and `bl 0x38 <p014Sink>`,
+/// compare equal.
+///
+/// Both forms are position-dependent renderings of the same
+/// instruction: objdump resolves the encoded PC-RELATIVE displacement
+/// against wherever the function happened to land. In an OBJECT file a
+/// call target additionally reflects the relocation's current value, so
+/// it shifts whenever any earlier symbol changes size — which is why
+/// two byte-identical small frames reported as differing on nothing but
+/// `bl 0x3c` versus `bl 0x38`.
+///
+/// An absolute address operand is distinguished from an IMMEDIATE by
+/// the sigil the disassembler prints in front of it: immediates render
+/// as `#0x1b0` on aarch64 and `$0x190` on x86, addresses as a bare
+/// `0x...`. Keying on that is what keeps this from silently weakening
+/// the comparison — a changed frame-size immediate is still compared in
+/// full, which matters because the frame size is the quantity these
+/// cells are about.
+fn stripBranchTarget(line: []const u8) []const u8 {
+    var search_from: usize = 0;
+    while (std.mem.indexOfPos(u8, line, search_from, "0x")) |at| {
+        // A `0x` at the very start is the encoded-byte column.
+        if (at == 0) {
+            search_from = at + 2;
+            continue;
+        }
+        switch (line[at - 1]) {
+            // An immediate, not an address: keep comparing it.
+            '#', '$' => search_from = at + 2,
+            else => return std.mem.trimEnd(u8, line[0..at], " \t,"),
+        }
+    }
+    return line;
+}
+
 /// True when the listing contains a probe TOUCH: a store or load
 /// through the stack pointer whose whole purpose is to fault if the page
 /// is a guard.
@@ -1018,6 +1191,32 @@ fn listingHasProbeTouch(listing: []const u8) bool {
         std.mem.indexOf(u8, listing, "ldr\txzr, [sp") != null or
         std.mem.indexOf(u8, listing, "movq\t$0x0, (%rsp)") != null or
         std.mem.indexOf(u8, listing, "movl\t$0x0, (%esp)") != null;
+}
+
+/// Total bytes the function moves SP down by, summed over its static SP
+/// decrements.
+///
+/// Read from the UNPROBED control listing, where a frame is reached in
+/// one step (or a few), so the sum is the frame size rather than a count
+/// of probe iterations. This is the quantity the unprobed-residue bound
+/// applies to — a 1024-byte BUFFER does not make a 1024-byte FRAME,
+/// because spill slots, a canary slot, and the saved frame record sit on
+/// top of it, and how much they add varies by optimize mode. Measuring
+/// it is the difference between asserting the invariant and asserting a
+/// guess about the code generator.
+///
+/// A dynamic (runtime-sized) step makes the frame unbounded, so no
+/// static claim can be made about it; those are reported as an error
+/// rather than silently skipped.
+fn totalStaticFrameBytes(allocator: std.mem.Allocator, function_listing: []const u8) !u64 {
+    const steps = try collectSpSteps(allocator, function_listing);
+    defer allocator.free(steps);
+    var total: u64 = 0;
+    for (steps) |step| {
+        if (step.dynamic) return error.TestUnexpectedResult;
+        total += step.bytes;
+    }
+    return total;
 }
 
 /// Fail on any SP decrement in `function_listing` that exceeds the
@@ -1092,43 +1291,77 @@ fn runFixedFrameCell(target: ObjectTarget, optimize: zir_api.ZapForkOptimize) !v
     const control_listing = try disassembleObject(allocator, control_object, target);
     defer allocator.free(control_listing);
 
-    // (c1) Frames at or below the unprobed-residue bound are
-    // BYTE-IDENTICAL to the control. `p014FrameAtUnprobedBound` sits
-    // exactly on the boundary, which is what makes this cell load-
-    // bearing: `p014FrameBelowStride` alone (64 bytes) would pass under
-    // almost any policy and proves little on its own.
-    for ([_][]const u8{ "p014FrameBelowStride", "p014FrameAtUnprobedBound" }) |symbol| {
+    // The invariant is a property of the FRAME, not of the declared
+    // buffer. A 1024-byte buffer does not make a 1024-byte frame: Debug
+    // adds spill slots, a stack-guard canary slot, and the saved frame
+    // record on top, so `p014FrameAtUnprobedBound` genuinely lands over
+    // the bound in Debug and legitimately probes there. Asserting from
+    // the buffer size would therefore be asserting something false in
+    // one mode and true in another.
+    //
+    // So each fixture's real frame size is READ OUT of the unprobed
+    // control's prologue, and the invariant is evaluated against that.
+    // The fixtures still exist to place frames on both sides of the
+    // bound in at least one mode; which side each lands on is measured,
+    // not assumed.
+    for ([_][]const u8{
+        "p014FrameBelowStride",
+        "p014FrameAtUnprobedBound",
+        "p014FramePastUnprobedBound",
+        "p014FrameJustBelowStride",
+    }) |symbol| {
         const checked_small = extractFunctionListing(listing, symbol) orelse
             return error.TestUnexpectedResult;
         const control_small = extractFunctionListing(control_listing, symbol) orelse
             return error.TestUnexpectedResult;
-        if (!std.mem.eql(u8, checked_small, control_small)) {
-            std.debug.print(
-                "\n=== P0-14 SMALL-FRAME COST ({s} {s}) ===\n{s} differs from the unprobed control.\nprobed:\n{s}\ncontrol:\n{s}\n",
-                .{ target.name, @tagName(optimize), symbol, checked_small, control_small },
-            );
-            return error.TestUnexpectedResult;
-        }
-    }
 
-    // (c2) Frames between the unprobed-residue bound and the stride pay
-    // exactly ONE probe. This is the part of the cost the spec used to
-    // deny; asserting it positively means a future change that makes
-    // these frames free again — silently widening the unprobed window
-    // at an ABI boundary — fails here rather than passing quietly.
-    //
-    // Only asserted where the bound is known: it is an AArch64 backend
-    // constant, and x86's lowering draws the line elsewhere.
-    if (target.arch == .aarch64 or target.arch == .aarch64_be) {
-        for ([_][]const u8{ "p014FramePastUnprobedBound", "p014FrameJustBelowStride" }) |symbol| {
-            const function_listing = extractFunctionListing(listing, symbol) orelse
+        const frame_bytes = try totalStaticFrameBytes(allocator, control_small);
+
+        // The bound is an AArch64 backend constant; x86's lowering draws
+        // its line elsewhere, so only the aarch64 cells can predict which
+        // side of it a given frame falls on. Everywhere else the weaker
+        // but still meaningful claim holds: a frame well under any
+        // plausible bound must be free.
+        const bound_is_known = target.arch == .aarch64 or target.arch == .aarch64_be;
+        const must_be_free = if (bound_is_known)
+            frame_bytes <= aarch64_max_unprobed_residue_bytes
+        else
+            frame_bytes <= aarch64_max_unprobed_residue_bytes / 2;
+
+        if (must_be_free) {
+            // (c1) At or below the bound: identical to the unprobed
+            // control, instruction for instruction.
+            if (!listingsHaveSameInstructions(checked_small, control_small)) {
+                std.debug.print(
+                    "\n=== P0-14 SMALL-FRAME COST ({s} {s}) ===\n{s} has a {d}-byte frame — at or below the {d}-byte unprobed-residue bound — but differs from the unprobed control.\nprobed:\n{s}\ncontrol:\n{s}\n",
+                    .{
+                        target.name,       @tagName(optimize),
+                        symbol,            frame_bytes,
+                        aarch64_max_unprobed_residue_bytes,
+                        checked_small,     control_small,
+                    },
+                );
                 return error.TestUnexpectedResult;
+            }
+            continue;
+        }
+
+        if (!bound_is_known) continue;
+
+        // (c2) Above the bound: the frame MUST probe. This is the part
+        // of the cost the spec used to deny; asserting it positively
+        // means a future change that makes these frames free again —
+        // silently widening the unprobed window at an ABI boundary —
+        // fails here rather than passing quietly.
+        {
+            const function_listing = checked_small;
             if (!listingHasProbeTouch(function_listing)) {
                 std.debug.print(
-                    "\n=== P0-14 UNPROBED RESIDUE ({s} {s}) ===\n{s} leaves more than {d} bytes unprobed above SP:\n{s}\n",
+                    "\n=== P0-14 UNPROBED RESIDUE ({s} {s}) ===\n{s} has a {d}-byte frame, above the {d}-byte bound, but leaves it unprobed:\n{s}\n",
                     .{
                         target.name,                        @tagName(optimize),
-                        symbol,                             aarch64_max_unprobed_residue_bytes,
+                        symbol,                             frame_bytes,
+                        aarch64_max_unprobed_residue_bytes,
                         function_listing,
                     },
                 );

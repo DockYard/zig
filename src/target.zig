@@ -313,29 +313,48 @@ pub const stack_probe_stride_bytes: u32 = 4096;
 /// Whether `Package.Module.stack_check` can be honoured for `target`
 /// under `backend`.
 ///
-/// For `stage2_llvm` this must agree with the set of LLVM backends that
-/// implement `TargetLowering::hasInlineStackProbe`, because
-/// `codegen/llvm.zig` requests probing exclusively through the
-/// `probe-stack="inline-asm"` function attribute. In LLVM 21 that set is
-/// AArch64, PowerPC, RISC-V, SystemZ, and X86; every other backend
-/// silently ignores the attribute, which would turn a stack-check
-/// request into a no-op — the failure mode a security-relevant knob must
-/// never have.
+/// For `stage2_llvm` this list is the set of architectures whose emitted
+/// machine code has been INSPECTED and found to probe, not the set whose
+/// LLVM backend appears from source to implement
+/// `TargetLowering::hasInlineStackProbe`.
 ///
-/// The list was established from LLVM 21's own sources: each of those
-/// five overrides `hasInlineStackProbe` (returning true only for the
-/// `inline-asm` value) and each honours it for FIXED frames as well as
-/// dynamic allocations — `AArch64MachineFunctionInfo.cpp`,
-/// `RISCVFrameLowering.cpp`, `PPCFrameLowering.cpp`,
-/// `SystemZFrameLowering.cpp`. x86, x86_64, aarch64, and aarch64_be were
-/// additionally confirmed by inspecting emitted assembly for fixed
-/// frames spanning the stride boundary (4088/4096/4104/8192/65536 bytes)
-/// and a runtime-sized alloca.
+/// The distinction is the whole point. `codegen/llvm.zig` requests
+/// probing through the `probe-stack="inline-asm"` function attribute,
+/// and a backend that does not honour it IGNORES it silently — no
+/// diagnostic, no error, just an unprobed prologue. So admitting an
+/// architecture on the strength of reading LLVM's sources converts a
+/// visible "this target cannot do it" into an invisible "this target
+/// says it did." That is the exact silent-downgrade failure mode this
+/// predicate exists to prevent, and reading source cannot rule it out:
+/// the attribute may be honoured for dynamic allocations but not fixed
+/// frames, or gated on a subtarget predicate, or lowered to a sequence
+/// whose stride does not match what we pinned.
 ///
-/// Windows and UEFI stay excluded even on those architectures: there the
-/// platform ABI mandates probing through `__chkstk` / `_alloca`, LLVM
-/// routes those targets down `hasStackProbeSymbol` instead, and AArch64
-/// additionally rejects `inline-asm` outright when
+/// Admitted, each confirmed by disassembling a fixed frame spanning the
+/// stride boundary (64/1024/1040/4088/98304 bytes) and a runtime-sized
+/// alloca, and asserted continuously by the emitted-instruction cells
+/// in `stack_probing_test.zig`:
+///
+///   * `x86`, `x86_64`
+///   * `aarch64`, `aarch64_be`
+///
+/// NOT admitted, despite their LLVM backends implementing
+/// `hasInlineStackProbe` in LLVM 21 (`PPCFrameLowering.cpp`,
+/// `RISCVFrameLowering.cpp`, `SystemZFrameLowering.cpp`): `powerpc`,
+/// `powerpc64`, `powerpc64le`, `riscv32`, `riscv64`, `s390x`. Spot
+/// checks through the C front end do show plausible probe loops on
+/// several of them, but a spot check is not the standing
+/// disassembly-verified coverage the admitted four carry, and a
+/// half-verified admission is worth less than an honest refusal: a
+/// refusal surfaces as `error.StackCheckUnsupportedByTarget` at module
+/// creation, which a caller can see and act on. To admit one of these,
+/// add its emitted-instruction cell to `stack_probing_test.zig` first,
+/// then add the arch here — in that order.
+///
+/// Windows and UEFI stay excluded even on the admitted architectures:
+/// there the platform ABI mandates probing through `__chkstk` /
+/// `_alloca`, LLVM routes those targets down `hasStackProbeSymbol`
+/// instead, and AArch64 additionally rejects `inline-asm` outright when
 /// `Subtarget.isTargetWindows()`.
 pub fn supportsStackProbing(target: *const std.Target, backend: std.builtin.CompilerBackend) bool {
     return switch (backend) {
@@ -346,12 +365,6 @@ pub fn supportsStackProbing(target: *const std.Target, backend: std.builtin.Comp
                 .x86_64,
                 .aarch64,
                 .aarch64_be,
-                .powerpc,
-                .powerpc64,
-                .powerpc64le,
-                .riscv32,
-                .riscv64,
-                .s390x,
                 => true,
                 else => false,
             },
