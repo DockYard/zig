@@ -2381,29 +2381,68 @@ fn aarch64ProbeTouchReachesStackPointer(line: []const u8, needle: []const u8) bo
 /// pointer — the region a descending frame is reaching into, and the
 /// only place a probe can fault on a guard.
 ///
-/// The caller has already established that the operand's BASE is SP; this
-/// decides the displacement:
+/// The caller has already established that the operand's BASE is SP. An
+/// x86 memory operand is `disp(%base,%index,scale)`, so what remains is
+/// TWO axes, not one, and the accepted set is an exhaustive enumeration
+/// over both — displacement SIGN by index PRESENCE — rather than a list
+/// of literal spellings:
 ///
-///     (%rsp)                  ; SP+0            — reaches
-///     0x0(%rsp)               ; SP+0, explicit  — reaches
-///     -0x1000(%rsp,%rax)      ; SP-4096+rax     — reaches (the
-///                             ;                   self-hosted counted
-///                             ;                   probe loop)
-///     0x8(%rsp)               ; SP+8            — does NOT reach; a
-///                             ;                   zero-initialised local
+///   displacement | index | effective address | reaches | why
+///   -------------|-------|-------------------|---------|------------------
+///   empty / 0    | none  | SP                | YES     | the page SP is on
+///   empty / 0    | reg   | SP + index        | NO      | index is unknown
+///                |       |                   |         | and non-negative
+///   negative     | none  | SP - |disp|       | YES     | below SP, deeper
+///                |       |                   |         | into the region
+///                |       |                   |         | being walked
+///   negative     | reg   | SP - |disp| + idx | YES     | the counted loop
+///   positive     | any   | SP + disp (+idx)  | NO      | space the frame
+///                |       |                   |         | already owns
 ///
-/// The negative-displacement arm is load-bearing rather than permissive:
-/// it is the ONLY probe form the self-hosted x86_64 backend emits, and
-/// rejecting it would make every self-hosted-compiled function read as
-/// unprobed — the round-3 defect, in the opposite direction.
+/// The INDEX axis is the round-6 finding. Round 5 terminated the
+/// displacement and left `displacement.len == 0` accepting
+/// `(%rsp,%rax)`, whose effective address is SP+rax — at or above SP for
+/// any non-negative index, which is the same condition the displacement
+/// arm rejects. `subq %rax, %rsp` followed by `movq $0x0, (%rsp,%rax)`
+/// was a laundering prologue that yielded no violation at all.
+///
+/// The negative-with-index row is load-bearing rather than permissive.
+/// `testl %esp, -0x1000(%rsp,%rax)` is the ONLY probe form the
+/// self-hosted x86_64 backend emits: the loop walks `%rax` from zero up
+/// to the frame size in stride increments, so the negative base bounds
+/// the access above by SP+0 at the final iteration, and the
+/// instruction's purpose is to fault before it gets there. Rejecting
+/// every indexed operand would make every self-hosted-compiled function
+/// read as unprobed — the round-3 defect, in the opposite direction.
 fn x86MemoryOperandReachesStackPointer(field: []const u8) bool {
     const trimmed = std.mem.trim(u8, field, " \t\r");
     const open = std.mem.indexOfScalar(u8, trimmed, '(') orelse return false;
     const displacement = std.mem.trim(u8, trimmed[0..open], " \t\r");
+    if (displacement.len != 0 and displacement[0] == '-') return true;
+    // Empty or explicitly-zero displacement: the effective address is SP
+    // itself ONLY when no index register adds an unknown non-negative
+    // term to it.
+    if (x86MemoryOperandHasIndexRegister(trimmed)) return false;
     if (displacement.len == 0) return true;
-    if (displacement[0] == '-') return true;
     const value = std.fmt.parseInt(u64, displacement, 0) catch return false;
     return value == 0;
+}
+
+/// True when an x86 memory operand carries an INDEX register —
+/// `(%rsp,%rax)` or `(%rsp,%rax,8)` — as opposed to a bare base.
+///
+/// AT&T spells the operand `disp(base,index,scale)`, so the index is the
+/// second comma-separated field inside the parentheses. Written as its
+/// own predicate rather than inline because both the recogniser and the
+/// gate's independent tally have to make the same distinction, and the
+/// round-6 finding is precisely that two places modelled it separately
+/// and both got it wrong.
+fn x86MemoryOperandHasIndexRegister(field: []const u8) bool {
+    const open = std.mem.indexOfScalar(u8, field, '(') orelse return false;
+    const close = std.mem.indexOfScalarPos(u8, field, open, ')') orelse field.len;
+    const inside = field[open + 1 .. close];
+    const comma = std.mem.indexOfScalar(u8, inside, ',') orelse return false;
+    return std.mem.trim(u8, inside[comma + 1 ..], " \t\r").len != 0;
 }
 
 /// True when ONE x86 line is a probe touch.
@@ -2419,6 +2458,13 @@ fn x86MemoryOperandReachesStackPointer(field: []const u8) bool {
 /// a spill, and accepting it would let any function with one claim to
 /// be probed, which is the failure mode that switches a security gate
 /// off while leaving it green.
+///
+/// WHERE it lands is the other half, and it is decided by
+/// `x86MemoryOperandReachesStackPointer` over both addressing axes —
+/// displacement sign and index presence. See that function for the
+/// exhaustive four-case enumeration; the short version is that an
+/// access reaches only when its effective address is provably at or
+/// below SP, and `(%rsp,%rax)` is not, however empty its displacement.
 fn lineIsX86ProbeTouch(line: []const u8) bool {
     const parts = splitInstruction(line) orelse return false;
     if (syntaxOf(parts.operands) != .x86_att) return false;
