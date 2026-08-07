@@ -338,6 +338,20 @@ pub const stack_probe_stride_bytes: u32 = 4096;
 ///   * `x86`, `x86_64`
 ///   * `aarch64`, `aarch64_be`
 ///
+/// "Asserted continuously" is a claim about the DECODER as much as
+/// about the cells, and it was only half true until P0-14 round 3. The
+/// cells ran for x86_64 from the start, but `collectSpSteps` and
+/// `listingHasProbeTouch` decoded AArch64 only, so on the x86 half they
+/// returned nothing for a listing full of `subq $0x18000, %rsp` and the
+/// stride assertion passed VACUOUSLY — the admitted set was larger than
+/// the set the analysis could actually read. Both decoders now cover
+/// x86/x86_64 register-source, immediate, and mask SP writes plus both
+/// backends' probe forms, so the admitted set and the
+/// disassembly-verified set are once again the same set. Keep them that
+/// way: an arch admitted here without a decoder that reads its
+/// instructions is worse than an honest refusal, because it reports
+/// clean rather than reporting nothing.
+///
 /// NOT admitted, despite their LLVM backends implementing
 /// `hasInlineStackProbe` in LLVM 21 (`PPCFrameLowering.cpp`,
 /// `RISCVFrameLowering.cpp`, `SystemZFrameLowering.cpp`): `powerpc`,
