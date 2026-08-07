@@ -1303,6 +1303,24 @@ fn fieldIsMemoryReference(field: []const u8) bool {
 /// that edge is how a genuine SP-derived descent gets mistaken for a
 /// stack switch. The exceptions are the pure writers: the `mov` family
 /// and `lea` compute their result entirely from the source operand.
+/// True when an x86 mnemonic DEREFERENCES a memory operand — reads or
+/// writes the bytes the operand addresses — rather than computing the
+/// address itself.
+///
+/// The distinction decides whether an SP-based memory operand carries
+/// the stack pointer's VALUE into the result. For a dereferencing
+/// instruction it does not: `movq 0x8(%rsp), %rax` yields whatever was
+/// stored there, which is data with its own unrelated provenance. For
+/// `lea` it does: the instruction's entire purpose is to compute the
+/// address, and an address formed from `%rsp` is SP arithmetic.
+///
+/// `lea` is the only x86 instruction that takes a memory operand and
+/// does not touch memory — which is exactly why it is the one the
+/// blanket skip got wrong.
+fn x86MnemonicDereferencesMemory(mnemonic: []const u8) bool {
+    return !std.mem.startsWith(u8, mnemonic, "lea");
+}
+
 fn x86MnemonicReadsDestination(mnemonic: []const u8) bool {
     if (std.mem.startsWith(u8, mnemonic, "mov")) return false;
     if (std.mem.startsWith(u8, mnemonic, "lea")) return false;
@@ -1397,6 +1415,17 @@ fn x86InstructionIsLoad(mnemonic: []const u8, operands: []const u8) bool {
 /// them here as well would double-count every fixed-frame prologue.
 fn x86MovIntoStackPointerSource(mnemonic: []const u8, operands: []const u8) ?u8 {
     if (x86MnemonicWritesNothing(mnemonic)) return null;
+    // `subq`/`andq` into SP are the in-place decrements: the step
+    // decoder owns them, and routing them here as well would
+    // double-count every fixed-frame prologue.
+    //
+    // `add` is deliberately NOT excluded wholesale. `addq $-imm, %rsp`
+    // is an in-place descent the step decoder owns, but `addq %r11,
+    // %rsp` is a REGISTER-source install whose magnitude lives in the
+    // register — the x86 twin of `add sp, x9, x10` — and excluding it
+    // here would lose the only arm that can classify it. The immediate
+    // form is filtered below by the same `%`-prefix test that already
+    // rejects `addq $0x18000, %rsp`.
     if (std.mem.startsWith(u8, mnemonic, "sub")) return null;
     if (std.mem.startsWith(u8, mnemonic, "and")) return null;
 
@@ -1419,6 +1448,16 @@ fn x86MovIntoStackPointerSource(mnemonic: []const u8, operands: []const u8) ?u8 
     const source = first_source orelse return null;
     const base = operandBaseRegisterText(source);
     if (base.len == 0 or base[0] != '%') return null;
+
+    // An SP-BASED source is not an install: the value being written IS
+    // the stack pointer plus a displacement this line carries, which the
+    // step decoder reads directly. `leaq -0x18000(%rsp), %rsp` reaches
+    // here with a base of `%rsp`, and answering `.rsp` sends a bounded
+    // 98304-byte descent into a provenance walk with nothing to walk —
+    // which resolves to `stack_switch` and reports no step at all. The
+    // step decoder owns every self-referential SP write.
+    if (isX86StackPointer(base)) return null;
+
     return parseX86RegisterNumber(base);
 }
 
@@ -1516,12 +1555,25 @@ fn instructionReadsStackPointer(mnemonic: []const u8, operands: []const u8) bool
                 if (is_last and field_count >= 2 and !x86MnemonicReadsDestination(mnemonic)) {
                     continue;
                 }
-                // A memory operand BASED on SP does not carry SP's
-                // value: `movq 0x8(%rsp), %rax` loads what is stored
-                // there. The load arm handles that; treating it as
-                // SP-derived would call every frame reload a descent.
-                if (fieldIsMemoryReference(field)) continue;
-                if (isX86StackPointer(std.mem.trim(u8, field, " \t\r"))) return true;
+                // A memory operand based on SP is skipped only when the
+                // mnemonic DEREFERENCES it. `movq 0x8(%rsp), %rax` loads
+                // what is STORED at that address, so its result is data
+                // rather than SP; the load arm handles it, and treating
+                // it as SP-derived would call every frame reload a
+                // descent — and every fiber context switch too.
+                //
+                // `lea` is the exception, and dropping the edge for it
+                // was a live hole: `lea` does not dereference anything.
+                // Its result IS the address, and the address of
+                // `-0x18000(%rsp)` is the stack pointer minus 98304. A
+                // blanket skip made `leaq -0x18000(%rsp), %r11` followed
+                // by `movq %r11, %rsp` classify as a stack SWITCH — a 24
+                // guard-page unprobed descent read as a jump to an
+                // unrelated stack.
+                if (fieldIsMemoryReference(field) and x86MnemonicDereferencesMemory(mnemonic)) {
+                    continue;
+                }
+                if (isX86StackPointer(operandBaseRegisterText(field))) return true;
             }
             return false;
         },
@@ -1863,8 +1915,14 @@ fn decodeX86InPlaceSpStep(line: []const u8) ?SpStep {
                 .text = line,
             };
         }
-        // objdump renders negatives with a leading `-`, which cannot be
-        // a decrement magnitude.
+        // A NEGATIVE immediate under `sub` is an ASCENT — `rsp -= -n` is
+        // `rsp += n` — and is deliberately not a step. This early return
+        // is the MIRROR IMAGE of the `add` arm below, where a negative
+        // immediate is a DESCENT. The asymmetry is why the two arms are
+        // written separately rather than sharing a magnitude parser: a
+        // shared `|imm|` reading would turn this ascent into a reported
+        // violation and the `add` descent into silence, which is exactly
+        // backwards in both directions at once.
         if (source.len < 2 or source[1] == '-') return null;
         const immediate = std.fmt.parseInt(u64, source[1..], 0) catch return null;
         return .{
@@ -1873,6 +1931,29 @@ fn decodeX86InPlaceSpStep(line: []const u8) ?SpStep {
             .dynamic = false,
             .text = line,
         };
+    }
+
+    // `addq`/`addl` — the epilogue when the immediate is POSITIVE, and a
+    // DESCENT of |imm| when it is negative. objdump renders the negative
+    // form signed (`addq $-0x18000, %rsp`), with the unsigned encoding
+    // in the annotation already stripped above.
+    if (std.mem.eql(u8, parts.mnemonic, "addq") or std.mem.eql(u8, parts.mnemonic, "addl")) {
+        if (source.len < 3 or source[0] != '$' or source[1] != '-') return null;
+        const immediate = std.fmt.parseInt(u64, source[2..], 0) catch return null;
+        return .{
+            .address = parseListingAddress(line),
+            .bytes = immediate,
+            .dynamic = false,
+            .text = line,
+        };
+    }
+
+    // `lea` into SP — the `useLeaForSP` subtargets' spelling of the same
+    // frame decrement. LLVM emits it for Atom and Bonnell in place of
+    // `sub`, so a decoder that knows only `sub` reads an entire admitted
+    // subtarget family's prologues as nothing at all.
+    if (std.mem.startsWith(u8, parts.mnemonic, "lea")) {
+        return decodeX86LeaSpStep(line, source);
     }
 
     if (std.mem.eql(u8, parts.mnemonic, "andq") or std.mem.eql(u8, parts.mnemonic, "andl")) {
@@ -1885,6 +1966,58 @@ fn decodeX86InPlaceSpStep(line: []const u8) ?SpStep {
     }
 
     return null;
+}
+
+/// Decode `lea <memory>, %rsp` — an SP write whose new value is the
+/// ADDRESS the memory operand names rather than its contents.
+///
+/// `source` is the already-trimmed memory operand. Three outcomes,
+/// decided entirely by its shape:
+///
+///     leaq -0x18000(%rsp), %rsp   ; bounded descent of 98304 bytes
+///     leaq 0x18000(%rsp), %rsp    ; the epilogue — not a step
+///     leaq (%rsp,%rax,4), %rsp    ; index register: unbounded descent
+///
+/// A base register other than SP is NOT decoded here: `leaq -0x8(%rbp),
+/// %rsp` installs SP from the frame pointer, whose position relative to
+/// the current SP is a provenance question that
+/// `movIntoStackPointerSource` and the classifier own.
+fn decodeX86LeaSpStep(line: []const u8, source: []const u8) ?SpStep {
+    const open = std.mem.indexOfScalar(u8, source, '(') orelse return null;
+    const close = std.mem.lastIndexOfScalar(u8, source, ')') orelse return null;
+    if (close <= open) return null;
+
+    const inside = source[open + 1 .. close];
+    const first_comma = std.mem.indexOfScalar(u8, inside, ',');
+    const base = std.mem.trim(u8, inside[0 .. first_comma orelse inside.len], " \t\r");
+    if (!isX86StackPointer(base)) return null;
+
+    // An INDEX register makes the distance a runtime value, exactly as
+    // `subq %rax, %rsp` does. Unbounded rather than "the displacement",
+    // because the index contributes an unknown amount on top of it.
+    if (first_comma != null) {
+        return .{
+            .address = parseListingAddress(line),
+            .bytes = std.math.maxInt(u64),
+            .dynamic = true,
+            .text = line,
+        };
+    }
+
+    const displacement = std.mem.trim(u8, source[0..open], " \t\r");
+    // No displacement at all (`leaq (%rsp), %rsp`) moves SP nowhere.
+    if (displacement.len == 0) return null;
+    // A POSITIVE displacement is the epilogue: SP moves UP, back through
+    // pages already walked on the way down.
+    if (displacement[0] != '-') return null;
+
+    const magnitude = std.fmt.parseInt(u64, displacement[1..], 0) catch return null;
+    return .{
+        .address = parseListingAddress(line),
+        .bytes = magnitude,
+        .dynamic = false,
+        .text = line,
+    };
 }
 
 fn collectSpSteps(allocator: std.mem.Allocator, listing: []const u8) ![]SpStep {
@@ -2217,10 +2350,26 @@ fn lineIsX86ProbeTouch(line: []const u8) bool {
     const source = std.mem.trim(u8, iter.next() orelse return false, " \t\r");
     const destination = std.mem.trim(u8, iter.next() orelse return false, " \t\r");
 
-    // LLVM: a ZERO store through the stack pointer. The zero matters —
-    // a non-zero immediate store is data being written, not a page
-    // being walked.
-    if (std.mem.startsWith(u8, parts.mnemonic, "mov")) {
+    // LLVM: a ZERO-VALUED write through the stack pointer, in either of
+    // the two spellings it emits. The zero matters — a non-zero
+    // immediate is data being written, not a page being walked.
+    //
+    //     movq $0x0, (%rsp)   ; the FIXED-frame probe loop
+    //     xorq $0x0, (%rsp)   ; the DYNAMIC (alloca/VLA) probe loop
+    //
+    // Both appear in a SINGLE object compiled from a fixed 96 KiB frame
+    // plus a VLA, and the split is by loop shape rather than subtarget:
+    // confirmed at `-march=atom` and `-march=skylake` alike. A
+    // recogniser that knew only the store read every VLA-containing
+    // function as unprobed, which turns each of its dynamic steps into
+    // a reported violation on correctly probed code.
+    //
+    // `xor $0, x` is a probe by the same argument the zero store is: it
+    // moves no information (x ^ 0 == x) and its only architectural
+    // effect is to touch the page.
+    if (std.mem.startsWith(u8, parts.mnemonic, "mov") or
+        std.mem.startsWith(u8, parts.mnemonic, "xor"))
+    {
         if (!std.mem.eql(u8, source, "$0x0") and !std.mem.eql(u8, source, "$0")) return false;
         if (!fieldIsMemoryReference(destination)) return false;
         return isX86StackPointer(operandBaseRegisterText(destination));
