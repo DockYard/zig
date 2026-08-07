@@ -963,16 +963,58 @@ const SpInstallKind = enum {
     descent,
 };
 
-/// The general register a `mov sp, xN` operand names, if the line is one.
+/// The general register that an instruction INSTALLS INTO SP names as
+/// its first source, if the line is such an instruction.
+///
+/// Deliberately general rather than a list of mnemonics. AArch64 writes
+/// SP from a general register in more spellings than `mov`, and each one
+/// is a complete descent when its source is SP-derived:
+///
+///     mov  sp, x0                       ; the dynamic-frame install
+///     orr  sp, x9, xzr                  ; `mov`'s canonical alias
+///     and  sp, x9, #0xffff...ffff0000   ; the OVER-ALIGNED frame
+///     add  sp, x9, x10                  ; register-form addition
+///     sub  sp, x29, #0x20               ; the over-aligned epilogue
+///
+/// So the recogniser is structural: ANY instruction whose destination
+/// field is exactly `sp` and whose first source field is a general
+/// register installs SP from that register, and the reaching-definition
+/// classifier decides whether the value it carries descends within this
+/// frame or moves to another stack.
+///
+/// The one form deliberately excluded is `sub sp, sp, ...`, whose source
+/// is SP itself: that is the ordinary fixed-frame decrement, and
+/// `collectSpSteps` decodes its magnitude directly rather than sending
+/// it through provenance analysis it does not need.
+///
+/// Generalising this way is what makes the decoder complete rather than
+/// a list of spellings someone remembered. A backend that starts
+/// emitting a spelling nobody anticipated still routes through the
+/// classifier, and an unresolvable chain there answers `.descent` — a
+/// loud failure rather than a silent hole.
 fn movIntoStackPointerSource(line: []const u8) ?u8 {
-    const needle = "mov\tsp, ";
-    const at = std.mem.indexOf(u8, line, needle) orelse return null;
-    const operand = std.mem.trim(u8, line[at + needle.len ..], " \t\r");
-    if (operand.len < 2 or operand[0] != 'x') return null;
+    const parts = splitInstruction(line) orelse return null;
+
+    // The destination must be exactly `sp`. A looser "mentions sp" test
+    // would match `add x29, sp, #0x20` (which writes x29) and every
+    // `[sp, #imm]` memory operand, none of which move the stack pointer.
+    const comma = std.mem.indexOfScalar(u8, parts.operands, ',') orelse return null;
+    const destination = std.mem.trim(u8, parts.operands[0..comma], " \t\r");
+    if (!std.mem.eql(u8, destination, "sp")) return null;
+
+    const rest = parts.operands[comma + 1 ..];
+    const source_end = std.mem.indexOfScalar(u8, rest, ',') orelse rest.len;
+    const source = std.mem.trim(u8, rest[0..source_end], " \t\r");
+
+    // `sub sp, sp, ...` — the fixed-frame decrement, decoded by
+    // magnitude elsewhere.
+    if (std.mem.eql(u8, source, "sp")) return null;
+
+    if (source.len < 2 or source[0] != 'x') return null;
     var end: usize = 1;
-    while (end < operand.len and std.ascii.isDigit(operand[end])) end += 1;
-    if (end == 1) return null;
-    return std.fmt.parseInt(u8, operand[1..end], 10) catch null;
+    while (end < source.len and std.ascii.isDigit(source[end])) end += 1;
+    if (end != source.len) return null;
+    return std.fmt.parseInt(u8, source[1..end], 10) catch null;
 }
 
 /// Split an objdump instruction line into its mnemonic and operands.
@@ -1105,6 +1147,36 @@ fn isPlainStackPointerCopy(mnemonic: []const u8, operands: []const u8) bool {
     return std.mem.eql(u8, source, "sp");
 }
 
+/// True when an instruction establishes a frame pointer at a FIXED
+/// POSITIVE offset ABOVE the current stack pointer (`add x29, sp,
+/// #0x20`) — the over-aligned function's frame-record anchor.
+///
+/// This is the second shape that makes a later SP install a RESTORE
+/// rather than a descent. `add x29, sp, #imm` puts x29 strictly at or
+/// above the entry SP, so the epilogue's `sub sp, x29, #imm` lands at or
+/// above where SP already was and cannot descend past anything.
+///
+/// The `add`-with-IMMEDIATE restriction is load-bearing in both
+/// directions. `add x29, sp, x9` (a REGISTER offset) could carry any
+/// runtime value including a negative one, so it is deliberately not
+/// accepted; and `sub x29, sp, #imm` moves DOWN, which is a descent the
+/// classifier must keep reporting. Only the fixed upward offset is safe,
+/// and only that one is matched.
+fn isFixedOffsetAboveStackPointer(mnemonic: []const u8, operands: []const u8) bool {
+    if (!std.mem.eql(u8, mnemonic, "add")) return false;
+    var field_iter = std.mem.splitScalar(u8, operands, ',');
+    _ = field_iter.next() orelse return false; // destination
+    const base = std.mem.trim(u8, field_iter.next() orelse return false, " \t\r");
+    if (!std.mem.eql(u8, base, "sp")) return false;
+    const offset = std.mem.trim(u8, field_iter.next() orelse return false, " \t\r");
+    if (offset.len == 0 or offset[0] != '#') return false;
+    // A shifted immediate is still a fixed positive offset, but it is
+    // not a shape the frame-record anchor uses, and admitting spellings
+    // this analysis has not seen on real output is the wrong direction
+    // to be loose in.
+    return field_iter.next() == null;
+}
+
 /// Classify the `mov sp, xN` at `install_index` in `instruction_lines` by
 /// walking the source register's reaching definitions backwards.
 ///
@@ -1151,6 +1223,13 @@ fn classifyStackPointerInstall(
         const parts = splitInstruction(instruction_lines[defined_at]);
         if (parts) |definition| {
             if (isPlainStackPointerCopy(definition.mnemonic, definition.operands)) {
+                return .frame_pointer_restore;
+            }
+            // The over-aligned function's epilogue: `add x29, sp, #imm`
+            // in the prologue anchored the frame record ABOVE the entry
+            // SP, and `sub sp, x29, #imm` here walks back to it. Both
+            // ends are at or above the entry SP, so nothing descends.
+            if (isFixedOffsetAboveStackPointer(definition.mnemonic, definition.operands)) {
                 return .frame_pointer_restore;
             }
         }
@@ -1613,10 +1692,26 @@ fn totalStaticFrameBytes(allocator: std.mem.Allocator, function_listing: []const
 }
 
 /// Fail on any SP decrement in `function_listing` that exceeds the
-/// probe stride, or that moves SP by a runtime amount. Under the
-/// policy, a compliant prologue reaches a deep frame by REPEATING a
-/// stride-sized step with a touch between each (INV-4), so the large
-/// single step must not exist at all.
+/// probe stride, or that moves SP by a runtime amount with no probe
+/// loop. Under the policy, a compliant prologue reaches a deep frame by
+/// REPEATING a stride-sized step with a touch between each (INV-4), so
+/// the large single step must not exist at all.
+///
+/// The runtime-sized half is conditioned on the function containing a
+/// probe touch, matching the standing Zap gate
+/// (`tools/fiber_stack_probing_gate_test.zig`, `findGuardViolations`).
+/// A runtime-sized SP move is unbounded and therefore a hazard ONLY
+/// when nothing walks the pages on the way down; the compliant
+/// over-aligned prologue reaches its target through a stride-stepping
+/// loop and then installs the already-walked value, and reporting that
+/// as a violation would put a permanent false positive on correctly
+/// probed code — which is how a security gate gets switched off.
+///
+/// The exemption is per-FUNCTION rather than per-step because a probe
+/// loop's touch and the SP install it validates are different
+/// instructions; there is no listing-level way to bind one to the
+/// other, and the fork's own emitted-instruction cells assert the
+/// pairing directly on compiler output.
 fn assertEveryStepWithinStride(
     allocator: std.mem.Allocator,
     function_listing: []const u8,
@@ -1624,8 +1719,10 @@ fn assertEveryStepWithinStride(
 ) !void {
     const steps = try collectSpSteps(allocator, function_listing);
     defer allocator.free(steps);
+    const has_probe_touch = listingHasProbeTouch(function_listing);
     for (steps) |step| {
         if (!step.dynamic and step.bytes <= probe_stride_bytes) continue;
+        if (step.dynamic and has_probe_touch) continue;
         if (step.dynamic) {
             std.debug.print(
                 "\n=== P0-14 UNBOUNDED SP STEP ({s}) ===\n0x{x}: {s}\nmoves SP by a RUNTIME amount with no probe loop; no static bound can cover it.\n",
