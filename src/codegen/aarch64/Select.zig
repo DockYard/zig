@@ -7784,6 +7784,13 @@ pub fn layout(
         const stack_size_lo: u12 = @truncate(stack_size >> 0);
         const stack_size_hi: u12 = @truncate(stack_size >> 12);
         if (mod.stack_check) {
+            // The probe loop below descends one `lsl #12` step (4096
+            // bytes) per touch. That stride must match the one the LLVM
+            // path pins through `stack-probe-size`, or an object built by
+            // this backend would carry a weaker guarantee than an
+            // otherwise-identical LLVM-built one. The shift is baked into
+            // the encoding, so assert rather than parameterise.
+            comptime assert(target_util.stack_probe_stride_bytes == 1 << 12);
             if (stack_size_hi > 2) {
                 try isel.movImmediate(.ip1, stack_size_hi);
                 const loop_label = isel.instructions.items.len;
@@ -12531,6 +12538,7 @@ const Package = @import("../../Package.zig");
 const Register = codegen.aarch64.encoding.Register;
 const Select = @This();
 const std = @import("std");
+const target_util = @import("../../target.zig");
 const tracking_log = std.log.scoped(.tracking);
 const wip_mir_log = std.log.scoped(.@"wip-mir");
 const Zcu = @import("../../Zcu.zig");

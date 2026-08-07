@@ -22,73 +22,14 @@ comptime {
             symbol(&__chkstk, "__chkstk");
         }
     }
-
-    switch (arch) {
-        .x86,
-        .x86_64,
-        => {
-            symbol(&zig_probe_stack, "__zig_probe_stack");
-        },
-        else => {},
-    }
 }
 
-// Zig's own stack-probe routine (available only on x86 and x86_64)
-pub fn zig_probe_stack() callconv(.naked) void {
-    @setRuntimeSafety(false);
-
-    // Versions of the Linux kernel before 5.1 treat any access below SP as
-    // invalid so let's update it on the go, otherwise we'll get a segfault
-    // instead of triggering the stack growth.
-
-    switch (arch) {
-        .x86_64 => {
-            // %rax = probe length, %rsp = stack pointer
-            asm volatile (
-                \\        push   %%rcx
-                \\        mov    %%rax, %%rcx
-                \\        cmp    $0x1000,%%rcx
-                \\        jb     2f
-                \\ 1:
-                \\        sub    $0x1000,%%rsp
-                \\        orl    $0,16(%%rsp)
-                \\        sub    $0x1000,%%rcx
-                \\        cmp    $0x1000,%%rcx
-                \\        ja     1b
-                \\ 2:
-                \\        sub    %%rcx, %%rsp
-                \\        orl    $0,16(%%rsp)
-                \\        add    %%rax,%%rsp
-                \\        pop    %%rcx
-                \\        ret
-            );
-        },
-        .x86 => {
-            // %eax = probe length, %esp = stack pointer
-            asm volatile (
-                \\        push   %%ecx
-                \\        mov    %%eax, %%ecx
-                \\        cmp    $0x1000,%%ecx
-                \\        jb     2f
-                \\ 1:
-                \\        sub    $0x1000,%%esp
-                \\        orl    $0,8(%%esp)
-                \\        sub    $0x1000,%%ecx
-                \\        cmp    $0x1000,%%ecx
-                \\        ja     1b
-                \\ 2:
-                \\        sub    %%ecx, %%esp
-                \\        orl    $0,8(%%esp)
-                \\        add    %%eax,%%esp
-                \\        pop    %%ecx
-                \\        ret
-            );
-        },
-        else => {},
-    }
-
-    unreachable;
-}
+// Non-Windows stack probing needs no compiler_rt routine: `codegen/llvm.zig`
+// requests probing through `probe-stack="inline-asm"`, which lowers to an
+// in-prologue descend-and-touch loop on every architecture that supports it,
+// and the self-hosted aarch64 / x86_64 backends emit their own loops. The
+// Windows `__chkstk` family above is a separate mechanism mandated by that
+// platform's ABI and is still required.
 
 fn win_probe_stack_only() void {
     @setRuntimeSafety(false);

@@ -295,11 +295,66 @@ pub fn selfHostedBackendIsAsRobustAsLlvm(target: *const std.Target) bool {
     return false;
 }
 
+/// The stack-probe stride: the maximum distance the stack pointer may
+/// travel between two consecutive probe touches in a checked prologue.
+///
+/// Stack-clash protection works by never letting SP skip past a guard
+/// region untouched, so the stride must not exceed the smallest guard
+/// region the emitted code can ever run against. A guard is at minimum
+/// one OS page, and 4096 is the smallest page size across supported
+/// targets (Linux 4 KiB; Darwin/aarch64 uses 16 KiB, which this stride
+/// also satisfies). Backends that emit probes — the LLVM path via the
+/// `stack-probe-size` function attribute, and the self-hosted aarch64
+/// and x86_64 backends via their own prologue loops — must all use this
+/// value so the guarantee does not depend on which backend compiled a
+/// given object.
+pub const stack_probe_stride_bytes: u32 = 4096;
+
+/// Whether `Package.Module.stack_check` can be honoured for `target`
+/// under `backend`.
+///
+/// For `stage2_llvm` this must agree with the set of LLVM backends that
+/// implement `TargetLowering::hasInlineStackProbe`, because
+/// `codegen/llvm.zig` requests probing exclusively through the
+/// `probe-stack="inline-asm"` function attribute. In LLVM 21 that set is
+/// AArch64, PowerPC, RISC-V, SystemZ, and X86; every other backend
+/// silently ignores the attribute, which would turn a stack-check
+/// request into a no-op — the failure mode a security-relevant knob must
+/// never have.
+///
+/// The list was established from LLVM 21's own sources: each of those
+/// five overrides `hasInlineStackProbe` (returning true only for the
+/// `inline-asm` value) and each honours it for FIXED frames as well as
+/// dynamic allocations — `AArch64MachineFunctionInfo.cpp`,
+/// `RISCVFrameLowering.cpp`, `PPCFrameLowering.cpp`,
+/// `SystemZFrameLowering.cpp`. x86, x86_64, aarch64, and aarch64_be were
+/// additionally confirmed by inspecting emitted assembly for fixed
+/// frames spanning the stride boundary (4088/4096/4104/8192/65536 bytes)
+/// and a runtime-sized alloca.
+///
+/// Windows and UEFI stay excluded even on those architectures: there the
+/// platform ABI mandates probing through `__chkstk` / `_alloca`, LLVM
+/// routes those targets down `hasStackProbeSymbol` instead, and AArch64
+/// additionally rejects `inline-asm` outright when
+/// `Subtarget.isTargetWindows()`.
 pub fn supportsStackProbing(target: *const std.Target, backend: std.builtin.CompilerBackend) bool {
     return switch (backend) {
         .stage2_aarch64, .stage2_x86_64 => true,
         .stage2_llvm => target.os.tag != .windows and target.os.tag != .uefi and
-            (target.cpu.arch == .x86 or target.cpu.arch == .x86_64),
+            switch (target.cpu.arch) {
+                .x86,
+                .x86_64,
+                .aarch64,
+                .aarch64_be,
+                .powerpc,
+                .powerpc64,
+                .powerpc64le,
+                .riscv32,
+                .riscv64,
+                .s390x,
+                => true,
+                else => false,
+            },
         else => false,
     };
 }

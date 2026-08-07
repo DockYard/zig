@@ -1283,9 +1283,38 @@ pub const Object = struct {
 
         // TODO: disable this if safety is off for the function scope
         if (owner_mod.stack_check) {
+            // `inline-asm` is the one probing mechanism every LLVM
+            // backend that supports stack probing at all understands
+            // (see `target.supportsStackProbing`, which is the gate that
+            // decides whether `stack_check` may be true here). It lowers
+            // to a stride-sized `sub` / touch loop in the prologue with
+            // no libcall, so it needs no compiler_rt symbol and works
+            // identically on every supported architecture.
+            //
+            // The alternative spelling — naming a probe helper routine
+            // instead — is strictly worse: LLVM's AArch64 backend aborts
+            // the compiler outright on any non-`inline-asm` value
+            // ("Unsupported stack probing method",
+            // `AArch64FunctionInfo::AArch64FunctionInfo`), and a named
+            // routine would have to exist for every supported
+            // architecture rather than none. One mechanism for the whole
+            // matrix is both the safer and the simpler contract.
             try attributes.addFnAttr(.{ .string = .{
                 .kind = try o.builder.string("probe-stack"),
-                .value = try o.builder.string("__zig_probe_stack"),
+                .value = try o.builder.string("inline-asm"),
+            } }, &o.builder);
+            // Pin the probe stride rather than inheriting LLVM's
+            // per-target default. The stride is the maximum distance SP
+            // may travel between two touches, so it must not exceed the
+            // smallest guard region the emitted code can ever run
+            // against. 4096 is the minimum page size across supported
+            // targets, so a stride-sized step can never clear a
+            // one-page guard anywhere. (It also happens to equal LLVM's
+            // own default on these backends; stating it makes the
+            // guarantee independent of that default changing.)
+            try attributes.addFnAttr(.{ .string = .{
+                .kind = try o.builder.string("stack-probe-size"),
+                .value = try o.builder.fmt("{d}", .{target_util.stack_probe_stride_bytes}),
             } }, &o.builder);
         } else if (target.os.tag == .uefi) {
             try attributes.addFnAttr(.{ .string = .{

@@ -300,43 +300,37 @@ test "P0-14: the object-compile ABI carries a stack-check policy" {
     // effective policy, because a single unprobed object in the link
     // defeats the invariant.
     //
-    // Today there is no way to state it. `zap_fork_compile_zig_to_object`
-    // — the primitive that builds the kernel object — takes debug-info,
-    // frame-pointer, CPU-features, and libc decisions, and NO stack-check
-    // parameter; `compileToObjectImpl` passes only `.resolved_target` to
-    // `Package.Module.create`. So INV-3 is structurally unreachable
-    // regardless of what `target.zig` and `codegen/llvm.zig` do.
+    // Before the fix there was no way to state it:
+    // `zap_fork_compile_zig_to_object` — the primitive that builds the
+    // kernel object — took debug-info, frame-pointer, CPU-features, and
+    // libc decisions, and NO stack-check parameter, while
+    // `compileToObjectImpl` passed only `.resolved_target` to
+    // `Package.Module.create`. So INV-3 was structurally unreachable
+    // regardless of what `target.zig` and `codegen/llvm.zig` did.
     //
-    // This cell demands the carrier exist, following the established
+    // The carrier follows the established
     // `DebugInfoPolicy`/`FramePointerPolicy` pattern: a u8-backed enum
     // with a `default` zero value, so an older embedder linked against a
     // newer fork keeps historical behaviour rather than aborting.
-    if (!stack_check_policy_exists) {
-        std.debug.print(
-            "\n=== P0-14 NO STACK-CHECK ABI (INV-3 / DEFECT-7) ===\n" ++
-                "zir_api exposes no `StackCheckPolicy`, and `zap_fork_compile_zig_to_object`\n" ++
-                "takes no stack-check parameter, so the concurrency-kernel object cannot be\n" ++
-                "told to probe no matter what the backend supports.\n",
-            .{},
-        );
-        return error.TestUnexpectedResult;
-    }
-
-    const Policy = @field(zir_api, "StackCheckPolicy");
+    const Policy = zir_api.StackCheckPolicy;
     try std.testing.expectEqual(u8, @typeInfo(Policy).@"enum".tag_type);
-    try std.testing.expectEqual(@as(u8, 0), @intFromEnum(@field(Policy, "default")));
+    try std.testing.expectEqual(@as(u8, 0), @intFromEnum(Policy.default));
     // `on` and `off` are the two explicit decisions a caller can pin;
     // `default` defers to the per-module derivation.
     try std.testing.expect(@hasField(Policy, "on"));
     try std.testing.expect(@hasField(Policy, "off"));
-}
 
-/// Whether the fork exposes the stack-check ABI carrier yet. Every cell
-/// that would have to NAME `zir_api.StackCheckPolicy` is written against
-/// this flag so its absence is a reported test failure rather than a
-/// compile error that blocks the whole test binary — the other P0-14
-/// cells must still be able to report their own red.
-const stack_check_policy_exists = @hasDecl(zir_api, "StackCheckPolicy");
+    // The carrier must actually reach BOTH separately linked objects,
+    // which is the whole point of INV-3. Naming the parameters here
+    // means a future refactor that drops one of them fails this cell
+    // rather than silently un-probing an object.
+    const object_params = @typeInfo(@TypeOf(zir_api.zap_fork_compile_zig_to_object)).@"fn".params;
+    try std.testing.expectEqual(Policy, object_params[object_params.len - 1].type.?);
+    try std.testing.expectEqual(
+        u8,
+        @FieldType(zir_api.ZirCompilationOptions, "stack_check_policy"),
+    );
+}
 
 // ---------------------------------------------------------------------------
 // RED-2 — attribute spelling
@@ -410,10 +404,10 @@ const ObjectTarget = struct {
     }
 };
 
-/// What a cell asks of the object compile. Deliberately a LOCAL enum
-/// rather than `zir_api.StackCheckPolicy`: the cells must be able to
-/// state the request before the ABI carrier exists.
-const StackCheckRequest = enum { on, off };
+/// What a cell asks of the object compile. This is the fork's own ABI
+/// carrier — the type whose ABSENCE was the red signal for DEFECT-7, and
+/// which the cells now name directly.
+const StackCheckRequest = zir_api.StackCheckPolicy;
 
 const aarch64_macos: ObjectTarget = .{ .name = "aarch64-macos", .arch = .aarch64, .os = .macos, .abi = .none };
 const aarch64_linux: ObjectTarget = .{ .name = "aarch64-linux-gnu", .arch = .aarch64, .os = .linux, .abi = .gnu };
@@ -421,16 +415,27 @@ const x86_64_linux: ObjectTarget = .{ .name = "x86_64-linux-gnu", .arch = .x86_6
 
 /// A fixture whose functions span the interesting frame sizes.
 ///
-/// Each buffer's address ESCAPES through `p014Sink`: without the escape
-/// the optimizer proves the buffer dead and deletes the frame entirely,
-/// and the cell would assert on a prologue that no longer exists.
-/// Verified on this tree — with the escape, ReleaseFast keeps
+/// Each buffer's address must genuinely ESCAPE, or the optimizer proves
+/// the buffer dead and deletes the frame, and the cell would assert on a
+/// prologue that no longer exists. `noinline` alone is NOT enough:
+/// interprocedural argument promotion still sees that `p014Sink` only
+/// reads two bytes, rewrites the call to pass those bytes by value, and
+/// the caller's 96 KiB frame vanishes — measured on this tree, where the
+/// whole prologue collapsed to `stp x29, x30, [sp, #-0x10]!`. Storing
+/// the pointer through a volatile global is an operation with observable
+/// side effects that no interprocedural pass may undo, so the frame is
+/// real in every optimize mode. Verified: ReleaseFast then keeps
 /// `sub sp, sp, #0x18, lsl #12` (98304 bytes = 24 strides) followed
-/// immediately by `strb w0, [sp]`: the exact clash shape.
+/// immediately by `strb w0, [sp]` — the exact clash shape.
 const frame_fixture_source =
-    \\/// Consumes the buffer so its address escapes and the frame is
-    \\/// real in every optimize mode.
+    \\/// Where the escaped pointer lands. Volatile so the store cannot
+    \\/// be elided or reasoned through.
+    \\var p014Escape: ?*volatile anyopaque = null;
+    \\
+    \\/// Consumes the buffer so its address escapes observably and the
+    \\/// frame is real in every optimize mode.
     \\pub noinline fn p014Sink(pointer: [*]u8, length: usize) u8 {
+    \\    @as(*volatile ?*volatile anyopaque, &p014Escape).* = @ptrCast(pointer);
     \\    return pointer[0] +% pointer[length - 1];
     \\}
     \\
@@ -461,30 +466,21 @@ const frame_fixture_source =
 ;
 
 /// Compile `frame_fixture_source` for `target` at `optimize` through
-/// the kernel-object primitive, returning the object path.
+/// the kernel-object primitive, returning the object path (owned by the
+/// caller; NUL-terminated because the primitive takes a C string).
 ///
-/// `stack_check` is the policy this program must ADD: today the
-/// primitive has no such parameter, so a `true` request cannot be
-/// expressed and the cells below fail at the call. That compile error
-/// IS the red signal for DEFECT-7 (no ABI carrier for stack-check
-/// policy), and the parameter name here is the contract the fork work
-/// must satisfy.
+/// `stack_check` reaches the primitive as its own trailing parameter —
+/// the ABI carrier whose absence was DEFECT-7. Passing `.on` here is
+/// exactly what Zap's build must be able to say about the concurrency
+/// kernel object, so these cells exercise the production seam rather
+/// than a test-only shortcut.
 fn compileFixtureObject(
     allocator: std.mem.Allocator,
     tmp: *std.testing.TmpDir,
     target: ObjectTarget,
     optimize: zir_api.ZapForkOptimize,
     stack_check: StackCheckRequest,
-) ![]u8 {
-    if (!stack_check_policy_exists) {
-        std.debug.print(
-            "\n=== P0-14 NO STACK-CHECK ABI ({s} {s}) ===\n" ++
-                "`zap_fork_compile_zig_to_object` has no stack-check parameter, so a\n" ++
-                "`{s}` request cannot even be expressed to the kernel-object compile.\n",
-            .{ target.name, @tagName(optimize), @tagName(stack_check) },
-        );
-        return error.TestUnexpectedResult;
-    }
+) ![:0]u8 {
     const io = std.testing.io;
 
     const source_name = "p014_frames.zig";
@@ -505,7 +501,7 @@ fn compileFixtureObject(
     const object_path = try std.fs.path.joinZ(allocator, &.{ tmp_path, object_name });
     errdefer allocator.free(object_path);
 
-    const zig_lib_dir = try testRepoLibDirZ(allocator, io);
+    const zig_lib_dir = try testRepoLibDir(allocator, io);
     defer allocator.free(zig_lib_dir);
 
     const cache_dir = try std.fs.path.joinZ(allocator, &.{ tmp_path, "cache" });
@@ -516,27 +512,20 @@ fn compileFixtureObject(
     @memset(&diagnostic_buffer, 0);
 
     const wire_target = target.wire();
-    // The trailing argument is the policy this program must add. It is
-    // spelled through `@call` with a comptime-built argument tuple so
-    // the source stays compilable before the parameter exists (the
-    // guard above has already failed the cell by then).
-    const result = if (comptime stack_check_policy_exists)
-        @call(.auto, zir_api.zap_fork_compile_zig_to_object, .{
-            source_path.ptr,
-            &wire_target,
-            optimize,
-            object_path.ptr,
-            diagnostic_buffer[0..].ptr,
-            diagnostic_buffer.len,
-            zig_lib_dir.ptr,
-            cache_dir.ptr,
-            cache_dir.ptr,
-            @as(?[*:0]const u8, null),
-            zir_api.ZapForkLinkLibc.default,
-            @field(@field(zir_api, "StackCheckPolicy"), @tagName(stack_check)),
-        })
-    else
-        unreachable;
+    const result = zir_api.zap_fork_compile_zig_to_object(
+        source_path.ptr,
+        &wire_target,
+        optimize,
+        object_path.ptr,
+        diagnostic_buffer[0..].ptr,
+        diagnostic_buffer.len,
+        zig_lib_dir.ptr,
+        cache_dir.ptr,
+        cache_dir.ptr,
+        null,
+        .default,
+        stack_check,
+    );
     if (result != .Ok) {
         std.debug.print(
             "\n=== P0-14 ({s} {s} stack_check={s}): object compile failed: {s} ===\n{s}\n",
@@ -551,19 +540,22 @@ fn compileFixtureObject(
         return error.TestUnexpectedResult;
     }
 
-    return allocator.dupe(u8, object_path);
+    return object_path;
 }
 
-/// The repo's `lib/` directory as a NUL-terminated path, mirroring
-/// `testRepoLibDir` (which the zir_api cells use) for the C-ABI call.
-fn testRepoLibDirZ(allocator: std.mem.Allocator, io: std.Io) ![:0]u8 {
+/// The repo's `lib/` directory as a NUL-terminated path, so it can be
+/// passed straight to the C-ABI object-compile primitive. Mirrors
+/// `zir_api.testRepoLibDir`, which its own cells use for the same
+/// purpose; both fall back to a path derived from `@src()` so the cells
+/// work when the test binary's cwd is not the repo root.
+fn testRepoLibDir(allocator: std.mem.Allocator, io: std.Io) ![:0]u8 {
     const cwd = std.Io.Dir.cwd();
-    return cwd.realPathFileAllocZ(io, "lib", allocator) catch |err| switch (err) {
+    return cwd.realPathFileAlloc(io, "lib", allocator) catch |err| switch (err) {
         error.FileNotFound => blk: {
             const src_dir = std.fs.path.dirname(@src().file) orelse break :blk error.FileNotFound;
             const lib_path = try std.fs.path.join(allocator, &.{ src_dir, "..", "lib" });
             defer allocator.free(lib_path);
-            break :blk cwd.realPathFileAllocZ(io, lib_path, allocator);
+            break :blk cwd.realPathFileAlloc(io, lib_path, allocator);
         },
         else => err,
     };
@@ -626,9 +618,17 @@ fn collectSpSteps(allocator: std.mem.Allocator, listing: []const u8) ![]SpStep {
 
         // x86_64: `subq\t$0x18000, %rsp` or `subq\t%rax, %rsp`.
         if (std.mem.indexOf(u8, line, "subq\t")) |sub_at| {
-            const operand = line[sub_at + "subq\t".len ..];
+            const raw_operand = line[sub_at + "subq\t".len ..];
+            // Drop objdump's trailing `# imm = ...` annotation, then
+            // require the DESTINATION to be exactly `%rsp`. A looser
+            // "mentions %rsp anywhere" test would also match memory
+            // operands like `subq $0x10, 0x8(%rsp)`, which do not move
+            // the stack pointer at all and would be reported as
+            // violations that do not exist.
+            const comment_at = std.mem.indexOfScalar(u8, raw_operand, '#') orelse raw_operand.len;
+            const operand = std.mem.trim(u8, raw_operand[0..comment_at], " \t");
             if (operand.len == 0) continue;
-            if (std.mem.indexOf(u8, operand, "%rsp") == null) continue;
+            if (!std.mem.endsWith(u8, operand, ", %rsp")) continue;
             if (operand[0] != '$') {
                 try steps.append(allocator, .{
                     .address = parseListingAddress(line),
@@ -653,10 +653,29 @@ fn collectSpSteps(allocator: std.mem.Allocator, listing: []const u8) ![]SpStep {
 }
 
 /// Extract the disassembly of ONE function from an objdump listing —
-/// from the label line naming `symbol` to the next label. Handles both
-/// the Mach-O (`_name:`) and ELF (`<name>:`) label spellings.
+/// from the label line naming `symbol` to the next label that starts a
+/// DIFFERENT function. Handles both the Mach-O (`_name:`) and ELF
+/// (`<name>:`) label spellings.
+///
+/// "Different function" is the load-bearing part. One address routinely
+/// carries several labels: an exported Zig function appears under both
+/// its mangled and its `export` name, which objdump prints as two
+/// consecutive label lines —
+///
+/// ```
+///   _p014_frames.p014FrameSmallDeep:
+///   _p014FrameSmallDeep:
+///          0:  ...
+/// ```
+///
+/// A rule of "the next label ends it" therefore returns an EMPTY slice
+/// for every exported function, which reads to the caller as "this
+/// function has no probes" — a silent false failure, and, had the
+/// polarity been reversed, a silently vacuous pass. So a label only ends
+/// the function once at least one instruction line has been seen.
 fn extractFunctionListing(listing: []const u8, symbol: []const u8) ?[]const u8 {
     var start: ?usize = null;
+    var saw_instruction = false;
     var offset: usize = 0;
     var line_iter = std.mem.splitScalar(u8, listing, '\n');
     while (line_iter.next()) |raw_line| {
@@ -665,9 +684,16 @@ fn extractFunctionListing(listing: []const u8, symbol: []const u8) ?[]const u8 {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         const is_label = line.len != 0 and line[line.len - 1] == ':' and
             std.mem.indexOfScalar(u8, line, '\t') == null;
-        if (!is_label) continue;
-        if (start) |begin| return listing[begin..line_start];
-        if (std.mem.indexOf(u8, line, symbol) != null) start = offset;
+        if (!is_label) {
+            // Instruction lines carry the address/encoding/mnemonic tab
+            // separators; blank lines and section banners do not.
+            if (start != null and std.mem.indexOfScalar(u8, line, '\t') != null) {
+                saw_instruction = true;
+            }
+            continue;
+        }
+        if (start != null and saw_instruction) return listing[start.?..line_start];
+        if (start == null and std.mem.indexOf(u8, line, symbol) != null) start = offset;
     }
     if (start) |begin| return listing[begin..];
     return null;
@@ -696,14 +722,25 @@ fn disassembleObject(
 }
 
 /// True when the listing contains a probe TOUCH: a store or load
-/// through SP whose whole purpose is to fault if the page is a guard.
-/// LLVM's inline-asm lowering emits `str xzr, [sp]` (aarch64) /
-/// `movq $0, (%rsp)` (x86_64); the self-hosted aarch64 backend uses the
-/// `ldr xzr, [sp]` load form. Any of them touches the page.
+/// through the stack pointer whose whole purpose is to fault if the page
+/// is a guard.
+///
+/// LLVM's inline-asm lowering emits `str xzr, [sp]` on aarch64 and a
+/// zero store through `%rsp`/`%esp` on x86; the self-hosted aarch64
+/// backend uses the `ldr xzr, [sp]` load form. Any of them touches the
+/// page, which is all the invariant requires.
+///
+/// The x86 immediate is matched by prefix rather than in full: objdump
+/// renders the zero as `$0x0`, not `$0`, and the addressing mode differs
+/// between 32- and 64-bit. Matching the exact rendered string would make
+/// this predicate answer "no probe" for genuinely probed code — a
+/// false failure here, and a silent pass in any check with the opposite
+/// polarity.
 fn listingHasProbeTouch(listing: []const u8) bool {
     return std.mem.indexOf(u8, listing, "str\txzr, [sp") != null or
         std.mem.indexOf(u8, listing, "ldr\txzr, [sp") != null or
-        std.mem.indexOf(u8, listing, "movq\t$0, (%rsp)") != null;
+        std.mem.indexOf(u8, listing, "movq\t$0x0, (%rsp)") != null or
+        std.mem.indexOf(u8, listing, "movl\t$0x0, (%esp)") != null;
 }
 
 /// Fail on any SP decrement in `function_listing` that exceeds the

@@ -156,6 +156,7 @@ pub export fn zir_compilation_create(
         false,
         .default,
         .default,
+        .default,
     ) catch null;
 }
 
@@ -219,6 +220,71 @@ fn framePointerPolicyFromU8(value: u8) error{InvalidPolicy}!FramePointerPolicy {
     };
 }
 
+/// Stack-clash protection policy for a compilation's root module.
+///
+/// When on, every function the compilation emits gets a prologue that
+/// descends to its final stack pointer one probe stride at a time,
+/// touching each intervening page (see
+/// `target.stack_probe_stride_bytes`). That makes a guard page an
+/// effective boundary: a frame larger than the guard can no longer step
+/// over it in one instruction and store into whatever mapping lies
+/// below. Without it, a guard page only catches frames that happen to be
+/// smaller than the guard.
+///
+/// This must be statable for EVERY separately linked object an embedder
+/// produces — a single unprobed object in the final link defeats the
+/// property for whatever runs in it — which is why it appears both on
+/// the compilation-create family and on
+/// `zap_fork_compile_zig_to_object`.
+///
+/// Functions whose whole frame is below one stride are unaffected: the
+/// backends emit no probe for them, so the cost falls exactly on the
+/// frames that create the hazard.
+pub const StackCheckPolicy = enum(u8) {
+    /// Defer to the per-module derivation in `Package.Module.create`,
+    /// which enables probing in safe optimize modes and on targets that
+    /// support it. This is the zero value, so an embedder built against
+    /// an older ABI keeps its historical behaviour.
+    default = 0,
+    /// Probe in every optimize mode. Stack-clash protection is a memory
+    /// boundary rather than a safety check, so a caller that wants the
+    /// boundary wants it in ReleaseFast too.
+    on = 1,
+    /// Never probe. Requesting this waives the boundary for every object
+    /// in the resulting link.
+    off = 2,
+};
+
+/// Safe `u8` -> `StackCheckPolicy` conversion. Mirrors
+/// `debugInfoPolicyFromU8` / `framePointerPolicyFromU8`.
+fn stackCheckPolicyFromU8(value: u8) error{InvalidPolicy}!StackCheckPolicy {
+    return switch (value) {
+        0 => .default,
+        1 => .on,
+        2 => .off,
+        else => error.InvalidPolicy,
+    };
+}
+
+/// Project a `StackCheckPolicy` onto `Package.Module.Create`'s
+/// `inherited.stack_check` tri-state: `null` keeps the per-module
+/// derivation, `true`/`false` pin the decision regardless of optimize
+/// mode.
+///
+/// Note the asymmetry `Package.Module.create` gives these two: an
+/// explicit `true` on a target that cannot probe is an ERROR
+/// (`error.StackCheckUnsupportedByTarget`), whereas `null` silently
+/// resolves to false there. That is the correct shape for a security
+/// knob — a caller that asked for the boundary and cannot have it must
+/// find out — so this helper deliberately does not soften it.
+fn stackCheckOverride(policy: StackCheckPolicy) ?bool {
+    return switch (policy) {
+        .default => null,
+        .on => true,
+        .off => false,
+    };
+}
+
 /// V2 of `zir_compilation_create` with an explicit debug-info
 /// policy. Identical semantics to the V1 version when
 /// `debug_info_policy == 0` (default). See `DebugInfoPolicy`.
@@ -250,6 +316,7 @@ pub export fn zir_compilation_create_v2(
         null,
         false,
         policy,
+        .default,
         .default,
     ) catch null;
 }
@@ -285,6 +352,7 @@ pub export fn zir_compilation_create_incremental(
         true,
         .default,
         .default,
+        .default,
     ) catch null;
 }
 
@@ -318,6 +386,7 @@ pub export fn zir_compilation_create_incremental_v2(
         null,
         true,
         policy,
+        .default,
         .default,
     ) catch null;
 }
@@ -361,6 +430,7 @@ pub export fn zir_compilation_create_cross(
         false,
         .default,
         .default,
+        .default,
     ) catch null;
 }
 
@@ -398,6 +468,7 @@ pub export fn zir_compilation_create_cross_v2(
         cpu_str,
         false,
         policy,
+        .default,
         .default,
     ) catch null;
 }
@@ -438,6 +509,7 @@ pub export fn zir_compilation_create_cross_incremental(
         true,
         .default,
         .default,
+        .default,
     ) catch null;
 }
 
@@ -475,6 +547,7 @@ pub export fn zir_compilation_create_cross_incremental_v2(
         cpu_str,
         true,
         policy,
+        .default,
         .default,
     ) catch null;
 }
@@ -526,6 +599,7 @@ pub export fn zir_compilation_create_v3(
         false,
         dbg_policy,
         fp_policy,
+        .default,
     ) catch null;
 }
 
@@ -563,6 +637,7 @@ pub export fn zir_compilation_create_incremental_v3(
         true,
         dbg_policy,
         fp_policy,
+        .default,
     ) catch null;
 }
 
@@ -604,6 +679,7 @@ pub export fn zir_compilation_create_cross_v3(
         false,
         dbg_policy,
         fp_policy,
+        .default,
     ) catch null;
 }
 
@@ -645,6 +721,138 @@ pub export fn zir_compilation_create_cross_incremental_v3(
         true,
         dbg_policy,
         fp_policy,
+        .default,
+    ) catch null;
+}
+
+// ---------------------------------------------------------------------------
+// V4 ABI — size-prefixed options struct
+// ---------------------------------------------------------------------------
+//
+// V1 -> V2 -> V3 grew by appending one trailing policy byte per
+// version, across FOUR near-identical exports (native/cross ×
+// one-shot/incremental). That is 12 exports carrying three policies,
+// and every new policy multiplies by four again. V4 stops the
+// accretion: one export taking one size-prefixed struct, with the
+// native/cross and one-shot/incremental distinctions demoted to fields.
+//
+// Forward and backward compatibility come from `struct_size` rather
+// than from a version number. The fork reads only the fields the
+// caller's `struct_size` actually covers and defaults the rest, so a
+// caller built against an older header keeps historical behaviour for
+// fields it never heard of, and a caller built against a newer header
+// running against an older fork is rejected cleanly rather than having
+// its trailing fields silently ignored. Adding a policy in future is a
+// field append with no new export and no change for existing callers.
+
+/// Options for `zir_compilation_create_v4`.
+///
+/// `struct_size` MUST be set to the size of the struct the caller was
+/// compiled against (`@sizeOf(ZirCompilationOptions)` / `sizeof`). It is
+/// the compatibility mechanism, not a formality: see the block comment
+/// above.
+///
+/// Field order is pointers-last so the scalar prefix stays densely
+/// packed and the layout is stable as fields are appended.
+pub const ZirCompilationOptions = extern struct {
+    /// `@sizeOf` the struct as the CALLER knows it.
+    struct_size: u32,
+    /// `std.builtin.OutputMode` as a raw tag byte.
+    output_mode: u8,
+    /// `std.builtin.OptimizeMode` as a raw tag byte.
+    optimize_mode: u8,
+    is_dynamic: bool,
+    link_libc: bool,
+    /// See `DebugInfoPolicy`.
+    debug_info_policy: u8,
+    /// See `FramePointerPolicy`.
+    frame_pointer_policy: u8,
+    /// See `StackCheckPolicy`.
+    stack_check_policy: u8,
+    /// Reuse the context across repeated `injectAndUpdate` calls.
+    /// Equivalent to choosing the `_incremental` export under V1-V3.
+    incremental: bool,
+    zig_lib_dir: [*:0]const u8,
+    local_cache_dir: [*:0]const u8,
+    global_cache_dir: [*:0]const u8,
+    output_path: [*:0]const u8,
+    root_name: [*:0]const u8,
+    /// Null targets the host. Equivalent to choosing the non-`_cross`
+    /// export under V1-V3.
+    target_triple: ?[*:0]const u8,
+    /// Null uses the resolved triple's default CPU.
+    cpu_features: ?[*:0]const u8,
+};
+
+/// The smallest `struct_size` that can describe a usable compilation:
+/// everything through `root_name`. A caller passing less than this has
+/// not supplied the paths, so there is nothing to default to.
+const zir_compilation_options_min_size: u32 = @offsetOf(ZirCompilationOptions, "root_name") +
+    @sizeOf([*:0]const u8);
+
+/// Read `field` from `options` if the caller's `struct_size` covers it,
+/// otherwise `null` (meaning: the caller predates the field, use the
+/// historical default).
+fn optionalOption(
+    options: *const ZirCompilationOptions,
+    comptime field: []const u8,
+) ?@FieldType(ZirCompilationOptions, field) {
+    const field_end = @offsetOf(ZirCompilationOptions, field) +
+        @sizeOf(@FieldType(ZirCompilationOptions, field));
+    if (options.struct_size < field_end) return null;
+    return @field(options, field);
+}
+
+/// Create a compilation context from a size-prefixed options struct.
+///
+/// Supersedes the V1-V3 create families, which remain for callers that
+/// have not migrated. Returns null on failure, including when
+/// `struct_size` is too small to describe a compilation or larger than
+/// this fork understands (a caller from the future, whose extra fields
+/// would otherwise be silently dropped).
+pub export fn zir_compilation_create_v4(options: *const ZirCompilationOptions) ?*ZirContext {
+    if (options.struct_size < zir_compilation_options_min_size) {
+        logErr(
+            "zir_compilation_create_v4: struct_size {d} is below the minimum {d}",
+            .{ options.struct_size, zir_compilation_options_min_size },
+        );
+        return null;
+    }
+    if (options.struct_size > @sizeOf(ZirCompilationOptions)) {
+        logErr(
+            "zir_compilation_create_v4: struct_size {d} exceeds this fork's {d}; " ++
+                "the caller is built against a newer ABI whose trailing fields cannot be honored",
+            .{ options.struct_size, @sizeOf(ZirCompilationOptions) },
+        );
+        return null;
+    }
+
+    const dbg_policy: DebugInfoPolicy =
+        debugInfoPolicyFromU8(optionalOption(options, "debug_info_policy") orelse 0) catch .default;
+    const fp_policy: FramePointerPolicy =
+        framePointerPolicyFromU8(optionalOption(options, "frame_pointer_policy") orelse 0) catch .default;
+    const stack_check_policy: StackCheckPolicy =
+        stackCheckPolicyFromU8(optionalOption(options, "stack_check_policy") orelse 0) catch .default;
+
+    const target_triple = optionalOption(options, "target_triple") orelse null;
+    const cpu_features = optionalOption(options, "cpu_features") orelse null;
+
+    return createImpl(
+        mem.sliceTo(options.zig_lib_dir, 0),
+        mem.sliceTo(options.local_cache_dir, 0),
+        mem.sliceTo(options.global_cache_dir, 0),
+        mem.sliceTo(options.output_path, 0),
+        mem.sliceTo(options.root_name, 0),
+        options.output_mode,
+        options.optimize_mode,
+        options.is_dynamic,
+        options.link_libc,
+        if (target_triple) |t| mem.sliceTo(t, 0) else null,
+        if (cpu_features) |c| mem.sliceTo(c, 0) else null,
+        optionalOption(options, "incremental") orelse false,
+        dbg_policy,
+        fp_policy,
+        stack_check_policy,
     ) catch null;
 }
 
@@ -1734,6 +1942,17 @@ pub export fn zap_fork_compile_zig_to_object(
     /// link posture; see `ZapForkLinkLibc` and
     /// `objectLinkLibcDecision` for the full contract.
     link_libc: ZapForkLinkLibc,
+    /// The caller's stack-clash protection decision for this object.
+    ///
+    /// This object is a partial input to the caller's FINAL link, and
+    /// stack-clash protection is a property of every separately linked
+    /// object that can execute on a given stack — one unprobed object is
+    /// enough to defeat the boundary for whatever runs in it. So the
+    /// caller must be able to state the same decision here that it makes
+    /// for its main binary. `default` keeps the per-module derivation
+    /// (the historical behaviour, which is what callers predating this
+    /// parameter observed).
+    stack_check: StackCheckPolicy,
 ) callconv(.c) ZapForkResult {
     const diag = ZapForkDiag{
         .buf = out_diagnostic_buffer,
@@ -1873,6 +2092,7 @@ pub export fn zap_fork_compile_zig_to_object(
         cpu_query,
         optimize,
         link_libc,
+        stack_check,
         zig_lib_dir_slice,
         local_cache_dir_slice,
         global_cache_dir_slice,
@@ -1901,6 +2121,11 @@ pub export fn zap_fork_compile_zig_to_object(
         // generic `else` arm — that would clobber the precise message
         // with "internal error: UnableToResolveTarget".
         error.UnableToResolveTarget => return .TargetUnsupported,
+        // Same reasoning: the impl already named the target in its
+        // diagnostic, and the caller asked for something this target
+        // cannot provide, which is a target problem rather than an
+        // internal one.
+        error.StackCheckUnsupportedByTarget => return .TargetUnsupported,
         else => {
             diag.write("zap_fork: internal error: {s}", .{@errorName(err)});
             return .InternalError;
@@ -2038,6 +2263,11 @@ const CompileToObjectError = error{
     OutputDirInaccessible,
     OutOfMemory,
     UnableToResolveTarget,
+    /// The caller asked for stack-clash protection on a target whose
+    /// backend cannot emit probes. Distinct from the other failures on
+    /// purpose: a security request that cannot be honored must be a
+    /// reported error, never a quiet downgrade to an unprobed object.
+    StackCheckUnsupportedByTarget,
 };
 
 fn objectCompileTargetName(target: *const std.Target) struct {
@@ -2104,6 +2334,7 @@ fn compileToObjectImpl(
     target_query: std.Target.Query,
     optimize: ZapForkOptimize,
     link_libc: ZapForkLinkLibc,
+    stack_check: StackCheckPolicy,
     zig_lib_dir_opt: ?[]const u8,
     local_cache_dir_opt: ?[]const u8,
     global_cache_dir_opt: ?[]const u8,
@@ -2376,10 +2607,31 @@ fn compileToObjectImpl(
         },
         .fully_qualified_name = "root",
         .cc_argv = &.{},
-        .inherited = .{ .resolved_target = resolved_target },
+        .inherited = .{
+            .resolved_target = resolved_target,
+            // See the `stack_check` parameter on
+            // `zap_fork_compile_zig_to_object`: this object is one input
+            // to the caller's final link, and the protection only holds
+            // if every object in that link carries it.
+            .stack_check = stackCheckOverride(stack_check),
+        },
         .global = config,
         .parent = null,
-    }) catch return error.OutOfMemory;
+    }) catch |err| switch (err) {
+        // An explicit `.on` that the backend cannot honor. Report it as
+        // itself rather than collapsing it into a generic failure: the
+        // whole point of the explicit request is that the caller finds
+        // out instead of silently receiving an unprobed object.
+        error.StackCheckUnsupportedByTarget => {
+            const target_name = objectCompileTargetName(&resolved_target.result);
+            diag.write(
+                "zap_fork: stack checking was requested but target {s}-{s}-{s} does not support it",
+                .{ target_name.arch, target_name.os, target_name.abi },
+            );
+            return error.StackCheckUnsupportedByTarget;
+        },
+        else => return error.OutOfMemory,
+    };
 
     // Pick a stable "root name" derived from the source filename (no
     // extension) so emitted artifacts have a sensible base.
@@ -2895,6 +3147,7 @@ fn createImpl(
     incremental: bool,
     debug_info_policy: DebugInfoPolicy,
     frame_pointer_policy: FramePointerPolicy,
+    stack_check_policy: StackCheckPolicy,
 ) !*ZirContext {
     // Use c_allocator (libc malloc) instead of page_allocator.
     // page_allocator creates one mmap per allocation, hitting the kernel's
@@ -3183,6 +3436,12 @@ fn createImpl(
         .inherited = .{
             .resolved_target = resolved_target,
             .omit_frame_pointer = root_omit_frame_pointer,
+            // Stack-clash protection for the user binary. Every module
+            // that inherits from this root — including the Zig standard
+            // library and compiler_rt it pulls in — carries the same
+            // decision, which is what makes the guarantee hold across
+            // the whole link rather than just the caller's own code.
+            .stack_check = stackCheckOverride(stack_check_policy),
         },
         .global = config,
         .parent = null,
@@ -6931,6 +7190,7 @@ test "zir_api: incremental create uses cache artifact output contract" {
         false,
         .default,
         .default,
+        .default,
     );
     defer zir_compilation_destroy(direct_ctx);
 
@@ -6958,6 +7218,7 @@ test "zir_api: incremental create uses cache artifact output contract" {
         null,
         null,
         true,
+        .default,
         .default,
         .default,
     );
@@ -7021,6 +7282,7 @@ test "zir_api: add_struct_source reuses existing module registration" {
         null,
         null,
         true,
+        .default,
         .default,
         .default,
     );
@@ -7094,6 +7356,7 @@ test "zir_api: sibling contexts sharing a local cache keep private same-name str
         true,
         .default,
         .default,
+        .default,
     );
     defer zir_compilation_destroy(first_ctx);
 
@@ -7113,6 +7376,7 @@ test "zir_api: sibling contexts sharing a local cache keep private same-name str
         null,
         null,
         true,
+        .default,
         .default,
         .default,
     );
@@ -7185,6 +7449,7 @@ test "zir_api: incremental update consumes injected prev_zir through updateZirRe
         null,
         null,
         true,
+        .default,
         .default,
         .default,
     );
@@ -7279,6 +7544,7 @@ test "zir_api: selected injected update reanalyzes changed function bodies" {
         null,
         null,
         true,
+        .default,
         .default,
         .default,
     );
@@ -7379,6 +7645,7 @@ test "zir_api: incremental MachO LLVM relink refreshes executable artifact" {
         null,
         null,
         true,
+        .default,
         .default,
         .default,
     );
@@ -7484,6 +7751,7 @@ test "zir_api: selected update finalizes unused injected module prev_zir" {
         null,
         null,
         true,
+        .default,
         .default,
         .default,
     );
@@ -7599,6 +7867,7 @@ test "zir_api: abort update restores prepared ZIR before update" {
         true,
         .default,
         .default,
+        .default,
     );
     defer zir_compilation_destroy(ctx);
 
@@ -7687,6 +7956,7 @@ test "zir_api: injected executable update succeeds" {
         false,
         .default,
         .default,
+        .default,
     );
     defer zir_compilation_destroy(ctx);
 
@@ -7759,6 +8029,7 @@ test "zir_api: function value passed as callback argument" {
         null,
         null,
         false,
+        .default,
         .default,
         .default,
     );
@@ -7856,6 +8127,7 @@ test "zir_api: cross-struct callback via anytype" {
         null,
         null,
         false,
+        .default,
         .default,
         .default,
     );
@@ -7965,6 +8237,7 @@ test "zir_api: three-struct anytype chain (caller -> wrapper -> inner)" {
         null,
         null,
         false,
+        .default,
         .default,
         .default,
     );
@@ -8136,6 +8409,7 @@ fn p008Setup(allocator: Allocator, io: Io, tmp: *std.testing.TmpDir, root_name: 
         null,
         null,
         false,
+        .default,
         .default,
         .default,
     );

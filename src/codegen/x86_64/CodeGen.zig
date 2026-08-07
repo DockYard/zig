@@ -18,6 +18,7 @@ const Module = @import("../../Package/Module.zig");
 const InternPool = @import("../../InternPool.zig");
 const Type = @import("../../Type.zig");
 const Value = @import("../../Value.zig");
+const target_util = @import("../../target.zig");
 
 const abi = @import("abi.zig");
 const bits = @import("bits.zig");
@@ -2117,7 +2118,11 @@ fn gen(
             }
         }
         if (need_stack_adjust) {
-            const page_size: u32 = 1 << 12;
+            // The probe stride this backend descends by. It must match
+            // the one the LLVM path pins through `stack-probe-size` so an
+            // object's stack-clash guarantee does not depend on which
+            // backend produced it.
+            const page_size: u32 = target_util.stack_probe_stride_bytes;
             if (frame_layout.stack_adjust <= page_size) {
                 self.mir_instructions.set(backpatch_stack_alloc, .{
                     .tag = .sub,
