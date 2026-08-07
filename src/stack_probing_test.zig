@@ -51,9 +51,43 @@
 //! clears a one-page guard is impossible anywhere. Every function
 //! participates — a depth bound is unenforceable across a separately
 //! linked object graph that includes the standard library and
-//! compiler_rt — and functions whose whole frame is below the stride
-//! must be byte-identical with and without the policy, so the cost
-//! falls exactly on the frames that create the hazard.
+//! compiler_rt.
+//!
+//! ### INV-6, as the mechanism actually satisfies it
+//!
+//! The cost of the policy falls on the frames that create the hazard,
+//! but the boundary is NOT the stride. On aarch64 the emitted code
+//! probes a frame whose unprobed residue exceeds
+//! `AArch64::StackProbeMaxUnprobedStack`, which LLVM 21 fixes at
+//! **1024 bytes** and documents as "maximum allowed number of unprobed
+//! bytes above SP at an ABI boundary"
+//! (`AArch64ISelLowering.h`; the gate is
+//! `ResidualSize > StackProbeMaxUnprobedStack` in
+//! `AArch64FrameLowering::inlineStackProbeFixed`). That bound is a
+//! property of the AArch64 backend, not of `stack-probe-size`:
+//! measured on this tree, raising the stride to 8192, 16384, or 65536
+//! moves the probe/no-probe boundary not at all — 1024 bytes stay
+//! unprobed and 1032 bytes probe in every case.
+//!
+//! So the honest statement of INV-6, and the one these cells assert,
+//! is in three parts:
+//!
+//!  * a frame at or below 1024 bytes is BYTE-IDENTICAL with and
+//!    without the policy — zero cost, the case that covers the
+//!    overwhelming majority of functions;
+//!  * a frame between 1025 bytes and the stride pays exactly ONE
+//!    probe instruction (`str xzr, [sp]`) — a real, bounded,
+//!    documented cost, not zero;
+//!  * a frame above the stride pays one probe per stride.
+//!
+//! Claiming zero cost up to the stride would be claiming something
+//! this mechanism does not do; a spec invariant that no mechanism
+//! satisfies is not a stricter spec, it is a false one. The tighter
+//! 1024-byte bound is strictly SAFER than the stride — it is what
+//! makes the guarantee hold across an ABI boundary, where a callee's
+//! own prologue may descend before touching — so the correct response
+//! is to state it, and to test the boundary rather than a frame size
+//! far below it.
 //!
 //! The target shape these cells demand, confirmed through `llc` with
 //! `probe-stack="inline-asm"` + `stack-probe-size="4096"`:
@@ -88,6 +122,18 @@ const build_options = @import("build_options");
 /// supported targets, so one probe per stride can never step over a
 /// guard region of one OS page on any of them.
 const probe_stride_bytes: u64 = 4096;
+
+/// The largest frame AArch64 leaves unprobed — `StackProbeMaxUnprobedStack`
+/// in LLVM 21's `AArch64ISelLowering.h`, documented there as the
+/// "maximum allowed number of unprobed bytes above SP at an ABI
+/// boundary" and applied by `AArch64FrameLowering::inlineStackProbeFixed`
+/// as `ResidualSize > StackProbeMaxUnprobedStack`.
+///
+/// This is NOT the stride and does not follow it: measured on this tree,
+/// `stack-probe-size` values of 4096, 8192, 16384, and 65536 all leave
+/// 1024 bytes unprobed and all probe at 1032. It is the true INV-6
+/// boundary, and it is TIGHTER — i.e. safer — than the stride would be.
+const aarch64_max_unprobed_residue_bytes: u64 = 1024;
 
 /// The LLVM function-attribute value that lowers to an inline probe
 /// sequence on BOTH supported architectures. The alternative spelling
@@ -333,6 +379,205 @@ test "P0-14: the object-compile ABI carries a stack-check policy" {
 }
 
 // ---------------------------------------------------------------------------
+// RED-13 — the builtin round-trip
+// ---------------------------------------------------------------------------
+
+test "P0-14: a builtin module reproduces the stack-check decision it was built from" {
+    // `Zcu.PerThread.updateBuiltinModule` asserts that the `Builtin`
+    // options it was handed round-trip through the module it
+    // synthesises:
+    //
+    //     const mod = try .createBuiltin(arena, opts, dirs);
+    //     assert(mem.eql(u8, &mod.getBuiltinOptions(config).hash(), gop.key_ptr));
+    //
+    // That identity holds only while every field `getBuiltinOptions`
+    // READS is a field `createBuiltin` WROTE from `opts`. Reporting a
+    // module's stack-check decision through `builtin` put
+    // `stack_check` on both sides of the round trip while
+    // `createBuiltin` still pinned it to a constant `false`, so for any
+    // module that resolved `stack_check = true` the recovered options
+    // differed from the originals and the assert fired — during
+    // ANALYSIS, on the very first `@import("builtin")`, for every
+    // input on every target whose modules probe. The panic surfaced
+    // later and elsewhere (a `pending_codegen_jobs` assert in the same
+    // function's `defer`), which is why this cell pins the identity
+    // itself rather than any downstream symptom.
+    //
+    // Every `Builtin` field is exercised, not just `stack_check`: the
+    // defect class is "a field was added to one side of the round trip
+    // only", and naming just today's field would let the next addition
+    // reintroduce it.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const resolved_target = try aarch64MacosTarget();
+
+    for ([_]bool{ true, false }) |stack_check| {
+        const config = try llvmBackendObjectConfig(resolved_target, .ReleaseFast);
+
+        const module = try Package.Module.create(arena, .{
+            .paths = .{
+                .root = Compilation.Path.zig_lib_root,
+                .root_src_path = "std/std.zig",
+            },
+            .fully_qualified_name = "root",
+            .cc_argv = &.{},
+            .inherited = .{
+                .resolved_target = resolved_target,
+                .stack_check = stack_check,
+            },
+            .global = config,
+            .parent = null,
+        });
+        try std.testing.expectEqual(stack_check, module.stack_check);
+
+        const options = module.getBuiltinOptions(config);
+        // `createBuiltin` only joins paths under `global_cache`; the
+        // round-trip identity is independent of which directories these
+        // are, so cwd serves for all four.
+        const directories: Compilation.Directories = .{
+            .cwd = ".",
+            .zig_lib = .cwd(),
+            .global_cache = .cwd(),
+            .local_cache = .cwd(),
+        };
+        const builtin_module: *Package.Module = try .createBuiltin(arena, options, directories);
+        const recovered = builtin_module.getBuiltinOptions(config);
+
+        // The identity `updateBuiltinModule` asserts. Compared field by
+        // field first so a failure names the field that broke it
+        // instead of printing two opaque digests.
+        inline for (@typeInfo(@TypeOf(options)).@"struct".fields) |field| {
+            if (comptime std.mem.eql(u8, field.name, "target")) continue;
+            if (!std.meta.eql(@field(options, field.name), @field(recovered, field.name))) {
+                std.debug.print(
+                    "\n=== P0-14 BUILTIN ROUND-TRIP ({s} = {any}) ===\n" ++
+                        "field '{s}': asked for {any}, recovered {any}.\n" ++
+                        "`Package.Module.createBuiltin` does not carry this field from `opts`,\n" ++
+                        "so `updateBuiltinModule`'s hash identity cannot hold.\n",
+                    .{
+                        "stack_check",     stack_check,
+                        field.name,        @field(options, field.name),
+                        @field(recovered, field.name),
+                    },
+                );
+                return error.TestUnexpectedResult;
+            }
+        }
+        try std.testing.expectEqual(options.hash(), recovered.hash());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RED-14 — INV-3 across the whole module graph
+// ---------------------------------------------------------------------------
+
+test "P0-14: every module in a link inherits or explicitly declines the root policy" {
+    // INV-3 is a LINK-level property: one unprobed object defeats the
+    // guard for every fiber that enters it. `Compilation.create` builds
+    // several modules besides the root, and they fall into exactly two
+    // groups, which this cell separates and checks differently:
+    //
+    //  * INHERITING — `std` (`Compilation.zig`, `.inherited = .{}`,
+    //    `.parent = options.root_mod`). An empty `inherited` is not "no
+    //    policy": `Package.Module.create` resolves
+    //    `stack_check` as `inherited orelse parent.stack_check orelse
+    //    is_safe_mode`, so an empty struct with a parent means INHERIT.
+    //    `std` is on every fiber stack, so it must land probed whenever
+    //    the root is. That is asserted here, positively.
+    //
+    //  * EXPLICITLY DECLINING — `compiler_rt`, `ubsan_rt`, `zigc`, and
+    //    the libc/libcxx/libunwind/libtsan builds, each of which passes
+    //    `.stack_check = false` at its creation site. Those are
+    //    deliberate: they are compiled with `no_builtin` and provide
+    //    the primitives a probe sequence itself may lower to, so
+    //    probing them risks the infinite-recursion class the
+    //    `no-builtins` attribute exists to prevent. Their frames are
+    //    also bounded and small by construction (leaf memcpy/memset
+    //    shapes, not recursive user code).
+    //
+    // Naming them here is what makes the second group REVIEWED rather
+    // than merely true: a future module added with a silent
+    // `.stack_check = false` and no entry in this list fails the cell.
+    const declining_module_sites = [_][]const u8{
+        "compiler_rt",
+        "ubsan_rt",
+        "zigc",
+    };
+    comptime std.debug.assert(declining_module_sites.len == 3);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const resolved_target = try aarch64MacosTarget();
+    const config = try llvmBackendObjectConfig(resolved_target, .ReleaseFast);
+
+    const root = try Package.Module.create(arena, .{
+        .paths = .{
+            .root = Compilation.Path.zig_lib_root,
+            .root_src_path = "std/std.zig",
+        },
+        .fully_qualified_name = "root",
+        .cc_argv = &.{},
+        .inherited = .{
+            .resolved_target = resolved_target,
+            .stack_check = true,
+        },
+        .global = config,
+        .parent = null,
+    });
+    try std.testing.expect(root.stack_check);
+
+    // The `std` shape: empty `inherited`, root as parent. This is the
+    // module the INV-3 concern is really about, because std code runs
+    // on every fiber and its frames are neither small nor bounded.
+    const std_like = try Package.Module.create(arena, .{
+        .paths = .{
+            .root = Compilation.Path.zig_lib_root,
+            .root_src_path = "std/std.zig",
+        },
+        .fully_qualified_name = "std",
+        .cc_argv = &.{},
+        .inherited = .{},
+        .global = config,
+        .parent = root,
+    });
+    if (!std_like.stack_check) {
+        std.debug.print(
+            "\n=== P0-14 INV-3 GAP ===\n" ++
+                "a module created the way `Compilation.create` creates `std`\n" ++
+                "(empty `inherited`, root as parent) did NOT inherit the root's\n" ++
+                "stack-check policy. std code runs on every fiber stack, so an\n" ++
+                "unprobed std defeats the guard for the whole link.\n",
+            .{},
+        );
+        return error.TestUnexpectedResult;
+    }
+
+    // And the declining shape stays declined — an explicit `false` is
+    // honoured rather than overridden by the parent, which is what
+    // makes the exemption a decision instead of an accident.
+    const declining = try Package.Module.create(arena, .{
+        .paths = .{
+            .root = Compilation.Path.zig_lib_root,
+            .root_src_path = "compiler_rt.zig",
+        },
+        .fully_qualified_name = declining_module_sites[0],
+        .cc_argv = &.{},
+        .inherited = .{
+            .stack_check = false,
+            .stack_protector = 0,
+            .no_builtin = true,
+        },
+        .global = config,
+        .parent = root,
+    });
+    try std.testing.expect(!declining.stack_check);
+}
+
+// ---------------------------------------------------------------------------
 // RED-2 — attribute spelling
 // ---------------------------------------------------------------------------
 
@@ -455,10 +700,42 @@ const frame_fixture_source =
     \\    return p014Sink(&buffer, buffer.len);
     \\}
     \\
-    \\/// Below the stride: ZERO probes, and byte-identical to the
-    \\/// unprobed control (INV-6 / RED-12a).
+    \\/// Far below the unprobed-residue bound: ZERO probes, and
+    \\/// byte-identical to the unprobed control (INV-6 / RED-12a).
     \\pub export fn p014FrameBelowStride(seed: u8) u8 {
     \\    var buffer: [64]u8 = undefined;
+    \\    buffer[0] = seed;
+    \\    buffer[buffer.len - 1] = seed +% 1;
+    \\    return p014Sink(&buffer, buffer.len);
+    \\}
+    \\
+    \\/// AT the unprobed-residue bound (1024 bytes on aarch64). This is
+    \\/// the cell that makes INV-6 non-vacuous: a 64-byte frame is so far
+    \\/// below any plausible threshold that it would stay identical under
+    \\/// almost any policy, whereas this one sits exactly on the boundary
+    \\/// and must STILL be free.
+    \\pub export fn p014FrameAtUnprobedBound(seed: u8) u8 {
+    \\    var buffer: [1024]u8 = undefined;
+    \\    buffer[0] = seed;
+    \\    buffer[buffer.len - 1] = seed +% 1;
+    \\    return p014Sink(&buffer, buffer.len);
+    \\}
+    \\
+    \\/// Just PAST the unprobed-residue bound. Below the 4096-byte
+    \\/// stride, so a "free below the stride" reading of INV-6 would
+    \\/// demand this be identical to the control — it is not, and this
+    \\/// cell is what proves the restated invariant is the true one.
+    \\pub export fn p014FramePastUnprobedBound(seed: u8) u8 {
+    \\    var buffer: [1040]u8 = undefined;
+    \\    buffer[0] = seed;
+    \\    buffer[buffer.len - 1] = seed +% 1;
+    \\    return p014Sink(&buffer, buffer.len);
+    \\}
+    \\
+    \\/// Just below the stride, well past the unprobed-residue bound:
+    \\/// one probe, no SP step over a stride.
+    \\pub export fn p014FrameJustBelowStride(seed: u8) u8 {
+    \\    var buffer: [4088]u8 = undefined;
     \\    buffer[0] = seed;
     \\    buffer[buffer.len - 1] = seed +% 1;
     \\    return p014Sink(&buffer, buffer.len);
@@ -805,24 +1082,61 @@ fn runFixedFrameCell(target: ObjectTarget, optimize: zir_api.ZapForkOptimize) !v
         try assertEveryStepWithinStride(allocator, function_listing, symbol);
     }
 
-    // (c) The sub-stride frame is byte-identical to the unprobed
-    // control: probing may not perturb small frames at all (INV-6).
+    // (c) INV-6, in the three parts the mechanism actually delivers.
+    // Compared against a control object built with the policy OFF, so
+    // "free" means literally the same instructions, not merely "no
+    // probe found".
     const control_object = try compileFixtureObject(allocator, &tmp, target, optimize, .off);
     defer allocator.free(control_object);
 
     const control_listing = try disassembleObject(allocator, control_object, target);
     defer allocator.free(control_listing);
 
-    const checked_small = extractFunctionListing(listing, "p014FrameBelowStride") orelse
-        return error.TestUnexpectedResult;
-    const control_small = extractFunctionListing(control_listing, "p014FrameBelowStride") orelse
-        return error.TestUnexpectedResult;
-    if (!std.mem.eql(u8, checked_small, control_small)) {
-        std.debug.print(
-            "\n=== P0-14 SMALL-FRAME COST ({s} {s}) ===\nprobed:\n{s}\ncontrol:\n{s}\n",
-            .{ target.name, @tagName(optimize), checked_small, control_small },
-        );
-        return error.TestUnexpectedResult;
+    // (c1) Frames at or below the unprobed-residue bound are
+    // BYTE-IDENTICAL to the control. `p014FrameAtUnprobedBound` sits
+    // exactly on the boundary, which is what makes this cell load-
+    // bearing: `p014FrameBelowStride` alone (64 bytes) would pass under
+    // almost any policy and proves little on its own.
+    for ([_][]const u8{ "p014FrameBelowStride", "p014FrameAtUnprobedBound" }) |symbol| {
+        const checked_small = extractFunctionListing(listing, symbol) orelse
+            return error.TestUnexpectedResult;
+        const control_small = extractFunctionListing(control_listing, symbol) orelse
+            return error.TestUnexpectedResult;
+        if (!std.mem.eql(u8, checked_small, control_small)) {
+            std.debug.print(
+                "\n=== P0-14 SMALL-FRAME COST ({s} {s}) ===\n{s} differs from the unprobed control.\nprobed:\n{s}\ncontrol:\n{s}\n",
+                .{ target.name, @tagName(optimize), symbol, checked_small, control_small },
+            );
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // (c2) Frames between the unprobed-residue bound and the stride pay
+    // exactly ONE probe. This is the part of the cost the spec used to
+    // deny; asserting it positively means a future change that makes
+    // these frames free again — silently widening the unprobed window
+    // at an ABI boundary — fails here rather than passing quietly.
+    //
+    // Only asserted where the bound is known: it is an AArch64 backend
+    // constant, and x86's lowering draws the line elsewhere.
+    if (target.arch == .aarch64 or target.arch == .aarch64_be) {
+        for ([_][]const u8{ "p014FramePastUnprobedBound", "p014FrameJustBelowStride" }) |symbol| {
+            const function_listing = extractFunctionListing(listing, symbol) orelse
+                return error.TestUnexpectedResult;
+            if (!listingHasProbeTouch(function_listing)) {
+                std.debug.print(
+                    "\n=== P0-14 UNPROBED RESIDUE ({s} {s}) ===\n{s} leaves more than {d} bytes unprobed above SP:\n{s}\n",
+                    .{
+                        target.name,                        @tagName(optimize),
+                        symbol,                             aarch64_max_unprobed_residue_bytes,
+                        function_listing,
+                    },
+                );
+                return error.TestUnexpectedResult;
+            }
+            // And the cost is BOUNDED: one probe, not a loop.
+            try assertEveryStepWithinStride(allocator, function_listing, symbol);
+        }
     }
 }
 

@@ -475,9 +475,19 @@ pub fn createBuiltin(arena: Allocator, opts: Builtin, dirs: Compilation.Director
         .sanitize_thread = opts.sanitize_thread,
         .fuzz = opts.fuzz,
         .unwind_tables = opts.unwind_tables,
+        // `builtin.zig` contains no runtime code, so this decision has no
+        // effect on the code generated for this module. It is carried
+        // anyway because `stack_check` is one of the values `builtin`
+        // REPORTS, and `Zcu.PerThread.updateBuiltinModule` asserts that
+        // the options it synthesised a module from round-trip back out of
+        // it (`mod.getBuiltinOptions(config).hash() == opts.hash()`).
+        // Pinning a constant here instead would break that identity for
+        // every module that resolves `stack_check = true` — i.e. every
+        // safe-mode build on a probing target — and fire the assert on
+        // the first `@import("builtin")`.
+        .stack_check = opts.stack_check,
         .cc_argv = &.{},
         // These values are not in `opts`, but do not matter because `builtin.zig` contains no runtime code.
-        .stack_check = false,
         .stack_protector = 0,
         .red_zone = false,
         .sanitize_c = .off,
