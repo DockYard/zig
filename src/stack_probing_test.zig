@@ -2345,3 +2345,245 @@ test "P0-14 decoder: every register-source SP-write spelling is classified" {
     defer allocator.free(switch_steps);
     try std.testing.expectEqual(@as(usize, 0), switch_steps.len);
 }
+
+// ---------------------------------------------------------------------------
+// x86 and x86_64
+// ---------------------------------------------------------------------------
+//
+// `supportsStackProbing` (src/target.zig) admits four architectures
+// under the LLVM backend — `.x86`, `.x86_64`, `.aarch64`, `.aarch64_be`
+// — and both self-hosted backends unconditionally. Its doc comment
+// states that the admitted set equals the disassembly-verified set. An
+// analysis that decodes only AArch64 makes that statement FALSE, and on
+// the x86 half it does not merely fail to check: `collectSpSteps`
+// returns an empty slice for a listing full of `subq $0x18000, %rsp`,
+// so `assertEveryStepWithinStride` passes vacuously.
+//
+// The forms below were ENUMERATED, not guessed — the frame fixture
+// compiled for x86_64-linux-gnu and x86-linux-gnu at Debug /
+// ReleaseSafe / ReleaseFast / ReleaseSmall on both the LLVM and the
+// self-hosted backend with `-fstack-check`, plus a C VLA at `-O2`,
+// taking every instruction whose destination field is exactly
+// `%rsp`/`%esp`.
+//
+// Kept in lockstep with `tools/fiber_stack_probing_gate_test.zig` in
+// Zap: the two decoders read the same instruction set, and a spelling
+// one sees and the other misses is a hole in whichever misses it.
+
+test "P0-14 decoder: the x86_64 immediate SP decrement is decoded" {
+    const allocator = std.testing.allocator;
+
+    // The probe loop's own body, and the wide Debug prologue whose
+    // magnitude objdump annotates.
+    const listing =
+        "_x86_immediate:\n" ++
+        "     14f:\t48 81 ec 00 10 00 00\tsubq\t$0x1000, %rsp\n" ++
+        "     148:\t49 81 eb 00 80 01 00\tsubq\t$0x18000, %rsp          # imm = 0x18000\n";
+    const steps = try collectSpSteps(allocator, listing);
+    defer allocator.free(steps);
+
+    try std.testing.expectEqual(@as(usize, 2), steps.len);
+    try std.testing.expectEqual(@as(u64, 0x1000), steps[0].bytes);
+    try std.testing.expect(!steps[0].dynamic);
+    try std.testing.expectEqual(@as(u64, 0x18000), steps[1].bytes);
+    try std.testing.expect(!steps[1].dynamic);
+
+    // The 32-bit spelling is the same instruction.
+    const thirty_two_bit_listing =
+        "_x86_32_immediate:\n" ++
+        "      fa:\t81 ec 00 10 00 00\tsubl\t$0x1000, %esp\n";
+    const thirty_two_bit_steps = try collectSpSteps(allocator, thirty_two_bit_listing);
+    defer allocator.free(thirty_two_bit_steps);
+    try std.testing.expectEqual(@as(usize, 1), thirty_two_bit_steps.len);
+    try std.testing.expectEqual(@as(u64, 0x1000), thirty_two_bit_steps[0].bytes);
+
+    // NEGATIVE CONTROLS: a memory operand that MENTIONS %rsp does not
+    // move it, a subtraction into another register is not an SP step,
+    // and ADD moves SP UP.
+    const negative_listing =
+        "_x86_negatives:\n" ++
+        "      31:\t48 83 6c 24 08 10\tsubq\t$0x10, 0x8(%rsp)\n" ++
+        "     148:\t49 81 eb 00 80 01 00\tsubq\t$0x18000, %r11\n" ++
+        "     142:\t48 81 c4 00 80 01 00\taddq\t$0x18000, %rsp\n";
+    const negative_steps = try collectSpSteps(allocator, negative_listing);
+    defer allocator.free(negative_steps);
+    try std.testing.expectEqual(@as(usize, 0), negative_steps.len);
+}
+
+test "P0-14 decoder: the x86 register-source and mask SP writes are unbounded" {
+    const allocator = std.testing.allocator;
+
+    // `subq %rax, %rsp` — the SELF-HOSTED x86_64 fixed-frame decrement,
+    // whose magnitude lives in a register. The x86 twin of
+    // `sub sp, sp, x9`.
+    const register_listing =
+        "_x86_register:\n" ++
+        "     1d5:\tb8 08 80 01 00\tmovl\t$0x18008, %eax\n" ++
+        "     1da:\t48 29 c4\tsubq\t%rax, %rsp\n";
+    const register_steps = try collectSpSteps(allocator, register_listing);
+    defer allocator.free(register_steps);
+    try std.testing.expectEqual(@as(usize, 1), register_steps.len);
+    try std.testing.expect(register_steps[0].dynamic);
+    try std.testing.expectEqual(@as(u64, 0x1da), register_steps[0].address);
+
+    // `andq $-0x1000, %rsp` — the over-aligned MASK, rewriting SP IN
+    // PLACE. Source and destination are both SP, so the AArch64 rule
+    // ("source is sp means ordinary decrement, read the magnitude")
+    // would drop it: there IS no magnitude, only an alignment mask, and
+    // the descent is up to `align - 1` bytes with nothing touched.
+    const mask_listing =
+        "_x86_mask:\n" ++
+        "       5:\t48 81 e4 00 f0 ff ff\tandq\t$-0x1000, %rsp\n";
+    const mask_steps = try collectSpSteps(allocator, mask_listing);
+    defer allocator.free(mask_steps);
+    try std.testing.expectEqual(@as(usize, 1), mask_steps.len);
+    try std.testing.expect(mask_steps[0].dynamic);
+}
+
+test "P0-14 decoder: every x86 SP-install spelling routes through provenance" {
+    // The x86 half of the spelling audit. Each instruction here has
+    // `%rsp` as its exact destination and a general register as its
+    // source, so each installs SP from a value whose provenance decides
+    // whether it descends. The preamble puts an SP-DERIVED value in the
+    // source register, making every one a genuine descent.
+    const allocator = std.testing.allocator;
+
+    const spellings = [_][]const u8{
+        // The LLVM over-aligned install and the self-hosted VLA install.
+        "      36:\t4c 89 dc\tmovq\t%r11, %rsp\n",
+        // The `lea` spelling of the same move.
+        "      36:\t48 8d 24 1c\tleaq\t(%r11,%rbx), %rsp\n",
+        // Register-form add into SP.
+        "      36:\t4c 01 dc\taddq\t%r11, %rsp\n",
+    };
+    for (spellings) |spelling| {
+        const built = try std.mem.concat(allocator, u8, &.{
+            "_x86_spelling:\n",
+            "       7:\t49 89 e3\tmovq\t%rsp, %r11\n",
+            "       a:\t49 29 cb\tsubq\t%rcx, %r11\n",
+            spelling,
+        });
+        defer allocator.free(built);
+
+        const steps = try collectSpSteps(allocator, built);
+        defer allocator.free(steps);
+        if (steps.len != 1 or !steps[0].dynamic) {
+            std.debug.print(
+                "\n=== P0-14 UNDECODED x86 SP-WRITE SPELLING ===\n{s}" ++
+                    "installs %rsp from an SP-derived register and must classify as a\n" ++
+                    "descent; the decoder reported {d} step(s).\n",
+                .{ spelling, steps.len },
+            );
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // NEGATIVE CONTROL 1: the epilogue restore, in both spellings.
+    // `movq %rbp, %rsp` occurs 1597 times and `leaq -0x8(%rbp), %rsp`
+    // 97 times in the Debug fixture object, so misreporting them would
+    // bury every real finding under noise.
+    const epilogue_listing =
+        "_x86_epilogue:\n" ++
+        "       1:\t48 89 e5\tmovq\t%rsp, %rbp\n" ++
+        "      33:\t48 89 ec\tmovq\t%rbp, %rsp\n";
+    const epilogue_steps = try collectSpSteps(allocator, epilogue_listing);
+    defer allocator.free(epilogue_steps);
+    try std.testing.expectEqual(@as(usize, 0), epilogue_steps.len);
+
+    const lea_epilogue_listing =
+        "_x86_lea_epilogue:\n" ++
+        "       1:\t48 89 e5\tmovq\t%rsp, %rbp\n" ++
+        "      33:\t48 8d 65 f8\tleaq\t-0x8(%rbp), %rsp\n";
+    const lea_epilogue_steps = try collectSpSteps(allocator, lea_epilogue_listing);
+    defer allocator.free(lea_epilogue_steps);
+    try std.testing.expectEqual(@as(usize, 0), lea_epilogue_steps.len);
+
+    // NEGATIVE CONTROL 2: a stack SWITCH. SP installed from a value
+    // loaded out of MEMORY moves to a different mapping with its own
+    // guard — the x86 twin of the fiber context switch.
+    const switch_listing =
+        "_x86_switch:\n" ++
+        "       0:\t4c 8b 1f\tmovq\t(%rdi), %r11\n" ++
+        "       3:\t4c 89 dc\tmovq\t%r11, %rsp\n";
+    const switch_steps = try collectSpSteps(allocator, switch_listing);
+    defer allocator.free(switch_steps);
+    try std.testing.expectEqual(@as(usize, 0), switch_steps.len);
+}
+
+test "P0-14: the x86 probe recogniser accepts every form the backend emits" {
+    // `listingHasProbeTouch` gates the "every deep frame carries a
+    // probe" half of `runFixedFrameCell`, so a form it does not
+    // recognise makes a correctly probed function fail the cell.
+    //
+    // ENUMERATED across the full matrix — the frame fixture built for
+    // x86_64-linux-gnu and x86-linux-gnu at all four optimize modes on
+    // BOTH backends with `-fstack-check`:
+    //
+    //   target      mode          backend       testl-%esp  movq/movl-$0
+    //   x86_64      Debug         llvm                   0            78
+    //   x86_64      Debug         self-hosted           76             0
+    //   x86_64      ReleaseSafe   llvm                   0             5
+    //   x86_64      ReleaseSafe   self-hosted           69             0
+    //   x86_64      ReleaseFast   llvm                   0             5
+    //   x86_64      ReleaseFast   self-hosted            4             0
+    //   x86_64      ReleaseSmall  llvm                   0             5
+    //   x86_64      ReleaseSmall  self-hosted            4             0
+    //   x86 (32)    all four      llvm                   0        94 / 5
+    //
+    // The split is by BACKEND, not by optimize mode: LLVM lowers the
+    // probe to a zero STORE through SP, the self-hosted x86_64 backend
+    // to a `testl %esp, <mem>` READ through SP whose result is
+    // discarded. Both touch the page, which is all INV-4 requires. The
+    // round-2 recogniser knew only the store, so it covered LLVM and
+    // missed self-hosted entirely — and the Debug x86_64 probe sequence
+    // it was closest to (`testl %esp, disp(%rsp,%reg)`) is exactly the
+    // form it answered NO on.
+
+    // --- the LLVM store form, 64- and 32-bit ---
+    try std.testing.expect(listingHasProbeTouch(
+        "     115:\t48 c7 04 24 00 00 00 00\tmovq\t$0x0, (%rsp)",
+    ));
+    try std.testing.expect(listingHasProbeTouch(
+        "     100:\tc7 04 24 00 00 00 00\tmovl\t$0x0, (%esp)",
+    ));
+
+    // --- the self-hosted read form, BOTH addressing modes ---
+    try std.testing.expect(listingHasProbeTouch(
+        "      21:\t85 24 24\ttestl\t%esp, (%rsp)",
+    ));
+    try std.testing.expect(listingHasProbeTouch(
+        "     1dd:\t85 a4 04 00 f0 ff ff\ttestl\t%esp, -0x1000(%rsp,%rax)",
+    ));
+
+    // --- the aarch64 forms must keep working ---
+    try std.testing.expect(listingHasProbeTouch("      14:\tff 03 00 f9\tstr\txzr, [sp]"));
+    try std.testing.expect(listingHasProbeTouch("      3c:\tff 03 40 f9\tldr\txzr, [sp]"));
+
+    // NEGATIVE CONTROLS. A store of a REAL VALUE through SP is ordinary
+    // frame traffic — 4347 `movb %reg, imm(%rsp)` lines in the Debug
+    // object alone — and accepting it would let any function with a
+    // single spill claim to be probed, which is how a security gate
+    // gets switched off while staying green.
+    try std.testing.expect(!listingHasProbeTouch(
+        "     122:\t40 88 bd 00 80 fe ff\tmovb\t%dil, -0x18000(%rbp)",
+    ));
+    try std.testing.expect(!listingHasProbeTouch("     1f0:\t40 88 3c 24\tmovb\t%dil, (%rsp)"));
+    // A zero store through a GENERAL register proves nothing about
+    // where the stack pointer is.
+    try std.testing.expect(!listingHasProbeTouch(
+        "      69:\t48 c7 04 24 00 00 00 00\tmovq\t$0x0, (%rax)",
+    ));
+    // A NON-ZERO immediate store through SP is data, not a probe.
+    try std.testing.expect(!listingHasProbeTouch(
+        "      a0:\t48 c7 84 24 20 01 01 00\tmovq\t$0x10000, (%rsp)",
+    ));
+    // `testl` against a general register does not touch a stack page,
+    // and neither does one whose memory operand is based elsewhere.
+    try std.testing.expect(!listingHasProbeTouch("      1c:\t85 c0\ttestl\t%eax, %eax"));
+    try std.testing.expect(!listingHasProbeTouch(
+        "      2c:\t85 a4 04 00 f0 ff ff\ttestl\t%esp, -0x1000(%rax,%rcx)",
+    ));
+    // And the aarch64 negative controls.
+    try std.testing.expect(!listingHasProbeTouch("      4c:\tf3 03 00 39\tstrb\tw19, [sp]"));
+    try std.testing.expect(!listingHasProbeTouch("      28:\t3f 01 00 f9\tstr\txzr, [x9]"));
+}
