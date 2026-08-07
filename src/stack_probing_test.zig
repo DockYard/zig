@@ -3657,6 +3657,176 @@ test "P0-14: a zero-init store at a positive offset does not exempt an unbounded
 }
 
 // ---------------------------------------------------------------------------
+// Round 6: the INDEX axis, which the displacement termination left open
+// ---------------------------------------------------------------------------
+//
+// Round 5 terminated the DISPLACEMENT: an access at a positive
+// displacement lands inside space the frame already owns and cannot
+// fault on a guard. The rule it installed reads the displacement text
+// and stops there — and an x86 memory operand has TWO addressing terms.
+//
+//     movq $0x0, (%rsp,%rax)
+//
+// has an EMPTY displacement, so `x86MemoryOperandReachesStackPointer`
+// answers YES on `displacement.len == 0`. Its effective address is
+// SP + rax, which for any non-negative index is AT OR ABOVE SP — the
+// exact condition round 5 rejected one term to the left. The laundering
+// prologue
+//
+//     subq %rax, %rsp                 ; unbounded descent
+//     movq $0x0, (%rsp,%rax)          ; "probe" at SP+rax
+//
+// therefore yields ZERO violations: `assertEveryStepWithinStride` skips
+// a DYNAMIC step entirely for a function `listingHasProbeTouch` calls
+// probed. INV-4 is disarmed with the offset moved into a register.
+//
+// ## The rule, over BOTH axes rather than as a list of spellings
+//
+// An x86 SP-based operand is `disp(%base,%index,scale)`. With the base
+// established as SP, the access reaches the page SP arrived at exactly
+// when the effective address is provably at or below SP. The two axes —
+// displacement SIGN by index PRESENCE — enumerate exhaustively:
+//
+//   displacement | index | effective address | reaches
+//   -------------|-------|-------------------|--------
+//   empty / 0    | none  | SP                | YES — the page itself
+//   empty / 0    | reg   | SP + index        | NO  — unknown, non-negative
+//   negative     | none  | SP - |disp|       | YES — below SP
+//   negative     | reg   | SP - |disp| + idx | YES — the self-hosted
+//                |       |                   |       counted loop: the
+//                |       |                   |       negative base is the
+//                |       |                   |       stride, the index
+//                |       |                   |       counts back up
+//   positive     | any   | SP + disp (+idx)  | NO  — round 5
+//
+// The negative-with-index row is why the fix is not "reject every
+// indexed operand": `-0x1000(%rsp,%rax)` is the ONLY probe form the
+// self-hosted x86_64 backend emits, and rejecting it would make every
+// self-hosted-compiled function read as unprobed.
+//
+// ## What terminating the index axis costs on emitted code
+//
+// Measured BEFORE the rule was changed, exactly as round 5 measured the
+// displacement axis: `frame_fixture_source` compiled on every admitted
+// target at every optimize mode, every SP-based probe operand counted
+// by (displacement class x index presence).
+//
+//   target              mode          empty  neg  neg+idx  positive  BARE-IDX
+//   aarch64-macos       Debug           119    0        0       242         0
+//   aarch64-macos       ReleaseSafe       5    0        0         0         0
+//   aarch64-macos       ReleaseFast       4    0        0         0         0
+//   aarch64-macos       ReleaseSmall      4    0        0         0         0
+//   aarch64-linux-gnu   Debug           147    0        0       635         0
+//   aarch64-linux-gnu   Release*          4    0        0         0         0
+//   x86_64-linux-gnu    Debug             5   63        9       980         0
+//   x86_64-linux-gnu    Release*          2    0        0         0         0
+//   x86-linux-gnu       Debug            92    0        0       135         0
+//   x86-linux-gnu       ReleaseSafe       3    0        0         0         0
+//   x86-linux-gnu       ReleaseFast       2    0        0         0         0
+//   x86-linux-gnu       ReleaseSmall      2    0        0         0         0
+//
+// ZERO bare-indexed emissions in all sixteen cells, and every cell keeps
+// at least two accesses in the classes the rule still admits — so no
+// target/mode combination loses its probed classification. The x86_64
+// Debug row's 9 `neg+idx` accesses are the self-hosted counted loop, and
+// they are what makes the negative-with-index arm load-bearing.
+
+test "P0-14: a bare-indexed SP operand does not reach the page SP arrived at" {
+    // The INDEX AXIS, as negative controls in every spelling that puts
+    // an unknown non-negative term into the effective address with no
+    // negative displacement to bound it. Each has an EMPTY or ZERO
+    // displacement, so the round-5 rule answered YES on
+    // `displacement.len == 0`.
+    try std.testing.expect(!listingHasProbeTouch(
+        "       0:\t48 c7 04 04 00 00 00 00\tmovq\t$0x0, (%rsp,%rax)",
+    ));
+    try std.testing.expect(!listingHasProbeTouch(
+        "       8:\t48 c7 04 c4 00 00 00 00\tmovq\t$0x0, (%rsp,%rax,8)",
+    ));
+    try std.testing.expect(!listingHasProbeTouch("      10:\t85 24 04\ttestl\t%esp, (%rsp,%rax)"));
+    try std.testing.expect(!listingHasProbeTouch(
+        "      13:\t48 83 34 04 00\txorq\t$0x0, (%rsp,%rax)",
+    ));
+    // An EXPLICIT zero displacement with an index is the same address as
+    // an empty one with an index.
+    try std.testing.expect(!listingHasProbeTouch(
+        "      18:\t48 c7 04 84 00 00 00 00\tmovq\t$0x0, 0x0(%rsp,%rax,4)",
+    ));
+    // The 32-bit spelling, identically.
+    try std.testing.expect(!listingHasProbeTouch(
+        "       0:\tc7 04 04 00 00 00 00\tmovl\t$0x0, (%esp,%eax)",
+    ));
+
+    // AND THE REACHING CLASSES STAY REACHING — the opposite defect, which
+    // turns correctly probed code into reported violations.
+    try std.testing.expect(listingHasProbeTouch(
+        "      23:\t48 c7 04 24 00 00 00 00\tmovq\t$0x0, (%rsp)",
+    ));
+    try std.testing.expect(listingHasProbeTouch(
+        "       7:\tc7 04 24 00 00 00 00\tmovl\t$0x0, (%esp)",
+    ));
+    try std.testing.expect(listingHasProbeTouch(
+        "     115:\t48 c7 44 24 00 00 00 00 00\tmovq\t$0x0, 0x0(%rsp)",
+    ));
+    try std.testing.expect(listingHasProbeTouch("      21:\t85 24 24\ttestl\t%esp, (%rsp)"));
+    // The self-hosted counted loop: NEGATIVE displacement WITH an index.
+    try std.testing.expect(listingHasProbeTouch(
+        "      2b:\t85 a4 04 00 f0 ff ff\ttestl\t%esp, -0x1000(%rsp,%rax)",
+    ));
+    try std.testing.expect(listingHasProbeTouch(
+        "      2b:\t48 c7 84 04 00 f0 ff ff 00 00 00 00\tmovq\t$0x0, -0x1000(%rsp,%rax,1)",
+    ));
+}
+
+test "P0-14: an indexed zero store does not exempt an unbounded step" {
+    // THE END-TO-END CELL, through `assertEveryStepWithinStride` — the
+    // function whose dynamic-step exemption the recogniser gates.
+    //
+    // SP moves by a RUNTIME amount and the only SP-based zero store puts
+    // its offset in a REGISTER. Under the round-5 rule the empty
+    // displacement made that a probe, the dynamic step was skipped, and
+    // an unbounded SP move passed.
+    const allocator = std.testing.allocator;
+
+    const laundering_listing =
+        "0000000000000000 <p014IndexLaunderer>:\n" ++
+        "       0:\t55                   \tpush   %rbp\n" ++
+        "       1:\t48 89 e5             \tmov    %rsp,%rbp\n" ++
+        "       4:\tb8 00 80 01 00       \tmovl\t$0x18000, %eax\n" ++
+        "       9:\t48 29 c4             \tsubq\t%rax, %rsp\n" ++
+        "       c:\t48 c7 04 04 00 00 00 00\tmovq\t$0x0, (%rsp,%rax)\n";
+
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        assertEveryStepWithinStride(allocator, laundering_listing, "p014IndexLaunderer"),
+    );
+
+    // The SCALED spelling, which addresses even further above SP.
+    const scaled_laundering_listing =
+        "0000000000000000 <p014ScaledLaunderer>:\n" ++
+        "       4:\tb8 00 80 01 00       \tmovl\t$0x18000, %eax\n" ++
+        "       9:\t48 29 c4             \tsubq\t%rax, %rsp\n" ++
+        "       c:\t48 c7 04 c4 00 00 00 00\tmovq\t$0x0, (%rsp,%rax,8)\n";
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        assertEveryStepWithinStride(allocator, scaled_laundering_listing, "p014ScaledLaunderer"),
+    );
+
+    // NON-VACUITY, and it is the load-bearing half: the SAME unbounded
+    // move with the self-hosted counted-loop probe — negative
+    // displacement, same index register — must PASS. If it did not, the
+    // assertions above would hold on a rule that had stopped honouring
+    // indexed probes at all, and every self-hosted-compiled function
+    // would become a reported violation.
+    const counted_loop_listing =
+        "0000000000000000 <p014CountedLoop>:\n" ++
+        "       4:\tb8 00 80 01 00       \tmovl\t$0x18000, %eax\n" ++
+        "       9:\t48 29 c4             \tsubq\t%rax, %rsp\n" ++
+        "       c:\t85 a4 04 00 f0 ff ff\ttestl\t%esp, -0x1000(%rsp,%rax)\n";
+    try assertEveryStepWithinStride(allocator, counted_loop_listing, "p014CountedLoop");
+}
+
+// ---------------------------------------------------------------------------
 // The `-mcpu` axis
 // ---------------------------------------------------------------------------
 
