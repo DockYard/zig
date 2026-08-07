@@ -2383,21 +2383,20 @@ fn aarch64ProbeTouchReachesStackPointer(line: []const u8, needle: []const u8) bo
 ///
 /// The caller has already established that the operand's BASE is SP. An
 /// x86 memory operand is `disp(%base,%index,scale)`, so what remains is
-/// TWO axes, not one, and the accepted set is an exhaustive enumeration
-/// over both — displacement SIGN by index PRESENCE — rather than a list
-/// of literal spellings:
+/// THREE syntactic questions — the displacement's SIGN, its MAGNITUDE,
+/// and the index's PRESENCE and SCALE — and the accepted set is an
+/// exhaustive enumeration over them rather than a list of literal
+/// spellings:
 ///
-///   displacement | index | effective address | reaches | why
-///   -------------|-------|-------------------|---------|------------------
-///   empty / 0    | none  | SP                | YES     | the page SP is on
-///   empty / 0    | reg   | SP + index        | NO      | index is unknown
-///                |       |                   |         | and non-negative
-///   negative     | none  | SP - |disp|       | YES     | below SP, deeper
-///                |       |                   |         | into the region
-///                |       |                   |         | being walked
-///   negative     | reg   | SP - |disp| + idx | YES     | the counted loop
-///   positive     | any   | SP + disp (+idx)  | NO      | space the frame
-///                |       |                   |         | already owns
+///   displacement          | index      | effective address | reaches
+///   ----------------------|------------|-------------------|--------
+///   empty / 0             | none       | SP                | YES
+///   empty / 0             | any        | SP + s*idx        | NO
+///   negative, any |d|     | none       | SP - |d|          | YES
+///   negative, |d| >= 4096 | scale 1    | SP - |d| + idx    | YES
+///   negative, |d| <  4096 | any index  | SP - |d| + s*idx  | NO
+///   negative, any |d|     | scale != 1 | SP - |d| + s*idx  | NO
+///   positive              | any        | SP + d (+ s*idx)  | NO
 ///
 /// The INDEX axis is the round-6 finding. Round 5 terminated the
 /// displacement and left `displacement.len == 0` accepting
@@ -2406,23 +2405,54 @@ fn aarch64ProbeTouchReachesStackPointer(line: []const u8, needle: []const u8) bo
 /// arm rejects. `subq %rax, %rsp` followed by `movq $0x0, (%rsp,%rax)`
 /// was a laundering prologue that yielded no violation at all.
 ///
+/// MAGNITUDE and SCALE are the round-7 finding: the same defect one term
+/// to the left. Round 6 left the negative test firing BEFORE the index
+/// was consulted, admitting any negative displacement of any size with
+/// any index at any scale, while the justification written for that row
+/// covers exactly ONE shape. `movq $0x0, -0x8(%rsp,%rax,8)` addresses
+/// SP - 8 + 8*rax, at or above SP from rax = 1 and climbing.
+///
 /// The negative-with-index row is load-bearing rather than permissive.
 /// `testl %esp, -0x1000(%rsp,%rax)` is the ONLY probe form the
 /// self-hosted x86_64 backend emits: the loop walks `%rax` from zero up
-/// to the frame size in stride increments, so the negative base bounds
+/// to the frame size IN STRIDE INCREMENTS, so the negative base bounds
 /// the access above by SP+0 at the final iteration, and the
 /// instruction's purpose is to fault before it gets there. Rejecting
 /// every indexed operand would make every self-hosted-compiled function
 /// read as unprobed — the round-3 defect, in the opposite direction.
+///
+/// That argument has two premises, and the rule now encodes both rather
+/// than the conclusion alone:
+///
+///   * the negative base is AT LEAST ONE STRIDE, which is what puts the
+///     first iteration a full page below the frame's SP; a sub-stride
+///     base shifts a climbing address down by less than a page and
+///     descends past no guard;
+///   * the index is UNSCALED, because the loop counts in stride units so
+///     the address advances one byte per unit; a scale of 2, 4, or 8
+///     multiplies the index's contribution and crosses SP+0 in a
+///     fraction of the iterations the base was sized for.
+///
+/// Where either premise fails the argument for admitting the operand
+/// fails with it, and the answer is NO.
 fn x86MemoryOperandReachesStackPointer(field: []const u8) bool {
     const trimmed = std.mem.trim(u8, field, " \t\r");
     const open = std.mem.indexOfScalar(u8, trimmed, '(') orelse return false;
     const displacement = std.mem.trim(u8, trimmed[0..open], " \t\r");
-    if (displacement.len != 0 and displacement[0] == '-') return true;
+    const has_index = x86MemoryOperandHasIndexRegister(trimmed);
+    if (displacement.len != 0 and displacement[0] == '-') {
+        // A BARE negative lands below SP with nothing climbing back up,
+        // so it reaches at any magnitude. With an index present the two
+        // counted-loop premises are what make it reach, and both are
+        // read off the operand text.
+        if (!has_index) return true;
+        if (!x86MemoryOperandNegativeDisplacementReachesStride(displacement)) return false;
+        return x86MemoryOperandIndexIsUnscaled(trimmed);
+    }
     // Empty or explicitly-zero displacement: the effective address is SP
     // itself ONLY when no index register adds an unknown non-negative
     // term to it.
-    if (x86MemoryOperandHasIndexRegister(trimmed)) return false;
+    if (has_index) return false;
     if (displacement.len == 0) return true;
     const value = std.fmt.parseInt(u64, displacement, 0) catch return false;
     return value == 0;
@@ -2443,6 +2473,51 @@ fn x86MemoryOperandHasIndexRegister(field: []const u8) bool {
     const inside = field[open + 1 .. close];
     const comma = std.mem.indexOfScalar(u8, inside, ',') orelse return false;
     return std.mem.trim(u8, inside[comma + 1 ..], " \t\r").len != 0;
+}
+
+/// True when a NEGATIVE displacement's magnitude is at least one probe
+/// stride — the first premise of the counted-loop argument.
+///
+/// `displacement` is the raw operand text left of the `(`, including its
+/// leading `-`. An unparsable magnitude answers FALSE: the premise is
+/// what licenses admitting the operand, so a magnitude the analysis
+/// cannot read is a premise it cannot establish, and fail-closed is the
+/// only sound answer for a security recogniser.
+fn x86MemoryOperandNegativeDisplacementReachesStride(displacement: []const u8) bool {
+    if (displacement.len < 2 or displacement[0] != '-') return false;
+    const magnitude = std.fmt.parseInt(u64, displacement[1..], 0) catch return false;
+    return magnitude >= probe_stride_bytes;
+}
+
+/// True when an x86 memory operand's index is UNSCALED — the second
+/// premise of the counted-loop argument.
+///
+/// AT&T spells the operand `disp(base,index,scale)`, so the scale is the
+/// THIRD comma-separated field inside the parentheses; its absence means
+/// scale 1, and an explicit `,1` means the same address. Anything else
+/// multiplies the index's contribution, so the negative base no longer
+/// bounds the walk by the number of iterations it was sized for.
+///
+/// An unparsable scale answers FALSE for the same fail-closed reason the
+/// magnitude predicate does. A bare base with no index also answers
+/// FALSE — the question is meaningless there and the caller must have
+/// established index presence with `x86MemoryOperandHasIndexRegister`
+/// first, so FALSE keeps a misuse fail-closed.
+fn x86MemoryOperandIndexIsUnscaled(field: []const u8) bool {
+    const open = std.mem.indexOfScalar(u8, field, '(') orelse return false;
+    const close = std.mem.indexOfScalarPos(u8, field, open, ')') orelse field.len;
+    const inside = field[open + 1 .. close];
+    const first_comma = std.mem.indexOfScalar(u8, inside, ',') orelse return false;
+    const after_index = inside[first_comma + 1 ..];
+    const second_comma = std.mem.indexOfScalar(u8, after_index, ',') orelse {
+        // No scale field: `(%rsp,%rax)` is scale 1 by definition. The
+        // index itself must be non-empty, or there is no index to scale.
+        return std.mem.trim(u8, after_index, " \t\r").len != 0;
+    };
+    if (std.mem.trim(u8, after_index[0..second_comma], " \t\r").len == 0) return false;
+    const scale_text = std.mem.trim(u8, after_index[second_comma + 1 ..], " \t\r");
+    const scale = std.fmt.parseInt(u64, scale_text, 0) catch return false;
+    return scale == 1;
 }
 
 /// True when ONE x86 line is a probe touch.
@@ -3726,56 +3801,100 @@ test "P0-14: a zero-init store at a positive offset does not exempt an unbounded
 // a DYNAMIC step entirely for a function `listingHasProbeTouch` calls
 // probed. INV-4 is disarmed with the offset moved into a register.
 //
-// ## The rule, over BOTH axes rather than as a list of spellings
+// ## The rule, over ALL of the operand rather than a list of spellings
 //
 // An x86 SP-based operand is `disp(%base,%index,scale)`. With the base
 // established as SP, the access reaches the page SP arrived at exactly
-// when the effective address is provably at or below SP. The two axes —
-// displacement SIGN by index PRESENCE — enumerate exhaustively:
+// when the effective address is provably at or below SP. Round 6
+// enumerated displacement SIGN by index PRESENCE and called four rows
+// exhaustive; ROUND 7 is that the negative rows were not discriminated
+// at all — neither by the displacement's MAGNITUDE nor by the index's
+// SCALE, both of which the counted-loop justification silently assumes.
+// Discriminated, the enumeration is six rows and no others:
 //
-//   displacement | index | effective address | reaches
-//   -------------|-------|-------------------|--------
-//   empty / 0    | none  | SP                | YES — the page itself
-//   empty / 0    | reg   | SP + index        | NO  — unknown, non-negative
-//   negative     | none  | SP - |disp|       | YES — below SP
-//   negative     | reg   | SP - |disp| + idx | YES — the self-hosted
-//                |       |                   |       counted loop: the
-//                |       |                   |       negative base is the
-//                |       |                   |       stride, the index
-//                |       |                   |       counts back up
-//   positive     | any   | SP + disp (+idx)  | NO  — round 5
+//   displacement          | index      | effective address | reaches
+//   ----------------------|------------|-------------------|--------
+//   empty / 0             | none       | SP                | YES
+//   empty / 0             | any        | SP + s*idx        | NO
+//   negative, any |d|     | none       | SP - |d|          | YES
+//   negative, |d| >= 4096 | scale 1    | SP - |d| + idx    | YES
+//   negative, |d| <  4096 | any index  | SP - |d| + s*idx  | NO
+//   negative, any |d|     | scale != 1 | SP - |d| + s*idx  | NO
+//   positive              | any        | SP + d (+ s*idx)  | NO
+//
+// Row by row: EMPTY/ZERO with no index is SP itself. EMPTY/ZERO with an
+// index is at or above SP (round 6). NEGATIVE with NO index reaches at
+// ANY magnitude — nothing climbs back up, so `-0x8(%rsp)` faults on a
+// guard exactly as `(%rsp)` does, and the magnitude question exists only
+// because an index is present to undo it. NEGATIVE of at least one
+// stride with an UNSCALED index is the self-hosted counted loop, and
+// both conditions are premises of that argument rather than decoration:
+// the loop walks `rax` from 0 up to the frame size IN STRIDE
+// INCREMENTS, so the base must be at least a stride for the first
+// iteration to land a page below SP, and the scale must be 1 for the
+// address to advance one byte per unit. NEGATIVE but SUB-STRIDE climbs
+// from less than a page below SP and crosses SP+0 almost immediately.
+// NEGATIVE with a SCALED index crosses SP+0 in 1/s of the iterations
+// the base was sized for. POSITIVE is round 5.
 //
 // The negative-with-index row is why the fix is not "reject every
 // indexed operand": `-0x1000(%rsp,%rax)` is the ONLY probe form the
 // self-hosted x86_64 backend emits, and rejecting it would make every
-// self-hosted-compiled function read as unprobed.
+// self-hosted-compiled function read as unprobed. But it is admitted on
+// its premises, not on the leading `-`.
 //
-// ## What terminating the index axis costs on emitted code
+// ## What terminating these axes costs on emitted code
 //
-// Measured BEFORE the rule was changed, exactly as round 5 measured the
-// displacement axis: `frame_fixture_source` compiled on every admitted
-// target at every optimize mode, every SP-based probe operand counted
-// by (displacement class x index presence).
+// The discipline round 5 applied to the displacement and round 6 to the
+// index, applied to magnitude and scale: `frame_fixture_source`
+// compiled on every admitted target at every optimize mode, every
+// SP-based probe operand counted by (displacement class x index
+// presence x magnitude x scale). Re-run in round 7 UNDER THE TIGHTENED
+// RULE by `tools/p014_probe_operand_sweep.py` in the Zap tree, over the
+// same fixture (`tools/p014_frame_fixture.zig` is this source, verbatim).
 //
-//   target              mode          empty  neg  neg+idx  positive  BARE-IDX
-//   aarch64-macos       Debug           119    0        0       242         0
-//   aarch64-macos       ReleaseSafe       5    0        0         0         0
-//   aarch64-macos       ReleaseFast       4    0        0         0         0
-//   aarch64-macos       ReleaseSmall      4    0        0         0         0
-//   aarch64-linux-gnu   Debug           147    0        0       635         0
-//   aarch64-linux-gnu   Release*          4    0        0         0         0
-//   x86_64-linux-gnu    Debug             5   63        9       980         0
-//   x86_64-linux-gnu    Release*          2    0        0         0         0
-//   x86-linux-gnu       Debug            92    0        0       135         0
-//   x86-linux-gnu       ReleaseSafe       3    0        0         0         0
-//   x86-linux-gnu       ReleaseFast       2    0        0         0         0
-//   x86-linux-gnu       ReleaseSmall      2    0        0         0         0
+//                                       ADMITTED            REJECTED
+//   target            mode        empty  neg  neg+idx | bare-idx  neg+idx  positive
+//                                                     | (probe-   bad mag
+//                                                     |  shaped)  or scale
+//   aarch64-macos     Debug         119    0        0 |        0        0       242
+//   aarch64-macos     ReleaseSafe     5    0        0 |        0        0         0
+//   aarch64-macos     ReleaseFast     4    0        0 |        0        0         0
+//   aarch64-macos     ReleaseSmall    4    0        0 |        0        0         0
+//   aarch64-linux-gnu Debug         147    0        0 |        0        0       635
+//   aarch64-linux-gnu ReleaseSafe     4    0        0 |        0        0         0
+//   aarch64-linux-gnu ReleaseFast     4    0        0 |        0        0         0
+//   aarch64-linux-gnu ReleaseSmall    4    0        0 |        0        0         0
+//   x86_64-linux-gnu  Debug           5   63        9 |        0        0       980
+//   x86_64-linux-gnu  ReleaseSafe     2    0        0 |        0        0         0
+//   x86_64-linux-gnu  ReleaseFast     2    0        0 |        0        0         0
+//   x86_64-linux-gnu  ReleaseSmall    2    0        0 |        0        0         0
+//   x86-linux-gnu     Debug          92    0        0 |        0        0       135
+//   x86-linux-gnu     ReleaseSafe     3    0        0 |        0        0         0
+//   x86-linux-gnu     ReleaseFast     2    0        0 |        0        0         0
+//   x86-linux-gnu     ReleaseSmall    2    0        0 |        0        0         0
 //
-// ZERO bare-indexed emissions in all sixteen cells, and every cell keeps
-// at least two accesses in the classes the rule still admits — so no
-// target/mode combination loses its probed classification. The x86_64
-// Debug row's 9 `neg+idx` accesses are the self-hosted counted loop, and
-// they are what makes the negative-with-index arm load-bearing.
+// MEASURED, not assumed: every one of the sixteen cells keeps at least
+// two accesses in the admitted classes, so NO target/mode combination
+// loses its probed classification under the tightened rule. Both
+// newly-rejecting columns are ZERO everywhere — the shapes round 7
+// terminates are not emitted by any admitted backend today, which is
+// what makes the tightening free on real output and why the cells that
+// pin it are synthetic listings rather than compiler output.
+//
+// The x86_64 Debug row's 9 `neg+idx` accesses are the self-hosted
+// counted loop — a full stride, scale 1, admitted by both premises —
+// and they are what makes the negative-with-index arm load-bearing.
+//
+// The BARE-INDEXED column counts probe-SHAPED bare-indexed operands:
+// zero-valued writes and discarded reads through an SP-based operand
+// with an empty or zero displacement and an index. It is NOT a count of
+// bare-indexed SP operands in general — real emission contains many of
+// those (ordinary indexed loads and stores off SP, which are not probe
+// shaped and which the recogniser never examines). "Zero bare-indexed
+// operands" would be a false claim about the disassembly; "zero
+// probe-shaped bare-indexed operands" is the true one and is the one
+// the rule's cost depends on.
 
 test "P0-14: a bare-indexed SP operand does not reach the page SP arrived at" {
     // The INDEX AXIS, as negative controls in every spelling that puts
@@ -3870,6 +3989,167 @@ test "P0-14: an indexed zero store does not exempt an unbounded step" {
         "       9:\t48 29 c4             \tsubq\t%rax, %rsp\n" ++
         "       c:\t85 a4 04 00 f0 ff ff\ttestl\t%esp, -0x1000(%rsp,%rax)\n";
     try assertEveryStepWithinStride(allocator, counted_loop_listing, "p014CountedLoop");
+}
+
+// ---------------------------------------------------------------------------
+// Round 7: the negative arm is a HOLE, not a row
+// ---------------------------------------------------------------------------
+//
+// Round 6 terminated the index axis for an EMPTY displacement and left
+// the negative arm as round 5 wrote it:
+//
+//     if (displacement.len != 0 and displacement[0] == '-') return true;
+//
+// That test fires BEFORE `x86MemoryOperandHasIndexRegister` is
+// consulted, so ANY negative displacement of ANY magnitude with ANY
+// index at ANY scale is admitted. The justification above it covers one
+// shape — the self-hosted counted loop, whose negative base is at least
+// one probe stride and whose index counts back up toward SP+0 in stride
+// increments — and the code admits an unbounded superset.
+//
+//     subq %rax, %rsp                      ; unbounded descent
+//     movq $0x0, -0x8(%rsp,%rax,8)         ; "probe" at SP - 8 + 8*rax
+//
+// SP - 8 + 8*rax is at or above SP for rax >= 1 and climbs eight bytes
+// per unit. The eight-byte negative base cannot bound it: the index is
+// walking a scaled array, not a stride. Under the round-6 rule
+// `assertEveryStepWithinStride` skips the DYNAMIC step entirely, so
+// INV-4 is disarmed with the offset in a register and the displacement
+// made nominally negative.
+//
+// ## The rule the justification actually supports
+//
+// A negative displacement WITH an index reaches only under the two
+// arithmetic premises the counted loop supplies:
+//
+//   * |displacement| >= probe_stride_bytes — the negative base must be
+//     at least one full stride, which is what puts the access a stride
+//     below the frame's current SP at the first iteration and bounds
+//     the walk. A sub-stride base shifts a climbing address down by
+//     less than a page and descends past no guard.
+//
+//   * the index is UNSCALED (scale 1, `(%rsp,%rax)` or `(%rsp,%rax,1)`)
+//     — the loop increments its index BY THE STRIDE, so the address
+//     moves one byte per unit. Scale 2/4/8 multiplies the index's
+//     contribution and crosses SP+0 in a fraction of the iterations the
+//     base was sized for.
+//
+// Neither is a heuristic about what LLVM happens to emit; each is a
+// premise the "counted loop" argument rests on, and where either fails
+// the argument fails with it.
+//
+// ## The enumeration, discriminated
+//
+// The four-row table was not exhaustive as documented — it collapsed
+// every negative operand into two rows with no magnitude or scale
+// discrimination. Six rows, and no others:
+//
+//   displacement          | index      | effective address | reaches
+//   ----------------------|------------|-------------------|--------
+//   empty / 0             | none       | SP                | YES
+//   empty / 0             | any        | SP + s*idx        | NO
+//   negative, any |d|     | none       | SP - |d|          | YES
+//   negative, |d| >= 4096 | scale 1    | SP - |d| + idx    | YES
+//   negative, |d| <  4096 | any index  | SP - |d| + s*idx  | NO
+//   negative, any |d|     | scale != 1 | SP - |d| + s*idx  | NO
+//   positive              | any        | SP + d (+ s*idx)  | NO
+//
+// The bare-negative row carries NO magnitude condition: with no index
+// nothing climbs back up, so `-0x8(%rsp)` lands below SP and reaches
+// exactly as `(%rsp)` does. The magnitude question exists only because
+// an index is present to undo it.
+
+test "P0-14: a negative displacement does not admit any index at any scale" {
+    // RED FIRST. Negative displacement WITH an index, and none of these
+    // is the counted loop the row was written for.
+    try std.testing.expect(!listingHasProbeTouch(
+        "       0:\t48 c7 44 c4 f8 00 00 00 00\tmovq\t$0x0, -0x8(%rsp,%rax,8)",
+    ));
+    try std.testing.expect(!listingHasProbeTouch(
+        "       9:\t48 c7 44 04 ff 00 00 00 00\tmovq\t$0x0, -0x1(%rsp,%rax)",
+    ));
+    try std.testing.expect(!listingHasProbeTouch(
+        "      12:\t48 c7 44 c4 ff 00 00 00 00\tmovq\t$0x0, -0x1(%rsp,%rax,8)",
+    ));
+    // Half a stride: a magnitude that looks substantial and still cannot
+    // carry the access past a 4096-byte guard.
+    try std.testing.expect(!listingHasProbeTouch(
+        "      1b:\t48 c7 84 04 00 f8 ff ff 00 00 00 00\tmovq\t$0x0, -0x800(%rsp,%rax)",
+    ));
+    // STRIDE magnitude, BAD SCALE: the walk crosses SP+0 in 512
+    // iterations rather than the 4096 the base was sized for.
+    try std.testing.expect(!listingHasProbeTouch(
+        "      24:\t85 a4 c4 00 f0 ff ff\ttestl\t%esp, -0x1000(%rsp,%rax,8)",
+    ));
+    try std.testing.expect(!listingHasProbeTouch(
+        "      2d:\t85 64 04 f8\ttestl\t%esp, -0x8(%rsp,%rax)",
+    ));
+    try std.testing.expect(!listingHasProbeTouch(
+        "      31:\tc7 44 84 fc 00 00 00 00\tmovl\t$0x0, -0x4(%esp,%eax,4)",
+    ));
+
+    // AND THE COUNTED LOOP STAYS GREEN — the load-bearing half.
+    try std.testing.expect(listingHasProbeTouch(
+        "      2b:\t85 a4 04 00 f0 ff ff\ttestl\t%esp, -0x1000(%rsp,%rax)",
+    ));
+    // A different index register: the loop's allocation is per-function,
+    // so the rule keys on the SCALE, never on the register name.
+    try std.testing.expect(listingHasProbeTouch(
+        "      32:\t85 a4 14 00 f0 ff ff\ttestl\t%esp, -0x1000(%rsp,%r10)",
+    ));
+    try std.testing.expect(listingHasProbeTouch(
+        "      39:\t48 c7 84 04 00 f0 ff ff 00 00 00 00\tmovq\t$0x0, -0x1000(%rsp,%rax,1)",
+    ));
+    try std.testing.expect(listingHasProbeTouch(
+        "      45:\t85 a4 04 00 e0 ff ff\ttestl\t%esp, -0x2000(%rsp,%rax)",
+    ));
+    // BARE NEGATIVE: no index, therefore no magnitude condition.
+    try std.testing.expect(listingHasProbeTouch(
+        "      4c:\t48 c7 44 24 f8 00 00 00 00\tmovq\t$0x0, -0x8(%rsp)",
+    ));
+    try std.testing.expect(listingHasProbeTouch("      55:\t85 64 24 f8\ttestl\t%esp, -0x8(%rsp)"));
+}
+
+test "P0-14: a negative scaled store does not exempt an unbounded step" {
+    // THE END-TO-END CELL for the round-7 axis, through
+    // `assertEveryStepWithinStride` — the function whose dynamic-step
+    // exemption the recogniser gates.
+    const allocator = std.testing.allocator;
+
+    const laundering_listing =
+        "0000000000000000 <p014NegativeScaledLaunderer>:\n" ++
+        "       0:\t55                   \tpush   %rbp\n" ++
+        "       1:\t48 89 e5             \tmov    %rsp,%rbp\n" ++
+        "       4:\tb8 00 80 01 00       \tmovl\t$0x18000, %eax\n" ++
+        "       9:\t48 29 c4             \tsubq\t%rax, %rsp\n" ++
+        "       c:\t48 c7 44 c4 f8 00 00 00 00\tmovq\t$0x0, -0x8(%rsp,%rax,8)\n";
+
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        assertEveryStepWithinStride(allocator, laundering_listing, "p014NegativeScaledLaunderer"),
+    );
+
+    // The SUB-STRIDE, UNSCALED spelling: the other way the counted-loop
+    // premise fails, caught by the magnitude condition rather than the
+    // scale one.
+    const sub_stride_listing =
+        "0000000000000000 <p014SubStrideLaunderer>:\n" ++
+        "       4:\tb8 00 80 01 00       \tmovl\t$0x18000, %eax\n" ++
+        "       9:\t48 29 c4             \tsubq\t%rax, %rsp\n" ++
+        "       c:\t48 c7 84 04 00 f8 ff ff 00 00 00 00\tmovq\t$0x0, -0x800(%rsp,%rax)\n";
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        assertEveryStepWithinStride(allocator, sub_stride_listing, "p014SubStrideLaunderer"),
+    );
+
+    // NON-VACUITY, the load-bearing half: the SAME unbounded move with
+    // the genuine counted-loop probe must still PASS.
+    const counted_loop_listing =
+        "0000000000000000 <p014Round7CountedLoop>:\n" ++
+        "       4:\tb8 00 80 01 00       \tmovl\t$0x18000, %eax\n" ++
+        "       9:\t48 29 c4             \tsubq\t%rax, %rsp\n" ++
+        "       c:\t85 a4 04 00 f0 ff ff\ttestl\t%esp, -0x1000(%rsp,%rax)\n";
+    try assertEveryStepWithinStride(allocator, counted_loop_listing, "p014Round7CountedLoop");
 }
 
 // ---------------------------------------------------------------------------
