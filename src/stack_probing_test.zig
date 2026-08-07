@@ -517,6 +517,100 @@ test "P0-14: a builtin module reproduces the stack-check decision it was built f
 // RED-14 — INV-3 across the whole module graph
 // ---------------------------------------------------------------------------
 
+/// One reviewed module-creation site that explicitly declines stack
+/// probing, identified by the CONSTRUCT that creates it rather than by
+/// module name: two of the four sites are generic builders whose module
+/// is named "root", so names alone cannot tell them apart.
+const DecliningModuleSite = struct {
+    /// The enclosing function (and, where a function has several, the
+    /// module it builds), as it appears in `Compilation.zig`.
+    construct: []const u8,
+    /// The `fully_qualified_name` the site passes.
+    module_name: []const u8,
+    /// Why declining is correct here. This is the review.
+    rationale: []const u8,
+};
+
+/// `Compilation.zig`'s own text, so the exemption list can be checked
+/// against the code it claims to review rather than against memory.
+/// Embedded rather than read at runtime: the cell must fail at BUILD
+/// time when a site appears, and must not depend on a working directory.
+const compilation_source = @embedFile("Compilation.zig");
+
+/// Assert the set of explicit `.stack_check = false` module-creation
+/// sites in `Compilation.zig` is exactly the set `reviewed` names.
+///
+/// Counting is the mechanism because the field assignment is what a new
+/// site necessarily writes, and it is greppable without parsing Zig. The
+/// enclosing construct for each occurrence is resolved by scanning
+/// backwards to the nearest `fn` declaration, so the failure message can
+/// name the site a reviewer has to go look at rather than just a count.
+fn assertDecliningModuleSitesMatchSource(reviewed: []const DecliningModuleSite) !void {
+    var found: usize = 0;
+    var search_from: usize = 0;
+    while (std.mem.indexOfPos(u8, compilation_source, search_from, ".stack_check = false")) |at| {
+        search_from = at + 1;
+        found += 1;
+
+        // Resolve the enclosing function by scanning back to the nearest
+        // column-zero `fn ` / `pub fn `, so an unreviewed site is
+        // reported by NAME.
+        var enclosing: []const u8 = "<unknown>";
+        var scan = at;
+        while (scan > 0) {
+            scan -= 1;
+            if (compilation_source[scan] != '\n') continue;
+            const rest = compilation_source[scan + 1 ..];
+            const is_declaration = std.mem.startsWith(u8, rest, "fn ") or
+                std.mem.startsWith(u8, rest, "pub fn ");
+            if (!is_declaration) continue;
+            const line_end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+            const paren = std.mem.indexOfScalar(u8, rest[0..line_end], '(') orelse line_end;
+            enclosing = std.mem.trim(u8, rest[0..paren], " \t");
+            break;
+        }
+
+        var is_reviewed = false;
+        for (reviewed) |site| {
+            // The reviewed entry names the construct as
+            // "Compilation.<fn>" (optionally " / <module>"), so match on
+            // the function name appearing in it.
+            const fn_name = if (std.mem.lastIndexOfScalar(u8, enclosing, ' ')) |space|
+                enclosing[space + 1 ..]
+            else
+                enclosing;
+            if (std.mem.indexOf(u8, site.construct, fn_name) != null) {
+                is_reviewed = true;
+                break;
+            }
+        }
+        if (!is_reviewed) {
+            std.debug.print(
+                "\n=== P0-14 INV-3 UNREVIEWED STACK-CHECK EXEMPTION ===\n" ++
+                    "Compilation.zig declines stack probing at a module-creation site inside\n" ++
+                    "`{s}` that the reviewed exemption list does not name. An unprobed module\n" ++
+                    "defeats the guard for every fiber that enters it, so every exemption must\n" ++
+                    "be a decision someone recorded — add an entry with its rationale, or\n" ++
+                    "remove the `.stack_check = false`.\n",
+                .{enclosing},
+            );
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    if (found != reviewed.len) {
+        std.debug.print(
+            "\n=== P0-14 INV-3 STALE EXEMPTION LIST ===\n" ++
+                "Compilation.zig has {d} explicit `.stack_check = false` module-creation\n" ++
+                "site(s); the reviewed list names {d}. A list that outnumbers the source is a\n" ++
+                "claim about code that no longer exists, which reads as review that never\n" ++
+                "happened.\n",
+            .{ found, reviewed.len },
+        );
+        return error.TestUnexpectedResult;
+    }
+}
+
 test "P0-14: every module in a link inherits or explicitly declines the root policy" {
     // INV-3 is a LINK-level property: one unprobed object defeats the
     // guard for every fiber that enters it. `Compilation.create` builds
@@ -542,14 +636,47 @@ test "P0-14: every module in a link inherits or explicitly declines the root pol
     //    shapes, not recursive user code).
     //
     // Naming them here is what makes the second group REVIEWED rather
-    // than merely true: a future module added with a silent
-    // `.stack_check = false` and no entry in this list fails the cell.
-    const declining_module_sites = [_][]const u8{
-        "compiler_rt",
-        "ubsan_rt",
-        "zigc",
+    // than merely true — but ONLY if the naming is checked against the
+    // source. A list that is merely asserted to have some length is
+    // decoration: it goes stale the moment someone adds a module, and
+    // a stale exemption list on a memory-safety boundary is worse than
+    // none, because it reads as review that never happened.
+    //
+    // So the list is compared, below, against every explicit
+    // `.stack_check = false` module-creation site in `Compilation.zig`.
+    // Each entry names the site by its enclosing construct, because two
+    // of the four are GENERIC builders whose module is literally named
+    // "root" — naming them by `fully_qualified_name` would collapse them
+    // into one indistinguishable entry and lose exactly the sites a
+    // reviewer most needs to see.
+    const declining_module_sites = [_]DecliningModuleSite{
+        .{
+            .construct = "Compilation.create / compiler_rt",
+            .module_name = "compiler_rt",
+            .rationale = "compiled with no_builtin; provides the primitives a probe sequence itself lowers to, so probing it risks the infinite recursion `no-builtins` exists to prevent. Leaf memcpy/memset shapes: frames bounded and small by construction.",
+        },
+        .{
+            .construct = "Compilation.create / zigc",
+            .module_name = "zigc",
+            .rationale = "same no_builtin libc-primitive reasoning as compiler_rt.",
+        },
+        .{
+            .construct = "Compilation.buildOutputFromZig",
+            .module_name = "root",
+            .rationale = "the generic Zig-source RT builder, reached from buildRt and buildLibZigC. Its root module is named \"root\" regardless of which RT it is building, so it must be named here by its BUILDER rather than by module name.",
+        },
+        .{
+            .construct = "Compilation.build_crt_file",
+            .module_name = "root",
+            .rationale = "the generic C-source CRT builder (musl/glibc/wasi-libc/freebsd/openbsd crt objects). C startup/libc objects, also named \"root\"; the two round-2 critics both noted this site and the one above were missing from the reviewed list.",
+        },
     };
-    comptime std.debug.assert(declining_module_sites.len == 3);
+
+    // The set of sites the SOURCE actually has must equal the set the
+    // list REVIEWS. Both directions are load-bearing: a site with no
+    // entry is an unreviewed exemption, and an entry with no site is a
+    // stale claim about code that no longer exists.
+    try assertDecliningModuleSitesMatchSource(&declining_module_sites);
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -608,7 +735,7 @@ test "P0-14: every module in a link inherits or explicitly declines the root pol
             .root = Compilation.Path.zig_lib_root,
             .root_src_path = "compiler_rt.zig",
         },
-        .fully_qualified_name = declining_module_sites[0],
+        .fully_qualified_name = declining_module_sites[0].module_name,
         .cc_argv = &.{},
         .inherited = .{
             .stack_check = false,
