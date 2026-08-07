@@ -17,6 +17,7 @@ pie: bool,
 strip: bool,
 code_model: std.builtin.CodeModel,
 omit_frame_pointer: bool,
+stack_check: bool,
 wasi_exec_model: std.builtin.WasiExecModel,
 
 /// Compute an abstract hash representing this `Builtin`. This is *not* a hash
@@ -251,6 +252,14 @@ pub fn append(opts: @This(), buffer: *std.array_list.Managed(u8)) Allocator.Erro
         \\pub const strip_debug_info = {};
         \\pub const code_model: std.builtin.CodeModel = .{f};
         \\pub const omit_frame_pointer = {};
+        \\/// Whether this module was compiled with stack-clash probing:
+        \\/// every function descends to its final stack pointer one probe
+        \\/// stride at a time, touching each intervening page, so a frame
+        \\/// larger than a guard region cannot step over the guard in one
+        \\/// instruction. Code that relies on a guard page as an isolation
+        \\/// boundary can consult this to verify the property holds rather
+        \\/// than assuming it.
+        \\pub const stack_check = {};
         \\
     , .{
         std.zig.fmtIdPU(@tagName(target.ofmt)),
@@ -266,6 +275,7 @@ pub fn append(opts: @This(), buffer: *std.array_list.Managed(u8)) Allocator.Erro
         opts.strip,
         std.zig.fmtIdPU(@tagName(opts.code_model)),
         opts.omit_frame_pointer,
+        opts.stack_check,
     });
 
     if (target.os.tag == .wasi) {

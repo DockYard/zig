@@ -510,6 +510,7 @@ pub fn getBuiltinOptions(m: Module, global: Compilation.Config) Builtin {
         .strip = m.strip,
         .code_model = m.code_model,
         .omit_frame_pointer = m.omit_frame_pointer,
+        .stack_check = m.stack_check,
         .wasi_exec_model = global.wasi_exec_model,
     };
 }
