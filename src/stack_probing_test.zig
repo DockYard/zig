@@ -3422,6 +3422,130 @@ test "P0-14: the xor-zero probe form is recognised" {
 }
 
 // ---------------------------------------------------------------------------
+// Round 5: the OFFSET axis the recogniser never varied
+// ---------------------------------------------------------------------------
+//
+// Rounds 2 through 4 enumerated the probe recogniser's accepted set by
+// varying the VALUE stored (`xzr` against a live register, `$0x0` against
+// `$0x10000`) and the BASE addressed (`[sp]` against `[x9]`, `(%rsp)`
+// against `(%rax)`). The DISPLACEMENT was never varied, and it is the
+// axis that decides whether an instruction is a probe at all.
+//
+// A probe touches the page SP has just arrived at. Its architectural
+// purpose is to FAULT when that page is a guard, which requires the
+// access to land at SP+0 — the lowest address the frame now owns. An
+// access at a POSITIVE displacement lands inside space the frame already
+// covers: `str xzr, [sp, #0x10]` is a `x: u64 = 0` local being
+// zero-initialised, and `movq $0x0, 0x8(%rsp)` is the same statement on
+// x86. Neither can fault on a guard, so neither proves anything about
+// where the stack pointer is.
+//
+// `listingHasProbeTouch` matched the UNTERMINATED prefixes
+// `"str\txzr, [sp"` and `"ldr\txzr, [sp"`, and `lineIsX86ProbeTouch`
+// accepted any memory-reference destination whose BASE is SP regardless
+// of displacement. So every one of those zero-init stores counted.
+//
+// The consequence in this file is `assertEveryStepWithinStride`: it
+// skips a DYNAMIC step entirely when `listingHasProbeTouch` says the
+// function is probed. A recogniser that says YES on a zero-init store
+// therefore switches off the unbounded-step check for any function that
+// happens to zero a local — the same disarming the standing Zap gate
+// measured at 38 of 1045 functions in the audited kernel object.
+
+test "P0-14: a probe touch must land at offset zero" {
+    // The OFFSET axis, as negative controls in all three accepted
+    // spellings. The aarch64 line is one of the 373 positive-offset
+    // `str xzr, [sp, #N]` instructions in the kernel object the standing
+    // Zap gate audits; none of these is a probe.
+    try std.testing.expect(!listingHasProbeTouch("      3c:\tff 0b 00 f9\tstr\txzr, [sp, #0x10]"));
+    try std.testing.expect(!listingHasProbeTouch(
+        "      6a:\t48 c7 44 24 08 00 00 00 00\tmovq\t$0x0, 0x8(%rsp)",
+    ));
+    try std.testing.expect(!listingHasProbeTouch(
+        "      82:\t48 83 b4 24 20 01 00 00 00\txorq\t$0x0, 0x120(%rsp)",
+    ));
+    // The read form is subject to the same rule: a discarded read at a
+    // positive displacement reaches nothing new either.
+    try std.testing.expect(!listingHasProbeTouch("      21:\t85 64 24 08\ttestl\t%esp, 0x8(%rsp)"));
+
+    // And every genuine form keeps answering YES.
+    try std.testing.expect(listingHasProbeTouch("      14:\tff 03 00 f9\tstr\txzr, [sp]"));
+    try std.testing.expect(listingHasProbeTouch("      3c:\tff 03 40 f9\tldr\txzr, [sp]"));
+    // POST-INDEXED: the ACCESS is at SP+0; the writeback happens after.
+    try std.testing.expect(listingHasProbeTouch("      14:\tff 07 1f f8\tstr\txzr, [sp], #-0x10"));
+    try std.testing.expect(listingHasProbeTouch(
+        "     115:\t48 c7 04 24 00 00 00 00\tmovq\t$0x0, (%rsp)",
+    ));
+    try std.testing.expect(listingHasProbeTouch("      6a:\t48 83 34 24 00\txorq\t$0x0, (%rsp)"));
+    try std.testing.expect(listingHasProbeTouch("      21:\t85 24 24\ttestl\t%esp, (%rsp)"));
+
+    // An EXPLICIT zero displacement addresses the same byte as no
+    // displacement, in every syntax that can spell it.
+    try std.testing.expect(listingHasProbeTouch("      3c:\tff 03 00 f9\tstr\txzr, [sp, #0x0]"));
+    try std.testing.expect(listingHasProbeTouch(
+        "     115:\t48 c7 44 24 00 00 00 00 00\tmovq\t$0x0, 0x0(%rsp)",
+    ));
+
+    // The SELF-HOSTED counted-loop form must keep working. Its
+    // displacement is NEGATIVE with an index register walking back up, so
+    // the access lands at or below SP — the page being reached, which is
+    // what a probe is. A rule demanding a literal zero would reject the
+    // one form the self-hosted x86_64 backend emits, and every
+    // self-hosted-compiled function would read as unprobed.
+    try std.testing.expect(listingHasProbeTouch(
+        "     1dd:\t85 a4 04 00 f0 ff ff\ttestl\t%esp, -0x1000(%rsp,%rax)",
+    ));
+}
+
+test "P0-14: a zero-init store at a positive offset does not exempt an unbounded step" {
+    // THE END-TO-END CELL, through `assertEveryStepWithinStride` — the
+    // function whose dynamic-step exemption the recogniser gates.
+    //
+    // The listing moves SP by a RUNTIME amount and its only SP-based zero
+    // store is at `0x8(%rsp)`, an ordinary local initialisation. Under
+    // the round-4 rule that store made the function "probed", the
+    // dynamic step was skipped, and an unbounded SP move passed.
+    const allocator = std.testing.allocator;
+
+    const laundering_listing =
+        "0000000000000000 <p014Launderer>:\n" ++
+        "       0:\t55                   \tpush   %rbp\n" ++
+        "       1:\t48 89 e5             \tmov    %rsp,%rbp\n" ++
+        "       4:\tb8 00 80 01 00       \tmovl\t$0x18000, %eax\n" ++
+        "       9:\t48 29 c4             \tsubq\t%rax, %rsp\n" ++
+        "       c:\t48 c7 44 24 08 00 00 00 00\tmovq\t$0x0, 0x8(%rsp)\n";
+
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        assertEveryStepWithinStride(allocator, laundering_listing, "p014Launderer"),
+    );
+
+    // The AArch64 twin, in the spelling the audited kernel object
+    // actually contains.
+    const aarch64_laundering_listing =
+        "0000000000000000 <p014Aarch64Launderer>:\n" ++
+        "       0:\tfd 7b bf a9\tstp\tx29, x30, [sp, #-0x10]!\n" ++
+        "       4:\t29 00 80 d2\tmov\tx9, #0x1\n" ++
+        "       8:\tff 63 29 cb\tsub\tsp, sp, x9\n" ++
+        "       c:\tff 0b 00 f9\tstr\txzr, [sp, #0x10]\n";
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        assertEveryStepWithinStride(allocator, aarch64_laundering_listing, "p014Aarch64Launderer"),
+    );
+
+    // NON-VACUITY. The same listing with a REAL probe touch — the store
+    // moved to offset zero — must pass, or the assertions above would
+    // hold on an `assertEveryStepWithinStride` that had simply stopped
+    // honouring probes at all.
+    const probed_listing =
+        "0000000000000000 <p014Probed>:\n" ++
+        "       4:\tb8 00 80 01 00       \tmovl\t$0x18000, %eax\n" ++
+        "       9:\t48 29 c4             \tsubq\t%rax, %rsp\n" ++
+        "       c:\t48 c7 04 24 00 00 00 00\tmovq\t$0x0, (%rsp)\n";
+    try assertEveryStepWithinStride(allocator, probed_listing, "p014Probed");
+}
+
+// ---------------------------------------------------------------------------
 // The `-mcpu` axis
 // ---------------------------------------------------------------------------
 
