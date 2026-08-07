@@ -2317,15 +2317,93 @@ fn stripBranchTarget(line: []const u8) []const u8 {
 /// this predicate answer "no probe" for genuinely probed code — a
 /// false failure here, and a silent pass in any check with the opposite
 /// polarity.
+///
+/// The DISPLACEMENT is checked as well as the value and the base, and it
+/// is the round-5 finding. A probe touches the page SP has just ARRIVED
+/// at; an access at a positive displacement lands inside space the frame
+/// already owns and can fault on nothing. This predicate matched the
+/// UNTERMINATED prefixes `"str\txzr, [sp"` / `"ldr\txzr, [sp"`, so
+/// `str xzr, [sp, #0x10]` — a `x: u64 = 0` local being zero-initialised
+/// — read as a probe. Its consumer is `assertEveryStepWithinStride`,
+/// which skips a DYNAMIC step entirely for a "probed" function, so the
+/// over-match switched the unbounded-step check off for any function
+/// that happens to zero a local.
 fn listingHasProbeTouch(listing: []const u8) bool {
-    if (std.mem.indexOf(u8, listing, "str\txzr, [sp") != null) return true;
-    if (std.mem.indexOf(u8, listing, "ldr\txzr, [sp") != null) return true;
-
     var line_iter = std.mem.splitScalar(u8, listing, '\n');
     while (line_iter.next()) |raw_line| {
-        if (lineIsX86ProbeTouch(std.mem.trimEnd(u8, raw_line, "\r"))) return true;
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (aarch64ProbeTouchReachesStackPointer(line, "str\txzr, [sp")) return true;
+        if (aarch64ProbeTouchReachesStackPointer(line, "ldr\txzr, [sp")) return true;
+        if (lineIsX86ProbeTouch(line)) return true;
     }
     return false;
+}
+
+/// True when `line` carries `needle` (an `xzr`-through-SP access) AND
+/// the access lands at the page SP has just arrived at.
+///
+/// The accepted spellings, and why each reaches:
+///
+///     str xzr, [sp]              ; SP+0
+///     str xzr, [sp, #0x0]        ; SP+0, spelled explicitly
+///     str xzr, [sp], #-0x10      ; POST-INDEXED — the ACCESS is at
+///                                ; SP+0; SP moves afterwards
+///
+/// And the rejected one, which the standing Zap gate measured at 373
+/// instructions across 38 functions of the audited kernel object, none
+/// of them a probe:
+///
+///     str xzr, [sp, #0x10]       ; a zero-initialised local
+///
+/// A NEGATIVE displacement is accepted: it reaches BELOW the current SP,
+/// further into the region a descending frame is walking, so it faults
+/// on a guard at least as readily as an SP+0 access.
+fn aarch64ProbeTouchReachesStackPointer(line: []const u8, needle: []const u8) bool {
+    const at = std.mem.indexOf(u8, line, needle) orelse return false;
+    const rest = line[at + needle.len ..];
+
+    // `[sp]` — no displacement. A post-indexed `[sp], #imm` also lands
+    // here, and its ACCESS is at SP+0 regardless of the writeback.
+    if (std.mem.startsWith(u8, rest, "]")) return true;
+
+    // `[sp, #<imm>]` — the displacement is the whole question.
+    if (!std.mem.startsWith(u8, rest, ", #")) return false;
+    const immediate_text = rest[3..];
+    if (std.mem.startsWith(u8, immediate_text, "-")) return true;
+    var end: usize = 0;
+    while (end < immediate_text.len and
+        (std.ascii.isHex(immediate_text[end]) or immediate_text[end] == 'x')) end += 1;
+    const displacement = std.fmt.parseInt(u64, immediate_text[0..end], 0) catch return false;
+    return displacement == 0;
+}
+
+/// True when an x86 memory operand's access lands at or below the stack
+/// pointer — the region a descending frame is reaching into, and the
+/// only place a probe can fault on a guard.
+///
+/// The caller has already established that the operand's BASE is SP; this
+/// decides the displacement:
+///
+///     (%rsp)                  ; SP+0            — reaches
+///     0x0(%rsp)               ; SP+0, explicit  — reaches
+///     -0x1000(%rsp,%rax)      ; SP-4096+rax     — reaches (the
+///                             ;                   self-hosted counted
+///                             ;                   probe loop)
+///     0x8(%rsp)               ; SP+8            — does NOT reach; a
+///                             ;                   zero-initialised local
+///
+/// The negative-displacement arm is load-bearing rather than permissive:
+/// it is the ONLY probe form the self-hosted x86_64 backend emits, and
+/// rejecting it would make every self-hosted-compiled function read as
+/// unprobed — the round-3 defect, in the opposite direction.
+fn x86MemoryOperandReachesStackPointer(field: []const u8) bool {
+    const trimmed = std.mem.trim(u8, field, " \t\r");
+    const open = std.mem.indexOfScalar(u8, trimmed, '(') orelse return false;
+    const displacement = std.mem.trim(u8, trimmed[0..open], " \t\r");
+    if (displacement.len == 0) return true;
+    if (displacement[0] == '-') return true;
+    const value = std.fmt.parseInt(u64, displacement, 0) catch return false;
+    return value == 0;
 }
 
 /// True when ONE x86 line is a probe touch.
@@ -2372,7 +2450,8 @@ fn lineIsX86ProbeTouch(line: []const u8) bool {
     {
         if (!std.mem.eql(u8, source, "$0x0") and !std.mem.eql(u8, source, "$0")) return false;
         if (!fieldIsMemoryReference(destination)) return false;
-        return isX86StackPointer(operandBaseRegisterText(destination));
+        if (!isX86StackPointer(operandBaseRegisterText(destination))) return false;
+        return x86MemoryOperandReachesStackPointer(destination);
     }
 
     // Self-hosted x86_64: `testl %esp, <mem through SP>` — a READ whose
@@ -2381,7 +2460,8 @@ fn lineIsX86ProbeTouch(line: []const u8) bool {
     if (std.mem.startsWith(u8, parts.mnemonic, "test")) {
         if (!isX86StackPointer(source)) return false;
         if (!fieldIsMemoryReference(destination)) return false;
-        return isX86StackPointer(operandBaseRegisterText(destination));
+        if (!isX86StackPointer(operandBaseRegisterText(destination))) return false;
+        return x86MemoryOperandReachesStackPointer(destination);
     }
 
     return false;
@@ -3451,6 +3531,37 @@ test "P0-14: the xor-zero probe form is recognised" {
 // therefore switches off the unbounded-step check for any function that
 // happens to zero a local — the same disarming the standing Zap gate
 // measured at 38 of 1045 functions in the audited kernel object.
+//
+// ## What the termination costs on the fixtures this file compiles
+//
+// The risk of tightening a probe recogniser is the OPPOSITE defect: a
+// genuinely probed function reading as unprobed, which turns its dynamic
+// steps into false violations on correct code. That risk was measured
+// BEFORE the rule was changed, by compiling `frame_fixture_source` on
+// every admitted target at every optimize mode and counting the probe
+// forms by DISPLACEMENT CLASS:
+//
+//   target              mode          at SP+0          at a POSITIVE offset
+//   aarch64-macos       Debug         119 str xzr,[sp]   242
+//   aarch64-macos       ReleaseSafe     5                  0
+//   aarch64-macos       ReleaseFast     4                  0
+//   aarch64-macos       ReleaseSmall    4                  0
+//   aarch64-linux-gnu   Debug         147                635
+//   aarch64-linux-gnu   Release*        4                  0
+//   x86_64-linux-gnu    Debug          63 testl NEG       387 movq POS
+//   x86_64-linux-gnu    Release*        2 movq (%rsp)      0
+//   x86-linux-gnu       Debug          92 movl (%esp)    135 movl POS
+//   x86-linux-gnu       Release*        2-3 movl (%esp)    0
+//
+// Every cell has at least one access AT the reaching offset, so no
+// target/mode combination loses its probed classification. The Debug
+// rows also show the scale of the over-match the termination removes:
+// 242 and 635 positive-offset stores that were being counted as probes.
+//
+// The x86_64 Debug row is why the negative-displacement arm is
+// load-bearing rather than lenient: the self-hosted counted probe loop
+// (`testl %esp, -0x1000(%rsp,%rax)`) is the ONLY reaching form there,
+// and a rule demanding a literal zero would have zeroed that column.
 
 test "P0-14: a probe touch must land at offset zero" {
     // The OFFSET axis, as negative controls in all three accepted
@@ -3759,9 +3870,19 @@ const subtarget_matrix = [_]SubtargetVariant{
 /// published ABI for a test's benefit; driving the CLI asks the same
 /// compiler the same question through the interface that already
 /// carries the flag.
-fn resolveZigExecutableForSubtargetCell(allocator: std.mem.Allocator) ![]u8 {
-    if (std.c.getenv("ZIG_EXE")) |raw| return allocator.dupe(u8, std.mem.span(raw));
-    if (std.c.getenv("ZAP_GATE_ZIG_EXE")) |raw| return allocator.dupe(u8, std.mem.span(raw));
+///
+/// Returns a SENTINEL-TERMINATED slice, matching what
+/// `realPathFileAlloc` allocates. That is not cosmetic: the allocation
+/// is `len + 1` bytes, so declaring `[]u8` and returning the result
+/// silently drops the sentinel from the LENGTH while keeping it in the
+/// allocation, and the caller's `free` then hands the allocator a
+/// shorter slice than it handed out. The testing allocator reports it
+/// ("Allocation size 48 bytes does not match free size 47") and fails
+/// the cell. Both `getenv` arms therefore duplicate with a sentinel too,
+/// so every return path allocates the same shape.
+fn resolveZigExecutableForSubtargetCell(allocator: std.mem.Allocator) ![:0]u8 {
+    if (std.c.getenv("ZIG_EXE")) |raw| return allocator.dupeZ(u8, std.mem.span(raw));
+    if (std.c.getenv("ZAP_GATE_ZIG_EXE")) |raw| return allocator.dupeZ(u8, std.mem.span(raw));
 
     // The installed binary this test tree builds into.
     const cwd = std.Io.Dir.cwd();
