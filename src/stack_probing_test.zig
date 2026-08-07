@@ -1926,3 +1926,198 @@ test "P0-14 decoder: a stack SWITCH through `mov sp, xN` is not a descent" {
     try std.testing.expectEqual(@as(usize, 1), impostor_steps.len);
     try std.testing.expect(impostor_steps[0].dynamic);
 }
+
+// ---------------------------------------------------------------------------
+// The `and sp, xN, #-align` over-aligned-frame shape
+// ---------------------------------------------------------------------------
+//
+// The THIRD way AArch64 installs a stack pointer, and the one a decoder
+// built around `sub` and `mov` does not see at all.
+//
+// When a frame contains an object whose alignment exceeds the ABI's
+// 16-byte stack alignment, the backend cannot reach the frame by
+// subtraction alone — the result has to be rounded down to the object's
+// alignment. So it computes a candidate in a general register and
+// installs it by MASKING:
+//
+//     sub  x9, sp, #0x1f, lsl #12      ; candidate = sp - 126976
+//     sub  x9, x9, #0xfd0              ;           - 4048
+//     and  sp, x9, #0xffffffffffff0000 ; <-- SP moves HERE, rounded down
+//
+// That is a 65536-byte descent — 16 guard pages on Darwin, 16 on Linux —
+// reached in a single SP write with NO probe touch anywhere in the
+// function. Verbatim from this tree's installed compiler at ReleaseSafe
+// with `-fno-stack-check` on `var buffer: [65536]u8 align(65536)`.
+//
+// The same masking spelling is also what a compliant prologue uses, and
+// this is why the classification cannot be "any `and` into SP is a
+// violation": with `-fstack-check` the SAME source lowers to an `and`
+// into x9 (a GENERAL register, not SP), a stride-stepping probe loop,
+// and only then a `mov sp, x9`. The masking moved off SP entirely. So
+// the rule that separates them is the same reaching-definition
+// provenance the `mov sp` classifier already applies: an `and` into SP
+// whose source is SP-derived is a DESCENT; one whose source came from
+// memory or from outside the function is a switch.
+//
+// Generalising the recogniser to "any register-source write to SP" is
+// what makes the decoder complete rather than a list of spellings
+// someone remembered: `orr sp, xN, xzr`, the register-form `add sp, xN,
+// xM`, and the epilogue's `sub sp, x29, #imm` all install SP from a
+// general register and all now route through the same classifier.
+
+test "P0-14 decoder: `and sp, xN, #-align` over-aligned frame is an unbounded step" {
+    // THE RED CONTROL for the third SP-install form. Verbatim
+    // `objdump -d --macho` output from this tree's installed fork
+    // compiler:
+    //
+    //   zig build-obj andsp.zig -OReleaseSafe \
+    //     -target aarch64-macos-none -fno-stack-check
+    //
+    // on `var buffer: [65536]u8 align(65536)`. There is no `sub sp, sp`
+    // and no `mov sp, xN` in the descent, so a decoder that knows only
+    // those two forms reports ZERO steps on a function that drops SP
+    // 65536 bytes past the guard and immediately stores there.
+    const allocator = std.testing.allocator;
+
+    const over_aligned_listing =
+        "_p014OverAligned:\n" ++
+        "       0:\tfc 6f bd a9\tstp\tx28, x27, [sp, #-0x30]!\n" ++
+        "       4:\tf4 4f 01 a9\tstp\tx20, x19, [sp, #0x10]\n" ++
+        "       8:\tfd 7b 02 a9\tstp\tx29, x30, [sp, #0x20]\n" ++
+        "       c:\tfd 83 00 91\tadd\tx29, sp, #0x20\n" ++
+        "      10:\te9 7f 40 d1\tsub\tx9, sp, #0x1f, lsl #12\n" ++
+        "      14:\t29 41 3f d1\tsub\tx9, x9, #0xfd0\n" ++
+        "      18:\t3f bd 70 92\tand\tsp, x9, #0xffffffffffff0000\n" ++
+        "      1c:\tf3 03 00 aa\tmov\tx19, x0\n" ++
+        "      4c:\tf3 03 00 39\tstrb\tw19, [sp]\n" ++
+        "      90:\tbf 83 00 d1\tsub\tsp, x29, #0x20\n" ++
+        "      94:\tfd 7b 42 a9\tldp\tx29, x30, [sp, #0x20]\n" ++
+        "      9c:\tfc 6f c3 a8\tldp\tx28, x27, [sp], #0x30\n" ++
+        "      a0:\tc0 03 5f d6\tret\n";
+
+    const steps = try collectSpSteps(allocator, over_aligned_listing);
+    defer allocator.free(steps);
+
+    // Exactly one step: the `and` at 0x18, whose source x9 traces back
+    // through two `sub`s to SP itself. The epilogue's `sub sp, x29,
+    // #0x20` at 0x90 also writes SP from a general register, but x29's
+    // reaching definition is `add x29, sp, #0x20` — an offset FROM the
+    // entry SP, restoring UP — so it must not be counted as a descent.
+    try std.testing.expectEqual(@as(usize, 1), steps.len);
+    try std.testing.expect(steps[0].dynamic);
+    try std.testing.expectEqual(@as(u64, 0x18), steps[0].address);
+
+    // And it must FAIL the stride assertion — the point of decoding it.
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        assertEveryStepWithinStride(allocator, over_aligned_listing, "p014OverAligned"),
+    );
+}
+
+test "P0-14 decoder: the probed over-aligned frame yields no violation" {
+    // THE NEGATIVE CONTROL, and the reason the rule cannot be "any
+    // `and` into SP". Same source, same compiler, same optimize mode —
+    // only `-fstack-check` instead of `-fno-stack-check`:
+    //
+    //   zig build-obj andsp.zig -OReleaseSafe \
+    //     -target aarch64-macos-none -fstack-check
+    //
+    // The masking has moved OFF SP (`and x9, x9, #...` at 0x18), a
+    // stride-stepping probe loop walks down to the target with a touch
+    // per stride, and SP is finally installed by `mov sp, x9` from a
+    // register the loop already validated.
+    //
+    // A decoder that flagged the masking spelling itself would report a
+    // violation here — on correctly probed code — which is how a
+    // security gate acquires a permanent false positive and gets turned
+    // off. Zero violations is the required answer.
+    const allocator = std.testing.allocator;
+
+    const probed_listing =
+        "_p014OverAligned:\n" ++
+        "       0:\tfc 6f bd a9\tstp\tx28, x27, [sp, #-0x30]!\n" ++
+        "       4:\tf4 4f 01 a9\tstp\tx20, x19, [sp, #0x10]\n" ++
+        "       8:\tfd 7b 02 a9\tstp\tx29, x30, [sp, #0x20]\n" ++
+        "       c:\tfd 83 00 91\tadd\tx29, sp, #0x20\n" ++
+        "      10:\te9 7f 40 d1\tsub\tx9, sp, #0x1f, lsl #12\n" ++
+        "      14:\t29 41 3f d1\tsub\tx9, x9, #0xfd0\n" ++
+        "      18:\t29 bd 70 92\tand\tx9, x9, #0xffffffffffff0000\n" ++
+        "      1c:\tff 07 40 d1\tsub\tsp, sp, #0x1, lsl #12\n" ++
+        "      20:\tff 63 29 eb\tcmp\tsp, x9\n" ++
+        "      24:\tad 00 00 54\tb.le\t0x38\n" ++
+        "      28:\tff 03 00 f9\tstr\txzr, [sp]\n" ++
+        "      2c:\tff 07 40 d1\tsub\tsp, sp, #0x1, lsl #12\n" ++
+        "      30:\tff 63 29 eb\tcmp\tsp, x9\n" ++
+        "      34:\tac ff ff 54\tb.gt\t0x28\n" ++
+        "      38:\t3f 01 00 91\tmov\tsp, x9\n" ++
+        "      3c:\tff 03 40 f9\tldr\txzr, [sp]\n" ++
+        "      40:\tf3 03 00 aa\tmov\tx19, x0\n" ++
+        "      90:\tbf 83 00 d1\tsub\tsp, x29, #0x20\n" ++
+        "      a0:\tc0 03 5f d6\tret\n";
+
+    // Every step the probe loop takes is exactly one stride, and the
+    // final `mov sp, x9` installs a value the loop already walked to —
+    // so the whole prologue passes the stride bound.
+    try assertEveryStepWithinStride(allocator, probed_listing, "p014OverAligned probed");
+}
+
+test "P0-14 decoder: every register-source SP-write spelling is classified" {
+    // The AUDIT that keeps the decoder from being a list of spellings
+    // someone happened to hit. AArch64 can install SP from a general
+    // register through more than `mov`: `orr sp, xN, xzr` is the
+    // canonical `mov` alias, `add sp, xN, xM` is the register-form
+    // addition, and `sub sp, x29, #imm` is what the over-aligned
+    // epilogue uses. Each one must reach the same provenance
+    // classifier rather than fall through undecoded.
+    const allocator = std.testing.allocator;
+
+    // Descents: every spelling installs SP from an SP-derived value.
+    const spellings = [_]struct { text: []const u8, address: u64 }{
+        .{ .text = "       8:\t3f 00 09 aa\torr\tsp, x9, xzr\n", .address = 0x8 },
+        .{ .text = "       8:\t3f 01 0a 8b\tadd\tsp, x9, x10\n", .address = 0x8 },
+        .{ .text = "       8:\t3f bd 70 92\tand\tsp, x9, #0xffffffffffff0000\n", .address = 0x8 },
+    };
+    for (spellings) |spelling| {
+        const built = try std.mem.concat(allocator, u8, &.{
+            "_spelling:\n",
+            "       0:\te9 03 00 91\tmov\tx9, sp\n",
+            "       4:\t29 01 0b cb\tsub\tx9, x9, x11\n",
+            spelling.text,
+        });
+        defer allocator.free(built);
+
+        const steps = try collectSpSteps(allocator, built);
+        defer allocator.free(steps);
+        if (steps.len != 1 or !steps[0].dynamic or steps[0].address != spelling.address) {
+            std.debug.print(
+                "\n=== P0-14 UNDECODED SP-WRITE SPELLING ===\n{s}" ++
+                    "installs SP from an SP-derived register and must classify as a\n" ++
+                    "descent; the decoder reported {d} step(s).\n",
+                .{ spelling.text, steps.len },
+            );
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // The epilogue's `sub sp, x29, #imm`: x29 is a plain offset from the
+    // ENTRY stack pointer, so this restores UP and is not a descent.
+    const epilogue_listing =
+        "_epilogue:\n" ++
+        "       0:\tfd 83 00 91\tadd\tx29, sp, #0x20\n" ++
+        "      90:\tbf 83 00 d1\tsub\tsp, x29, #0x20\n" ++
+        "      a0:\tc0 03 5f d6\tret\n";
+    const epilogue_steps = try collectSpSteps(allocator, epilogue_listing);
+    defer allocator.free(epilogue_steps);
+    try std.testing.expectEqual(@as(usize, 0), epilogue_steps.len);
+
+    // A switch through the SAME spelling stays a switch: SP installed
+    // from a value loaded out of memory is a different stack with its
+    // own guard, not a descent within this frame.
+    const switch_listing =
+        "_switch:\n" ++
+        "       0:\t44 74 40 a9\tldp\tx4, x29, [x2]\n" ++
+        "       4:\t9f 00 04 aa\torr\tsp, x4, xzr\n";
+    const switch_steps = try collectSpSteps(allocator, switch_listing);
+    defer allocator.free(switch_steps);
+    try std.testing.expectEqual(@as(usize, 0), switch_steps.len);
+}
