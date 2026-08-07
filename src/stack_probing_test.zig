@@ -3420,3 +3420,267 @@ test "P0-14: the xor-zero probe form is recognised" {
     // data, not a probe.
     try std.testing.expect(!listingHasProbeTouch("      6a:\t48 31 04 24\txorq\t%rax, (%rsp)"));
 }
+
+// ---------------------------------------------------------------------------
+// The `-mcpu` axis
+// ---------------------------------------------------------------------------
+
+test "P0-14: the admitted targets probe across the -mcpu axis, not just at default" {
+    // The round-4 admission finding, and the reason the earlier
+    // enumeration was not enough.
+    //
+    // Rounds 1 through 3 enumerated the emitted output across optimize
+    // mode, target, and backend, and every cell in this file that
+    // disassembles compiler output holds `-mcpu` at its default. That
+    // is not a neutral choice: the CPU MODEL changes instruction
+    // selection, and for the stack pointer specifically LLVM keys on
+    // `useLeaForSP`, a subtarget feature that the Atom and Bonnell
+    // models set. With it on, the frame decrement is spelled `lea`
+    // rather than `sub` — and the round-3 decoder, whose arms were
+    // enumerated from default-`-mcpu` output, produced NOTHING for it:
+    //
+    //     -O2                  subq $0x18000, %rsp
+    //     -O2 -mcpu=atom       leaq -0x18000(%rsp), %rsp
+    //
+    // So the coverage claim "the admitted targets probe" was, before
+    // this cell, a claim about one point on an axis nobody had varied.
+    //
+    // This cell varies it. For each (admitted target, CPU model) pair it
+    // compiles a 1 MiB frame with `-fstack-check`, disassembles the
+    // function, and asserts the two properties that make the policy
+    // real: a probe touch is present, and no single SP step clears the
+    // stride. Both are read through the SAME decoder the standing gate
+    // uses, so a subtarget that spells its prologue in a form the
+    // decoder cannot read fails here rather than passing in silence.
+    //
+    // The models are chosen to bracket the feature rather than to
+    // sample it: `atom` and `bonnell` have `useLeaForSP`, the baseline
+    // and modern models do not, and the pairs are compiled from the
+    // same source so any difference is the subtarget's doing.
+    //
+    // No `build_options.have_llvm` gate here, deliberately. That flag
+    // says whether THIS TEST BINARY was linked against the LLVM
+    // libraries, and this cell does not compile in-process: it drives
+    // the INSTALLED compiler out of process, whose own capabilities
+    // decide what it emits. Gating on the test binary's link would skip
+    // the cell in builds where the compiler under test is perfectly
+    // able to answer — and a security cell that skips silently in a
+    // configuration nobody notices is worse than one that is absent.
+    // If no compiler resolves, the cell skips with that stated reason
+    // instead.
+    const allocator = std.testing.allocator;
+
+    const zig_executable = try resolveZigExecutableForSubtargetCell(allocator);
+    defer allocator.free(zig_executable);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const io = std.testing.io;
+    const source_name = "p014_subtarget_frames.zig";
+    try tmp.dir.writeFile(io, .{ .sub_path = source_name, .data = subtarget_fixture_source });
+
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(tmp_path);
+    const source_path = try std.fs.path.join(allocator, &.{ tmp_path, source_name });
+    defer allocator.free(source_path);
+
+    for (subtarget_matrix) |variant| {
+        const object_name = try std.fmt.allocPrint(allocator, "p014-{s}-{s}.o", .{
+            variant.target,
+            variant.cpu,
+        });
+        defer allocator.free(object_name);
+        const object_path = try std.fs.path.join(allocator, &.{ tmp_path, object_name });
+        defer allocator.free(object_path);
+
+        const cpu_argument = try std.fmt.allocPrint(allocator, "-mcpu={s}", .{variant.cpu});
+        defer allocator.free(cpu_argument);
+        const emit_argument = try std.fmt.allocPrint(allocator, "-femit-bin={s}", .{object_path});
+        defer allocator.free(emit_argument);
+
+        const compile = std.process.run(allocator, io, .{
+            .argv = &.{
+                zig_executable,
+                "build-obj",
+                source_path,
+                "-target",
+                variant.target,
+                cpu_argument,
+                "-OReleaseFast",
+                emit_argument,
+                "-fstack-check",
+            },
+            .stdout_limit = .limited(8 * 1024 * 1024),
+            .stderr_limit = .limited(8 * 1024 * 1024),
+        }) catch return error.SkipZigTest;
+        defer allocator.free(compile.stdout);
+        defer allocator.free(compile.stderr);
+
+        const compiled = switch (compile.term) {
+            .exited => |code| code == 0,
+            else => false,
+        };
+        if (!compiled) {
+            std.debug.print(
+                "\n=== P0-14 SUBTARGET ({s} -mcpu={s}): compile failed ===\n{s}\n",
+                .{ variant.target, variant.cpu, compile.stderr },
+            );
+            return error.TestUnexpectedResult;
+        }
+
+        const disassembly_argv: []const []const u8 = if (variant.macho)
+            &.{ "objdump", "-d", "--macho", object_path }
+        else
+            &.{ "objdump", "-d", object_path };
+        const disassembly = std.process.run(allocator, io, .{
+            .argv = disassembly_argv,
+            .stdout_limit = .limited(64 * 1024 * 1024),
+            .stderr_limit = .limited(1024 * 1024),
+        }) catch return error.SkipZigTest;
+        defer allocator.free(disassembly.stdout);
+        defer allocator.free(disassembly.stderr);
+
+        const function_listing = if (variant.macho)
+            extractFunctionListing(disassembly.stdout, "p014SubtargetVeryDeep")
+        else
+            extractElfFunctionListing(disassembly.stdout, "p014SubtargetVeryDeep");
+        const listing_body = function_listing orelse {
+            std.debug.print(
+                "\n=== P0-14 SUBTARGET ({s} -mcpu={s}): no disassembly for the deep frame ===\n",
+                .{ variant.target, variant.cpu },
+            );
+            return error.TestUnexpectedResult;
+        };
+
+        if (!listingHasProbeTouch(listing_body)) {
+            std.debug.print(
+                "\n=== P0-14 SUBTARGET MISSING PROBE ({s} -mcpu={s}) ===\n" ++
+                    "a 1 MiB frame moves SP without touching any intervening page:\n{s}\n",
+                .{ variant.target, variant.cpu, listing_body },
+            );
+            return error.TestUnexpectedResult;
+        }
+
+        const label = try std.fmt.allocPrint(allocator, "{s} -mcpu={s}", .{
+            variant.target,
+            variant.cpu,
+        });
+        defer allocator.free(label);
+        try assertEveryStepWithinStride(allocator, listing_body, label);
+    }
+}
+
+/// A 1 MiB frame — 256 probe strides — plus a sink that makes its
+/// address escape, so the frame is real in every optimize mode.
+const subtarget_fixture_source =
+    \\var p014SubtargetEscape: ?*volatile anyopaque = null;
+    \\
+    \\pub noinline fn p014SubtargetSink(pointer: [*]u8, length: usize) u8 {
+    \\    @as(*volatile ?*volatile anyopaque, &p014SubtargetEscape).* = @ptrCast(pointer);
+    \\    return pointer[0] +% pointer[length - 1];
+    \\}
+    \\
+    \\pub export fn p014SubtargetVeryDeep(seed: u8) u8 {
+    \\    var buffer: [1024 * 1024]u8 = undefined;
+    \\    buffer[0] = seed;
+    \\    buffer[buffer.len - 1] = seed +% 1;
+    \\    return p014SubtargetSink(&buffer, buffer.len);
+    \\}
+;
+
+const SubtargetVariant = struct {
+    target: []const u8,
+    cpu: []const u8,
+    /// Mach-O objects need `objdump --macho` and carry the leading
+    /// underscore on symbol names; ELF needs neither. The two are not
+    /// interchangeable — asking objdump for an ELF dump of a Mach-O
+    /// object yields no functions at all, which would surface as
+    /// "no disassembly for the deep frame" rather than as the format
+    /// mismatch it is.
+    macho: bool = false,
+};
+
+/// The (admitted target, CPU model) pairs the subtarget cell compiles.
+///
+/// Chosen to BRACKET the `useLeaForSP` feature rather than to sample
+/// models at random: `atom` and `bonnell` set it (and are what produced
+/// the round-4 finding), the architecture baselines and a modern model
+/// do not. Every admitted architecture appears with at least the
+/// baseline and one specific model, so a future subtarget-keyed change
+/// on any of them has a cell that would see it.
+const subtarget_matrix = [_]SubtargetVariant{
+    // x86_64 — the `useLeaForSP` models and their controls.
+    .{ .target = "x86_64-linux-gnu", .cpu = "atom" },
+    .{ .target = "x86_64-linux-gnu", .cpu = "bonnell" },
+    .{ .target = "x86_64-linux-gnu", .cpu = "silvermont" },
+    .{ .target = "x86_64-linux-gnu", .cpu = "x86_64" },
+    .{ .target = "x86_64-linux-gnu", .cpu = "znver3" },
+    // x86 (32-bit) — the same feature, the other width.
+    .{ .target = "x86-linux-gnu", .cpu = "atom" },
+    .{ .target = "x86-linux-gnu", .cpu = "i686" },
+    // aarch64, both admitted OSes. No `useLeaForSP` analogue, which is
+    // the point of including them: the cell states that the axis was
+    // varied on every admitted architecture, not only where it bit.
+    .{ .target = "aarch64-linux-gnu", .cpu = "baseline" },
+    .{ .target = "aarch64-linux-gnu", .cpu = "cortex_a53" },
+    .{ .target = "aarch64-macos-none", .cpu = "apple_m1", .macho = true },
+};
+
+/// Resolve a compiler to drive the subtarget cell's out-of-process
+/// builds. The cell shells out rather than using the C-ABI object
+/// primitive because that primitive's wire target carries arch, OS, and
+/// ABI only — there is no CPU-model field, so `-mcpu` cannot be
+/// expressed through it. Extending the wire struct would change a
+/// published ABI for a test's benefit; driving the CLI asks the same
+/// compiler the same question through the interface that already
+/// carries the flag.
+fn resolveZigExecutableForSubtargetCell(allocator: std.mem.Allocator) ![]u8 {
+    if (std.c.getenv("ZIG_EXE")) |raw| return allocator.dupe(u8, std.mem.span(raw));
+    if (std.c.getenv("ZAP_GATE_ZIG_EXE")) |raw| return allocator.dupe(u8, std.mem.span(raw));
+
+    // The installed binary this test tree builds into.
+    const cwd = std.Io.Dir.cwd();
+    const candidate = cwd.realPathFileAlloc(std.testing.io, "zig-out/bin/zig", allocator) catch {
+        const source_dir = std.fs.path.dirname(@src().file) orelse return error.SkipZigTest;
+        const joined = try std.fs.path.join(allocator, &.{ source_dir, "..", "zig-out", "bin", "zig" });
+        defer allocator.free(joined);
+        return cwd.realPathFileAlloc(std.testing.io, joined, allocator) catch error.SkipZigTest;
+    };
+    return candidate;
+}
+
+/// Extract one function's listing from an ELF `objdump -d` dump.
+///
+/// Separate from `extractFunctionListing` because that helper handles
+/// the Mach-O (`_name:`) and ELF (`<name>:`) label spellings the C-ABI
+/// fixture path produces, while the CLI path emits symbols carrying a
+/// MODULE PREFIX (`p014_subtarget_frames.p014SubtargetVeryDeep`) in
+/// most optimize modes and none in others. Matching on the trailing
+/// component resolves both.
+fn extractElfFunctionListing(listing: []const u8, symbol: []const u8) ?[]const u8 {
+    var start: ?usize = null;
+    var offset: usize = 0;
+    var line_iter = std.mem.splitScalar(u8, listing, '\n');
+    while (line_iter.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        const line_start = offset;
+        offset += raw_line.len + 1;
+
+        const open = std.mem.indexOfScalar(u8, line, '<') orelse continue;
+        const close = std.mem.lastIndexOfScalar(u8, line, '>') orelse continue;
+        if (close <= open) continue;
+        if (!std.mem.endsWith(u8, line, ">:")) continue;
+
+        const qualified = line[open + 1 .. close];
+        const name = if (std.mem.lastIndexOfScalar(u8, qualified, '.')) |dot|
+            qualified[dot + 1 ..]
+        else
+            qualified;
+
+        if (start) |begin| return listing[begin..line_start];
+        if (std.mem.eql(u8, name, symbol)) start = line_start;
+    }
+    if (start) |begin| return listing[begin..];
+    return null;
+}
