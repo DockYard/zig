@@ -1117,6 +1117,23 @@ fn isPlainStackPointerCopy(mnemonic: []const u8, operands: []const u8) bool {
 /// Fail-closed: any chain the walk cannot resolve to a non-SP origin
 /// answers `.descent`. See the block comment above for why the polarity
 /// is that way round.
+///
+/// SCOPE: the walk follows the LINEAR instruction stream, taking the
+/// nearest textually preceding definition. That is exact only while no
+/// control-flow join sits between a definition and the install —
+/// otherwise another path could reach the install carrying a different
+/// value.
+///
+/// Justified by measurement rather than assumption: across all 54
+/// `mov sp` installs in Zap's shipped concurrency-kernel object, ZERO
+/// have a branch target between the definition and the use. Both shapes
+/// the backend emits — the dynamic-frame prologue and the context
+/// switch — are contiguous sequences.
+///
+/// The failure direction if that stops holding is the safe one: a join
+/// introduces definitions the walk does not see, an unseen definition
+/// leaves the chain unresolved, and an unresolved chain answers
+/// `.descent` — a loud failure, not a silent pass.
 fn classifyStackPointerInstall(
     instruction_lines: []const []const u8,
     install_index: usize,
