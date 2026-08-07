@@ -3033,3 +3033,241 @@ test "P0-14: the x86 probe recogniser accepts every form the backend emits" {
     try std.testing.expect(!listingHasProbeTouch("      4c:\tf3 03 00 39\tstrb\tw19, [sp]"));
     try std.testing.expect(!listingHasProbeTouch("      28:\t3f 01 00 f9\tstr\txzr, [x9]"));
 }
+
+// ---------------------------------------------------------------------------
+// Round 4: the SP writes the mnemonic list did not name
+// ---------------------------------------------------------------------------
+//
+// The round-3 enumeration varied optimize mode, target, and backend but
+// held `-mcpu` at its default. LLVM's `useLeaForSP` subtargets — Atom
+// and Bonnell — lower the SAME frame decrement to a different
+// instruction, and the decoder, built from a list of mnemonics that had
+// never seen it, read that instruction as nothing at all:
+//
+//     zig cc -target x86_64-linux-gnu -O2 deep.c
+//       subq $0x18000, %rsp                 <-- decoded
+//
+//     zig cc -target x86_64-linux-gnu -O2 -march=atom deep.c
+//       leaq -0x18000(%rsp), %rsp           <-- silence
+//
+// 98304 bytes is 24 guard pages cleared in one unprobed instruction.
+// Nothing about the program changed — only the subtarget, which a
+// downstream consumer sets with a flag.
+//
+// Four distinct escapes, each pinned to output compiled and
+// disassembled in this tree. All four appear in ONE object built
+// `-O2 -march=atom -fstack-clash-protection` from a fixed 96 KiB frame
+// plus a VLA.
+
+test "P0-14 decoder: `lea` into SP is a first-class SP step" {
+    // `leaq -<disp>(%rsp), %rsp` is the Atom/Bonnell spelling of
+    // `subq $<disp>, %rsp` — same frame, same descent, same guard pages
+    // crossed — and before this cell `collectSpSteps` produced nothing
+    // for it.
+    const allocator = std.testing.allocator;
+
+    const descent_listing =
+        "0000000000000000 <lea_descent>:\n" ++
+        "       5:\t48 8d a4 24 00 80 fe ff\tleaq\t-0x18000(%rsp), %rsp\n" ++
+        "       d:\tc3\tretq\n";
+    const descent = try collectSpSteps(allocator, descent_listing);
+    defer allocator.free(descent);
+    try std.testing.expectEqual(@as(usize, 1), descent.len);
+    try std.testing.expect(!descent[0].dynamic);
+    try std.testing.expectEqual(@as(u64, 0x18000), descent[0].bytes);
+    try std.testing.expectEqual(@as(u64, 0x5), descent[0].address);
+
+    // The probe LOOP body in the same object descends one stride per
+    // iteration in the same spelling.
+    const loop_listing =
+        "0000000000000000 <lea_loop>:\n" ++
+        "       e:\t48 8d a4 24 00 f0 ff ff\tleaq\t-0x1000(%rsp), %rsp\n" ++
+        "      16:\t48 c7 04 24 00 00 00 00\tmovq\t$0x0, (%rsp)\n";
+    const loop = try collectSpSteps(allocator, loop_listing);
+    defer allocator.free(loop);
+    try std.testing.expectEqual(@as(usize, 1), loop.len);
+    try std.testing.expectEqual(@as(u64, 0x1000), loop[0].bytes);
+
+    // An INDEX register makes the distance a runtime value.
+    const indexed_listing =
+        "0000000000000000 <lea_indexed>:\n" ++
+        "      14:\t48 8d 24 04\tleaq\t(%rsp,%rax), %rsp\n";
+    const indexed = try collectSpSteps(allocator, indexed_listing);
+    defer allocator.free(indexed);
+    try std.testing.expectEqual(@as(usize, 1), indexed.len);
+    try std.testing.expect(indexed[0].dynamic);
+
+    // NEGATIVE CONTROLS.
+    //
+    // A POSITIVE displacement is the epilogue — what the Atom build
+    // emits where the default build emits `addq $0x18000, %rsp`. It
+    // moves SP UP, through pages already walked on the way down, and
+    // decoding it as a step would report a violation on every correctly
+    // probed Atom function.
+    const epilogue_listing =
+        "0000000000000000 <lea_epilogue>:\n" ++
+        "      3f:\t48 8d a4 24 00 80 01 00\tleaq\t0x18000(%rsp), %rsp\n";
+    const epilogue = try collectSpSteps(allocator, epilogue_listing);
+    defer allocator.free(epilogue);
+    try std.testing.expectEqual(@as(usize, 0), epilogue.len);
+
+    // A `lea` into a GENERAL register does not move SP at all.
+    const into_register_listing =
+        "0000000000000000 <lea_into_register>:\n" ++
+        "       0:\t4c 8d 9c 24 00 80 fe ff\tleaq\t-0x18000(%rsp), %r11\n";
+    const into_register = try collectSpSteps(allocator, into_register_listing);
+    defer allocator.free(into_register);
+    try std.testing.expectEqual(@as(usize, 0), into_register.len);
+
+    // The frame-pointer establish, which the Atom build spells with
+    // `lea` in place of `movq %rsp, %rbp`.
+    const frame_pointer_listing =
+        "0000000000000000 <lea_frame_pointer>:\n" ++
+        "       1:\t48 8d 2c 24\tleaq\t(%rsp), %rbp\n";
+    const frame_pointer = try collectSpSteps(allocator, frame_pointer_listing);
+    defer allocator.free(frame_pointer);
+    try std.testing.expectEqual(@as(usize, 0), frame_pointer.len);
+}
+
+test "P0-14 decoder: an SP-based memory operand is an SP derivation" {
+    // Split the Atom descent across two instructions and the classifier
+    // loses it entirely:
+    //
+    //     leaq -0x18000(%rsp), %r11    ; r11 = rsp - 98304
+    //     movq %r11, %rsp              ; SP descends 98304 bytes
+    //
+    // `instructionReadsStackPointer` skipped EVERY memory-reference
+    // field, on the reasoning that `movq 0x8(%rsp), %rax` loads what is
+    // STORED there rather than the address. True for a load. False for
+    // `lea`, whose entire purpose is to compute the ADDRESS — and the
+    // address of `-0x18000(%rsp)` is SP arithmetic.
+    //
+    // With the edge dropped the walk reached `%r11`'s definition, found
+    // no SP source, and answered `stack_switch`: a 24-guard-page
+    // unprobed descent classified as a jump to an unrelated stack.
+    const allocator = std.testing.allocator;
+
+    const listing =
+        "0000000000000000 <lea_via_register>:\n" ++
+        "       0:\t4c 8d 9c 24 00 80 fe ff\tleaq\t-0x18000(%rsp), %r11\n" ++
+        "       8:\t4c 89 dc\tmovq\t%r11, %rsp\n" ++
+        "       b:\tc3\tretq\n";
+    const steps = try collectSpSteps(allocator, listing);
+    defer allocator.free(steps);
+    try std.testing.expectEqual(@as(usize, 1), steps.len);
+    try std.testing.expect(steps[0].dynamic);
+
+    // The unit-level edge, stated directly.
+    try std.testing.expect(instructionReadsStackPointer("leaq", "-0x18000(%rsp), %r11"));
+    try std.testing.expect(instructionReadsStackPointer("leaq", "(%rsp,%rax,4), %r11"));
+    try std.testing.expect(instructionReadsStackPointer("leal", "-0x1000(%esp), %ecx"));
+
+    // NEGATIVE CONTROLS — the skip that must SURVIVE. A genuine
+    // dereferencing load through SP yields the STORED value, not SP.
+    // The fiber context switch is exactly this shape.
+    try std.testing.expect(!instructionReadsStackPointer("movq", "0x8(%rsp), %rax"));
+    try std.testing.expect(!instructionReadsStackPointer("movl", "0x8(%esp), %eax"));
+    try std.testing.expect(!instructionReadsStackPointer("leaq", "-0x18000(%rbp), %r11"));
+    try std.testing.expect(!instructionReadsStackPointer("leaq", "(%rax,%rcx,4), %r11"));
+
+    // And a real switch is still a switch: SP installed from a value
+    // LOADED out of memory.
+    const switch_listing =
+        "0000000000000000 <context_switch>:\n" ++
+        "       0:\t4c 8b 1e\tmovq\t(%rsi), %r11\n" ++
+        "       3:\t4c 89 dc\tmovq\t%r11, %rsp\n" ++
+        "       6:\tc3\tretq\n";
+    const switch_steps = try collectSpSteps(allocator, switch_listing);
+    defer allocator.free(switch_steps);
+    try std.testing.expectEqual(@as(usize, 0), switch_steps.len);
+}
+
+test "P0-14 decoder: `add` with a negative immediate is a descent" {
+    // A descent spelled as an addition. `addq $-0x18000, %rsp` is
+    // `rsp -= 98304`, and the decoder — which treated ALL of `add` as
+    // the epilogue — produced nothing for it.
+    //
+    // Assembled and disassembled in this tree; objdump renders the
+    // immediate signed with the unsigned encoding in the annotation:
+    //
+    //       c: 48 81 c4 00 80 fe ff  addq $-0x18000, %rsp  # imm = 0xFFFE8000
+    const allocator = std.testing.allocator;
+
+    const descent_listing =
+        "0000000000000000 <add_negative>:\n" ++
+        "       c:\t48 81 c4 00 80 fe ff\taddq\t$-0x18000, %rsp         # imm = 0xFFFE8000\n";
+    const descent = try collectSpSteps(allocator, descent_listing);
+    defer allocator.free(descent);
+    try std.testing.expectEqual(@as(usize, 1), descent.len);
+    try std.testing.expect(!descent[0].dynamic);
+    try std.testing.expectEqual(@as(u64, 0x18000), descent[0].bytes);
+
+    const thirty_two_listing =
+        "0000000000000000 <add_negative_32>:\n" ++
+        "      2a:\t81 c4 00 f0 ff ff\taddl\t$-0x1000, %esp\n";
+    const thirty_two = try collectSpSteps(allocator, thirty_two_listing);
+    defer allocator.free(thirty_two);
+    try std.testing.expectEqual(@as(usize, 1), thirty_two.len);
+    try std.testing.expectEqual(@as(u64, 0x1000), thirty_two[0].bytes);
+
+    // NEGATIVE CONTROLS. A POSITIVE `add` immediate is the epilogue.
+    const epilogue_listing =
+        "0000000000000000 <add_epilogue>:\n" ++
+        "      27:\t48 81 c4 00 80 01 00\taddq\t$0x18000, %rsp          # imm = 0x18000\n";
+    const epilogue = try collectSpSteps(allocator, epilogue_listing);
+    defer allocator.free(epilogue);
+    try std.testing.expectEqual(@as(usize, 0), epilogue.len);
+
+    // `subq $-imm, %rsp` is an ASCENT — `rsp -= -98304` moves SP UP —
+    // and must NOT reach the descent path. This is why the two arms
+    // cannot share code: the sign means opposite things.
+    const sub_negative_listing =
+        "0000000000000000 <sub_negative>:\n" ++
+        "      14:\t48 81 ec 00 80 fe ff\tsubq\t$-0x18000, %rsp\n";
+    const sub_negative = try collectSpSteps(allocator, sub_negative_listing);
+    defer allocator.free(sub_negative);
+    try std.testing.expectEqual(@as(usize, 0), sub_negative.len);
+}
+
+test "P0-14: the xor-zero probe form is recognised" {
+    // LLVM emits TWO probe spellings under `-fstack-clash-protection`,
+    // one per loop shape, and this tree's probed object contains both:
+    //
+    //     movq $0x0, (%rsp)      ; the FIXED-frame probe loop
+    //     xorq $0x0, (%rsp)      ; the DYNAMIC (alloca/VLA) probe loop
+    //
+    // Confirmed at `-march=atom` AND `-march=skylake`, so it is the
+    // dynamic-alloca lowering rather than a subtarget quirk. The
+    // recogniser accepted the store and rejected the xor, which made
+    // every function containing a VLA read as UNPROBED — and an
+    // unprobed function's dynamic step is a reported violation, so the
+    // failure was noisy in the direction that gets a gate disabled.
+    //
+    // A zero xor through SP is a probe by the same argument the zero
+    // store is: it moves no information (x ^ 0 == x) and its only
+    // effect is to touch the page.
+    try std.testing.expect(listingHasProbeTouch(
+        "      6a:\t48 83 34 24 00\txorq\t$0x0, (%rsp)",
+    ));
+    try std.testing.expect(listingHasProbeTouch(
+        "      82:\t83 34 24 00\txorl\t$0x0, (%esp)",
+    ));
+
+    // NEGATIVE CONTROLS. A NON-ZERO xor immediate through SP flips real
+    // bits: a data write, not a page walk.
+    try std.testing.expect(!listingHasProbeTouch(
+        "      6a:\t48 83 34 24 01\txorq\t$0x1, (%rsp)",
+    ));
+    try std.testing.expect(!listingHasProbeTouch(
+        "      6a:\t48 81 34 24 00 10 00 00\txorq\t$0x1000, (%rsp)",
+    ));
+    // A zero xor through a GENERAL register proves nothing about where
+    // the stack pointer is.
+    try std.testing.expect(!listingHasProbeTouch("      6a:\t48 83 30 00\txorq\t$0x0, (%rax)"));
+    try std.testing.expect(!listingHasProbeTouch(
+        "      6a:\t48 83 75 f8 00\txorq\t$0x0, -0x8(%rbp)",
+    ));
+    // A register-source xor through SP is a read-modify-write of real
+    // data, not a probe.
+    try std.testing.expect(!listingHasProbeTouch("      6a:\t48 31 04 24\txorq\t%rax, (%rsp)"));
+}
