@@ -4897,6 +4897,39 @@ pub export fn zir_builder_get_inst_count(
     return body.getInstCount();
 }
 
+/// Return the tag of one emitted instruction without mutating builder state.
+/// Returns `0xFFFFFFFF` for a null handle or an out-of-range instruction index.
+/// A non-null handle must be live, correctly aligned, and returned by
+/// `zir_builder_create`.
+pub export fn zir_builder_get_inst_tag(
+    handle: ?*ZirBuilderHandle,
+    instruction_index: u32,
+) callconv(.c) u32 {
+    const b = getBuilder(handle) orelse return 0xFFFFFFFF;
+    const index: usize = instruction_index;
+    if (index >= b.tags.items.len or index >= b.data.items.len) return 0xFFFFFFFF;
+    return b.tags.items[index];
+}
+
+/// Read the `u64` payload of one `.int` instruction without mutating builder state.
+/// Returns 0 and writes `out_value` for `.int`, 1 for another valid tag, and -1
+/// for a null handle or an out-of-range instruction index. Failure leaves
+/// `out_value` unchanged. A non-null handle must be live, correctly aligned, and
+/// returned by `zir_builder_create`; `out_value` must be writable and correctly
+/// aligned for `u64`.
+pub export fn zir_builder_get_inst_int(
+    handle: ?*ZirBuilderHandle,
+    instruction_index: u32,
+    out_value: *u64,
+) callconv(.c) i32 {
+    const b = getBuilder(handle) orelse return -1;
+    const index: usize = instruction_index;
+    if (index >= b.tags.items.len or index >= b.data.items.len) return -1;
+    if (b.tags.items[index] != @intFromEnum(Zir.Inst.Tag.int)) return 1;
+    out_value.* = b.data.items[index].int;
+    return 0;
+}
+
 /// Begin capturing would-be-body instruction indices. Disables body tracking
 /// and directs top-level instruction indices into an internal capture buffer.
 /// Supports nesting: each begin_capture pushes a new capture level.
@@ -9017,4 +9050,211 @@ test "P0-08 C-ABI surface: reparsed-source boundary export is absent" {
     // entry for trusted, driver-validated on-disk sources remains.
     try std.testing.expect(!@hasDecl(@This(), "zir_compilation_add_struct_source"));
     try std.testing.expect(@hasDecl(@This(), "zir_compilation_add_struct"));
+}
+
+test "P0-07 task 474 read-only ZIR inspection preserves builder and capture state" {
+    const builder = zir_builder_create() orelse return error.Unexpected;
+    defer zir_builder_destroy(builder);
+
+    try std.testing.expectEqual(
+        @as(i32, 0),
+        zir_builder_begin_func(builder, "inspect".ptr, "inspect".len, @intFromEnum(Zir.Inst.Ref.void_type)),
+    );
+
+    const body_count_before_capture = zir_builder_get_body_inst_count(builder);
+    zir_builder_begin_capture(builder);
+    const expected_integer: i64 = 0x1234_5678_9abc_def;
+    const integer_ref = zir_builder_emit_int(builder, expected_integer);
+    const float_ref = zir_builder_emit_float(builder, 1.25);
+    try std.testing.expect(integer_ref != 0xFFFFFFFF);
+    try std.testing.expect(float_ref != 0xFFFFFFFF);
+
+    const integer_inst = zir_builder_ref_to_inst_index(builder, integer_ref);
+    const float_inst = zir_builder_ref_to_inst_index(builder, float_ref);
+    try std.testing.expect(integer_inst != 0xFFFFFFFF);
+    try std.testing.expect(float_inst != 0xFFFFFFFF);
+
+    const instruction_count_before = zir_builder_get_inst_count(builder);
+    const captured_count_before = zir_builder_get_body_inst_count(builder);
+    try std.testing.expectEqual(@as(u32, 2), captured_count_before);
+
+    try std.testing.expectEqual(
+        @as(u32, @intFromEnum(Zir.Inst.Tag.int)),
+        zir_builder_get_inst_tag(builder, integer_inst),
+    );
+    try std.testing.expectEqual(
+        @as(u32, @intFromEnum(Zir.Inst.Tag.float)),
+        zir_builder_get_inst_tag(builder, float_inst),
+    );
+
+    var integer_payload: u64 = 0;
+    try std.testing.expectEqual(
+        @as(i32, 0),
+        zir_builder_get_inst_int(builder, integer_inst, &integer_payload),
+    );
+    try std.testing.expectEqual(@as(u64, @intCast(expected_integer)), integer_payload);
+
+    const untouched_payload: u64 = 0xa5a5_5a5a_a5a5_5a5a;
+    integer_payload = untouched_payload;
+    try std.testing.expectEqual(
+        @as(i32, 1),
+        zir_builder_get_inst_int(builder, float_inst, &integer_payload),
+    );
+    try std.testing.expectEqual(untouched_payload, integer_payload);
+
+    try std.testing.expectEqual(instruction_count_before, zir_builder_get_inst_count(builder));
+    try std.testing.expectEqual(captured_count_before, zir_builder_get_body_inst_count(builder));
+
+    var captured_len: u32 = 0;
+    const captured = zir_builder_end_capture(builder, &captured_len);
+    try std.testing.expectEqual(@as(u32, 2), captured_len);
+    try std.testing.expectEqual(integer_inst, captured[0]);
+    try std.testing.expectEqual(float_inst, captured[1]);
+
+    try std.testing.expectEqual(body_count_before_capture, zir_builder_get_body_inst_count(builder));
+    const body_ref = zir_builder_emit_int(builder, 9);
+    try std.testing.expect(body_ref != 0xFFFFFFFF);
+    try std.testing.expectEqual(body_count_before_capture + 1, zir_builder_get_body_inst_count(builder));
+}
+
+test "P0-07 task 474 read-only ZIR inspection rejects invalid access transactionally" {
+    const invalid_tag = std.math.maxInt(u32);
+    var integer_payload: u64 = 0xfeed_face_cafe_beef;
+
+    try std.testing.expectEqual(invalid_tag, zir_builder_get_inst_tag(null, 0));
+    try std.testing.expectEqual(
+        @as(i32, -1),
+        zir_builder_get_inst_int(null, 0, &integer_payload),
+    );
+    try std.testing.expectEqual(@as(u64, 0xfeed_face_cafe_beef), integer_payload);
+
+    const builder = zir_builder_create() orelse return error.Unexpected;
+    defer zir_builder_destroy(builder);
+    try std.testing.expectEqual(
+        @as(i32, 0),
+        zir_builder_begin_func(builder, "invalid".ptr, "invalid".len, @intFromEnum(Zir.Inst.Ref.void_type)),
+    );
+    const integer_ref = zir_builder_emit_int(builder, 41);
+    try std.testing.expect(integer_ref != 0xFFFFFFFF);
+
+    const out_of_bounds_inst = zir_builder_get_inst_count(builder);
+    const instruction_count_before = zir_builder_get_inst_count(builder);
+    const body_count_before = zir_builder_get_body_inst_count(builder);
+    integer_payload = 0x0123_4567_89ab_cdef;
+
+    try std.testing.expectEqual(
+        invalid_tag,
+        zir_builder_get_inst_tag(builder, out_of_bounds_inst),
+    );
+    try std.testing.expectEqual(
+        @as(i32, -1),
+        zir_builder_get_inst_int(builder, out_of_bounds_inst, &integer_payload),
+    );
+    try std.testing.expectEqual(@as(u64, 0x0123_4567_89ab_cdef), integer_payload);
+    try std.testing.expectEqual(instruction_count_before, zir_builder_get_inst_count(builder));
+    try std.testing.expectEqual(body_count_before, zir_builder_get_body_inst_count(builder));
+}
+
+test "P0-07 task 474 builder initialization cleans up every allocation failure" {
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        struct {
+            fn initAndDeinit(allocator: std.mem.Allocator) !void {
+                var builder = try zir_builder.Builder.init(allocator);
+                builder.deinit();
+            }
+        }.initAndDeinit,
+        .{},
+    );
+}
+
+test "P0-07 task 474 instruction append preserves paired state across every allocation failure" {
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        struct {
+            fn appendAndDeinit(allocator: std.mem.Allocator) !void {
+                var builder = try zir_builder.Builder.init(allocator);
+                defer builder.deinit();
+
+                const full_capacity = @max(builder.tags.capacity, builder.data.capacity) + 8;
+                try builder.tags.ensureTotalCapacityPrecise(allocator, full_capacity);
+                try builder.data.ensureTotalCapacityPrecise(allocator, full_capacity);
+                while (builder.tags.items.len < full_capacity) {
+                    _ = try builder.addInst(.float, .{ .float = 0.0 });
+                }
+
+                const tag_count_before = builder.tags.items.len;
+                const data_count_before = builder.data.items.len;
+                const expected_payload: u64 = 0x0123_4567_89ab_cdef;
+                const instruction_index = builder.addInst(.int, .{ .int = expected_payload }) catch |err| {
+                    try std.testing.expectEqual(tag_count_before, builder.tags.items.len);
+                    try std.testing.expectEqual(data_count_before, builder.data.items.len);
+                    return err;
+                };
+
+                try std.testing.expectEqual(@as(u32, @intCast(tag_count_before)), instruction_index);
+                try std.testing.expectEqual(tag_count_before + 1, builder.tags.items.len);
+                try std.testing.expectEqual(data_count_before + 1, builder.data.items.len);
+                const instruction_position: usize = instruction_index;
+                try std.testing.expectEqual(
+                    @as(u8, @intFromEnum(Zir.Inst.Tag.int)),
+                    builder.tags.items[instruction_position],
+                );
+                try std.testing.expectEqual(
+                    expected_payload,
+                    builder.data.items[instruction_position].int,
+                );
+            }
+        }.appendAndDeinit,
+        .{},
+    );
+}
+
+test "P0-07 task 474 instruction append remains transactional across OOM and retry" {
+    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const allocator = failing_allocator.allocator();
+    var builder = try zir_builder.Builder.init(allocator);
+    defer builder.deinit();
+
+    const full_capacity = @max(builder.tags.capacity, builder.data.capacity) + 8;
+    try builder.tags.ensureTotalCapacityPrecise(allocator, full_capacity);
+    try builder.data.ensureTotalCapacityPrecise(allocator, full_capacity);
+    try std.testing.expectEqual(full_capacity, builder.tags.capacity);
+    try std.testing.expectEqual(full_capacity, builder.data.capacity);
+
+    while (builder.tags.items.len < full_capacity) {
+        _ = try builder.addInst(.float, .{ .float = 0.0 });
+    }
+    try std.testing.expectEqual(full_capacity, builder.data.items.len);
+
+    const failed_instruction_index: u32 = @intCast(full_capacity);
+    failing_allocator.resize_fail_index = failing_allocator.resize_index;
+    failing_allocator.fail_index = failing_allocator.alloc_index + 1;
+    try std.testing.expectError(
+        error.OutOfMemory,
+        builder.addInst(.float, .{ .float = 1.25 }),
+    );
+    try std.testing.expect(failing_allocator.has_induced_failure);
+    try std.testing.expectEqual(full_capacity, builder.tags.items.len);
+    try std.testing.expectEqual(full_capacity, builder.data.items.len);
+
+    failing_allocator.resize_fail_index = std.math.maxInt(usize);
+    failing_allocator.fail_index = std.math.maxInt(usize);
+    const expected_payload: u64 = 0x0123_4567_89ab_cdef;
+    const retry_instruction_index = try builder.addInst(.int, .{ .int = expected_payload });
+    try std.testing.expectEqual(failed_instruction_index, retry_instruction_index);
+    try std.testing.expectEqual(full_capacity + 1, builder.tags.items.len);
+    try std.testing.expectEqual(full_capacity + 1, builder.data.items.len);
+
+    const handle: *ZirBuilderHandle = @ptrCast(&builder);
+    try std.testing.expectEqual(
+        @as(u32, @intFromEnum(Zir.Inst.Tag.int)),
+        zir_builder_get_inst_tag(handle, retry_instruction_index),
+    );
+    var observed_payload: u64 = 0;
+    try std.testing.expectEqual(
+        @as(i32, 0),
+        zir_builder_get_inst_int(handle, retry_instruction_index, &observed_payload),
+    );
+    try std.testing.expectEqual(expected_payload, observed_payload);
 }

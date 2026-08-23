@@ -291,6 +291,7 @@ pub const Builder = struct {
             .decl_indices = .empty,
             .active_body = null,
         };
+        errdefer self.deinit();
 
         // Reserve extra[0..1] for compile_errors and imports
         try self.extra.append(gpa, 0); // compile_errors
@@ -301,8 +302,7 @@ pub const Builder = struct {
 
         // Emit placeholder instruction 0: extended(struct_decl)
         // Will be fixed up in finalize()
-        try self.tags.append(gpa, @intFromEnum(Zir.Inst.Tag.extended));
-        try self.data.append(gpa, encodeExtended(0, 0, 0));
+        _ = try self.addInst(.extended, encodeExtended(0, 0, 0));
 
         return self;
     }
@@ -665,9 +665,13 @@ pub const Builder = struct {
 
     /// Append a single instruction, return its index.
     pub fn addInst(self: *Builder, tag: Zir.Inst.Tag, inst_data: Zir.Inst.Data) !u32 {
+        std.debug.assert(self.tags.items.len == self.data.items.len);
         const index: u32 = @intCast(self.tags.items.len);
-        try self.tags.append(self.gpa, @intFromEnum(tag));
-        try self.data.append(self.gpa, inst_data);
+        const required_capacity = self.tags.items.len + 1;
+        try self.tags.ensureTotalCapacity(self.gpa, required_capacity);
+        try self.data.ensureTotalCapacity(self.gpa, required_capacity);
+        self.tags.appendAssumeCapacity(@intFromEnum(tag));
+        self.data.appendAssumeCapacity(inst_data);
         return index;
     }
 
@@ -4822,10 +4826,10 @@ pub const FuncBody = struct {
             .column = 0,
         } });
 
-        const switch_idx: u32 = @intCast(b.tags.items.len);
+        const switch_idx = try b.addInst(.switch_block, .{
+            .pl_node = .{ .src_node = .zero, .payload_index = 0 },
+        });
         std.debug.assert(switch_idx == future_switch_idx);
-        try b.tags.append(b.gpa, @intFromEnum(Zir.Inst.Tag.switch_block));
-        try b.data.append(b.gpa, .{ .pl_node = .{ .src_node = .zero, .payload_index = 0 } });
         if (self.body_tracking) {
             try self.body_inst_indices.append(b.gpa, switch_idx);
         } else if (self.non_body_capture) |capture| {
@@ -4935,10 +4939,7 @@ pub const FuncBody = struct {
     /// recorded only in the SwitchBlock's `payload_capture_placeholder`
     /// trailing slot, and Sema maps the captured payload value onto it.
     pub fn emitValuePlaceholder(self: *FuncBody) !Zir.Inst.Index {
-        const b = self.builder;
-        const idx: u32 = @intCast(b.tags.items.len);
-        try b.tags.append(b.gpa, @intFromEnum(Zir.Inst.Tag.extended));
-        try b.data.append(b.gpa, .{ .extended = .{
+        const idx = try self.builder.addInst(.extended, .{ .extended = .{
             .opcode = .value_placeholder,
             .small = undefined,
             .operand = undefined,
