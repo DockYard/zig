@@ -333,7 +333,7 @@ pub fn setOwner(file: File, io: Io, owner: ?Uid, group: ?Gid) SetOwnerError!void
 ///
 /// On POSIX systems this corresponds to "mode" and on Windows this corresponds to "attributes".
 pub const Permissions = std.Options.FilePermissions orelse if (is_windows) enum(std.os.windows.DWORD) {
-    default_file = 0,
+    default_file = 0x80,
     _,
 
     pub const default_dir: @This() = .default_file;
@@ -346,17 +346,23 @@ pub const Permissions = std.Options.FilePermissions orelse if (is_windows) enum(
         return @bitCast(@intFromEnum(self));
     }
 
+    /// Returns permissions that preserve the exact Windows file attributes.
+    pub fn fromAttributes(attributes: windows.FILE.ATTRIBUTE) @This() {
+        return @enumFromInt(@as(windows.DWORD, @bitCast(attributes)));
+    }
+
     pub fn readOnly(self: @This()) bool {
-        const attributes = toAttributes(self);
-        return attributes & windows.FILE_ATTRIBUTE_READONLY != 0;
+        return toAttributes(self).READONLY;
     }
 
     pub fn setReadOnly(self: @This(), read_only: bool) @This() {
-        const attributes = toAttributes(self);
-        return @enumFromInt(if (read_only)
-            attributes | windows.FILE_ATTRIBUTE_READONLY
-        else
-            attributes & ~@as(windows.DWORD, windows.FILE_ATTRIBUTE_READONLY));
+        var attributes = toAttributes(self);
+        attributes.READONLY = read_only;
+        attributes.NORMAL = false;
+        if (@as(windows.DWORD, @bitCast(attributes)) == 0) {
+            attributes.NORMAL = true;
+        }
+        return fromAttributes(attributes);
     }
 } else if (std.posix.mode_t != u0) enum(std.posix.mode_t) {
     /// This is the default mode given to POSIX operating systems for creating
