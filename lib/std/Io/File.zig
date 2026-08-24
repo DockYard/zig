@@ -937,6 +937,353 @@ test "Windows file attributes separate generic copy application from freshness i
     }
 }
 
+test "Windows attribute authorities remain operation-specific" {
+    if (is_windows) {
+        comptime {
+            @setEvalBranchQuota(10_000);
+
+            const windows = std.os.windows;
+            const Attribute = windows.FILE.ATTRIBUTE;
+            const normal: Attribute = .{ .NORMAL = true };
+            const normal_bits = @as(windows.DWORD, @bitCast(normal));
+
+            const valid_create_bits = @as(windows.DWORD, @bitCast(
+                Attribute.VALID_CREATE_FLAGS,
+            ));
+            if (valid_create_bits != 0x0000_51a7) {
+                @compileError("Windows file creation input mask is incorrect");
+            }
+
+            const valid_set_bits = @as(windows.DWORD, @bitCast(
+                Attribute.VALID_SET_FLAGS,
+            ));
+            if (valid_set_bits != 0x001a_31a7) {
+                @compileError("Windows user-mode attribute mutation input mask is incorrect");
+            }
+
+            const basic_information_mutable_bits = @as(windows.DWORD, @bitCast(
+                Attribute.BASIC_INFORMATION_MUTABLE_FLAGS,
+            ));
+            if (basic_information_mutable_bits != 0x0000_3127) {
+                @compileError("Windows basic-information mutable state mask is incorrect");
+            }
+            if (basic_information_mutable_bits & normal_bits != 0) {
+                @compileError("NORMAL is a Basic-information command sentinel, not mutable state");
+            }
+            if (basic_information_mutable_bits & ~valid_set_bits != 0) {
+                @compileError("Basic-information mutable state must be legal mutation input");
+            }
+
+            const generic_copy_set_bits = @as(windows.DWORD, @bitCast(
+                Attribute.GENERIC_COPY_SET_FLAGS,
+            ));
+            const generic_copy_substantive_bits = generic_copy_set_bits & ~normal_bits;
+            if (generic_copy_substantive_bits & ~basic_information_mutable_bits != 0) {
+                @compileError("generic copy metadata exceeds Basic-information authority");
+            }
+            const all_attributes: Attribute = @bitCast(
+                @as(windows.DWORD, 0xffff_ffff),
+            );
+            if (@as(windows.DWORD, @bitCast(all_attributes.canonicalForCreate())) !=
+                0x0000_5127)
+            {
+                @compileError("creation projection must keep only legal substantive attributes");
+            }
+            if (@as(windows.DWORD, @bitCast(all_attributes.canonicalForSet())) !=
+                0x001a_3127)
+            {
+                @compileError("mutation projection must keep only legal substantive attributes");
+            }
+            if (@as(windows.DWORD, @bitCast(
+                all_attributes.canonicalForBasicInformation(),
+            )) != 0x0000_3127) {
+                @compileError("Basic-information projection must keep only mutable state");
+            }
+
+            for (0..@bitSizeOf(Attribute)) |bit_index| {
+                const observed_bits = @as(windows.DWORD, 1) << @intCast(bit_index);
+                const observed: Attribute = @bitCast(observed_bits);
+
+                const create_substantive_bits =
+                    observed_bits & valid_create_bits & ~normal_bits;
+                const expected_create_bits = if (create_substantive_bits == 0)
+                    normal_bits
+                else
+                    create_substantive_bits;
+                if (@as(windows.DWORD, @bitCast(observed.canonicalForCreate())) !=
+                    expected_create_bits)
+                {
+                    @compileError("each raw attribute bit must project exactly for creation");
+                }
+
+                const set_substantive_bits =
+                    observed_bits & valid_set_bits & ~normal_bits;
+                const expected_set_bits = if (set_substantive_bits == 0)
+                    normal_bits
+                else
+                    set_substantive_bits;
+                if (@as(windows.DWORD, @bitCast(observed.canonicalForSet())) !=
+                    expected_set_bits)
+                {
+                    @compileError("each raw attribute bit must project exactly for mutation");
+                }
+
+                const basic_information_substantive_bits =
+                    observed_bits & basic_information_mutable_bits;
+                const expected_basic_information_bits =
+                    if (basic_information_substantive_bits == 0)
+                        normal_bits
+                    else
+                        basic_information_substantive_bits;
+                if (@as(windows.DWORD, @bitCast(
+                    observed.canonicalForBasicInformation(),
+                )) != expected_basic_information_bits) {
+                    @compileError(
+                        "each raw attribute bit must project exactly for Basic information",
+                    );
+                }
+            }
+
+            const status_only: Attribute = .{
+                .DIRECTORY = true,
+                .DEVICE = true,
+                .SPARSE_FILE = true,
+                .REPARSE_POINT = true,
+                .COMPRESSED = true,
+                .INTEGRITY_STREAM = true,
+                .VIRTUAL = true,
+                .Reserved23 = 0b11_1111,
+            };
+            for ([_]Attribute{ status_only, .{}, normal }) |empty_application| {
+                for (.{
+                    empty_application.canonicalForCreate(),
+                    empty_application.canonicalForSet(),
+                    empty_application.canonicalForBasicInformation(),
+                }) |canonical_empty_application| {
+                    if (@as(windows.DWORD, @bitCast(canonical_empty_application)) != normal_bits) {
+                        @compileError(
+                            "empty Windows application projections must use the NORMAL sentinel",
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "Windows generic copy plan phases metadata and creation requirements" {
+    if (is_windows) {
+        comptime {
+            @setEvalBranchQuota(10_000);
+
+            const windows = std.os.windows;
+            const Attribute = windows.FILE.ATTRIBUTE;
+            const Plan = Attribute.GenericCopyPlan;
+            const PlanCase = struct {
+                observed: Attribute,
+                expected_staging_create: Attribute,
+                expected_required_create_only: Attribute,
+                message: []const u8,
+            };
+
+            const plan_fields = std.meta.fields(Plan);
+            if (plan_fields.len != 4) {
+                @compileError("Windows generic copy plans must have exactly four phases");
+            }
+            for (plan_fields) |field| {
+                if (field.type != Attribute) {
+                    @compileError("every Windows generic copy plan phase must be an ATTRIBUTE");
+                }
+            }
+
+            const normal: Attribute = .{ .NORMAL = true };
+            // Requirement sets encode absence as zero; NORMAL is an application
+            // command and is not a creation requirement.
+            const empty_requirements: Attribute = .{};
+            const all_attributes: Attribute = @bitCast(
+                @as(windows.DWORD, 0xffff_ffff),
+            );
+            const matrix = [_]PlanCase{
+                .{
+                    .observed = all_attributes,
+                    .expected_staging_create = @as(Attribute, .{ .ENCRYPTED = true }),
+                    .expected_required_create_only = @as(Attribute, .{ .ENCRYPTED = true }),
+                    .message = "generic copy planning must filter a saturated observation by phase",
+                },
+                .{
+                    .observed = @as(Attribute, .{ .SYSTEM = true, .ENCRYPTED = true }),
+                    .expected_staging_create = @as(Attribute, .{ .ENCRYPTED = true }),
+                    .expected_required_create_only = @as(Attribute, .{ .ENCRYPTED = true }),
+                    .message = "SYSTEM must be deferred when encryption is required",
+                },
+                .{
+                    .observed = @as(Attribute, .{ .SYSTEM = true }),
+                    .expected_staging_create = normal,
+                    .expected_required_create_only = empty_requirements,
+                    .message = "SYSTEM without encryption must remain final metadata",
+                },
+                .{
+                    .observed = @as(Attribute, .{ .ENCRYPTED = true }),
+                    .expected_staging_create = @as(Attribute, .{ .ENCRYPTED = true }),
+                    .expected_required_create_only = @as(Attribute, .{ .ENCRYPTED = true }),
+                    .message = "encryption-only copies must canonicalize empty metadata phases",
+                },
+                .{
+                    .observed = @as(Attribute, .{ .READONLY = true }),
+                    .expected_staging_create = normal,
+                    .expected_required_create_only = empty_requirements,
+                    .message = "metadata-only copies must canonicalize the empty staging phase",
+                },
+                .{
+                    .observed = @as(Attribute, .{ .ARCHIVE = true }),
+                    .expected_staging_create = normal,
+                    .expected_required_create_only = empty_requirements,
+                    .message = "ARCHIVE must remain transferable metadata and update identity",
+                },
+                .{
+                    .observed = @as(Attribute, .{ .NOT_CONTENT_INDEXED = true }),
+                    .expected_staging_create = normal,
+                    .expected_required_create_only = empty_requirements,
+                    .message = "best-effort metadata must stay out of update identity",
+                },
+                .{
+                    .observed = @as(Attribute, .{
+                        .READONLY = true,
+                        .ARCHIVE = true,
+                        .NOT_CONTENT_INDEXED = true,
+                    }),
+                    .expected_staging_create = normal,
+                    .expected_required_create_only = empty_requirements,
+                    .message = "combined mutable metadata must retain per-phase distinctions",
+                },
+                .{
+                    .observed = @as(Attribute, .{}),
+                    .expected_staging_create = normal,
+                    .expected_required_create_only = empty_requirements,
+                    .message = "empty observations must canonicalize only application phases",
+                },
+                .{
+                    .observed = normal,
+                    .expected_staging_create = normal,
+                    .expected_required_create_only = empty_requirements,
+                    .message = "NORMAL observations must not become creation requirements",
+                },
+            };
+
+            const normal_bits = @as(windows.DWORD, @bitCast(normal));
+            const valid_create_bits = @as(windows.DWORD, @bitCast(
+                Attribute.VALID_CREATE_FLAGS,
+            ));
+            const valid_set_bits = @as(windows.DWORD, @bitCast(
+                Attribute.VALID_SET_FLAGS,
+            ));
+            const basic_information_mutable_bits = @as(windows.DWORD, @bitCast(
+                Attribute.BASIC_INFORMATION_MUTABLE_FLAGS,
+            ));
+            const generic_copy_set_bits = @as(windows.DWORD, @bitCast(
+                Attribute.GENERIC_COPY_SET_FLAGS,
+            ));
+            const generic_update_identity_bits = @as(windows.DWORD, @bitCast(
+                Attribute.GENERIC_UPDATE_IDENTITY_FLAGS,
+            ));
+            const generic_create_only_bits = @as(windows.DWORD, @bitCast(
+                Attribute.GENERIC_CREATE_ONLY_FLAGS,
+            ));
+            if (generic_copy_set_bits != 0x0000_20a7) {
+                @compileError("generic copy metadata policy mask is incorrect");
+            }
+            if (generic_update_identity_bits != 0x0000_00a7) {
+                @compileError("generic update identity policy mask is incorrect");
+            }
+            if (generic_create_only_bits != 0x0000_4000) {
+                @compileError("generic creation-only policy mask is incorrect");
+            }
+
+            const property_inputs = matrix ++ blk: {
+                var single_bits: [32]PlanCase = undefined;
+                for (&single_bits, 0..) |*case, bit_index| {
+                    const observed: Attribute = @bitCast(
+                        @as(windows.DWORD, 1) << @intCast(bit_index),
+                    );
+                    const requirement_bits = @as(windows.DWORD, @bitCast(observed)) &
+                        generic_create_only_bits;
+                    const requirements: Attribute = @bitCast(requirement_bits);
+                    case.* = .{
+                        .observed = observed,
+                        .expected_staging_create = if (requirement_bits == 0)
+                            normal
+                        else
+                            requirements,
+                        .expected_required_create_only = requirements,
+                        .message = "every raw attribute bit must route through the correct phase",
+                    };
+                }
+                break :blk single_bits;
+            };
+            for (property_inputs) |case| {
+                const observed_bits = @as(windows.DWORD, @bitCast(case.observed));
+                const expected_final_substantive_bits =
+                    observed_bits & generic_copy_set_bits & ~normal_bits;
+                const expected_final_bits = if (expected_final_substantive_bits == 0)
+                    normal_bits
+                else
+                    expected_final_substantive_bits;
+                const expected_identity_substantive_bits =
+                    observed_bits & generic_update_identity_bits & ~normal_bits;
+                const expected_identity_bits = if (expected_identity_substantive_bits == 0)
+                    normal_bits
+                else
+                    expected_identity_substantive_bits;
+
+                if (@as(windows.DWORD, @bitCast(
+                    case.observed.canonicalForGenericCopySet(),
+                )) != expected_final_bits) {
+                    @compileError("generic copy metadata projection must match its policy mask");
+                }
+                if (@as(windows.DWORD, @bitCast(
+                    case.observed.canonicalForGenericUpdateIdentity(),
+                )) != expected_identity_bits) {
+                    @compileError("generic update identity projection must match its policy mask");
+                }
+
+                const plan: Plan = case.observed.genericCopyPlan();
+                const expected: Plan = .{
+                    .staging_create = case.expected_staging_create,
+                    .final_set = @bitCast(expected_final_bits),
+                    .update_identity = @bitCast(expected_identity_bits),
+                    .required_create_only = case.expected_required_create_only,
+                };
+                if (!std.meta.eql(plan, expected)) {
+                    @compileError(case.message);
+                }
+
+                const staging_bits = @as(windows.DWORD, @bitCast(plan.staging_create));
+                const final_bits = @as(windows.DWORD, @bitCast(plan.final_set));
+                const identity_bits = @as(windows.DWORD, @bitCast(plan.update_identity));
+                const requirement_bits = @as(windows.DWORD, @bitCast(
+                    plan.required_create_only,
+                ));
+                const staging_substantive_bits = staging_bits & ~normal_bits;
+                const final_substantive_bits = final_bits & ~normal_bits;
+                const identity_substantive_bits = identity_bits & ~normal_bits;
+
+                if (staging_substantive_bits & ~valid_create_bits != 0) {
+                    @compileError("generic copy staging exceeds legal creation input");
+                }
+                if (final_substantive_bits & ~basic_information_mutable_bits != 0) {
+                    @compileError("generic copy final metadata exceeds Basic-information authority");
+                }
+                if (identity_substantive_bits & ~final_substantive_bits != 0) {
+                    @compileError("generic copy identity must be a subset of applied metadata");
+                }
+                if (requirement_bits & (valid_set_bits | final_substantive_bits) != 0) {
+                    @compileError("creation-only requirements must not become mutable metadata");
+                }
+            }
+        }
+    }
+}
+
 test "Permissions canonicalizes Windows normal attribute transitions" {
     if (is_windows) {
         comptime {
