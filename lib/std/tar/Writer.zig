@@ -255,6 +255,7 @@ pub const Header = extern struct {
     }
 
     pub fn setMode(w: *Header, mode: u32) error{OctalOverflow}!void {
+        w.mode = [_:0]u8{'0'} ** 7;
         try octal(&w.mode, mode);
     }
 
