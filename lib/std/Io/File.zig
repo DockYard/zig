@@ -749,6 +749,102 @@ pub fn createMemoryMap(file: File, io: Io, options: MemoryMap.CreateOptions) Mem
     return .create(io, file, options);
 }
 
+test "Permissions read-only transition round trips when supported" {
+    if (@hasDecl(Permissions, "readOnly") and @hasDecl(Permissions, "setReadOnly")) {
+        const writable_permissions = Permissions.default_file.setReadOnly(false);
+        try std.testing.expect(!writable_permissions.readOnly());
+
+        const read_only_permissions = writable_permissions.setReadOnly(true);
+        try std.testing.expect(read_only_permissions.readOnly());
+        try std.testing.expectEqual(
+            writable_permissions,
+            read_only_permissions.setReadOnly(false),
+        );
+    }
+}
+
+test "Permissions preserves Windows file attributes" {
+    if (is_windows) {
+        const all_attributes: std.os.windows.FILE.ATTRIBUTE =
+            @bitCast(@as(std.os.windows.DWORD, 0xffff_ffff));
+        comptime {
+            const round_trip = Permissions.fromAttributes(all_attributes).toAttributes();
+            if (@as(std.os.windows.DWORD, @bitCast(round_trip)) != 0xffff_ffff) {
+                @compileError("all Windows file attribute bits must round trip exactly");
+            }
+        }
+        try std.testing.expectEqualDeep(
+            all_attributes,
+            Permissions.fromAttributes(all_attributes).toAttributes(),
+        );
+
+        const expected: std.os.windows.FILE.ATTRIBUTE = .{
+            .READONLY = true,
+            .HIDDEN = true,
+            .DIRECTORY = true,
+            .ARCHIVE = true,
+            .REPARSE_POINT = true,
+            .ENCRYPTED = true,
+            .PINNED = true,
+            .Reserved23 = 0b11_1111,
+            .STRICTLY_SEQUENTIAL = true,
+            .Reserved30 = 0b11,
+        };
+        comptime {
+            const round_trip = Permissions.fromAttributes(expected).toAttributes();
+            if (@as(std.os.windows.DWORD, @bitCast(round_trip)) !=
+                @as(std.os.windows.DWORD, @bitCast(expected)))
+            {
+                @compileError("Windows file attributes must round trip exactly");
+            }
+        }
+        const permissions = Permissions.fromAttributes(expected);
+
+        try std.testing.expect(permissions.readOnly());
+        try std.testing.expectEqualDeep(expected, permissions.toAttributes());
+
+        var expected_writable = expected;
+        expected_writable.READONLY = false;
+        const writable_permissions = permissions.setReadOnly(false);
+        try std.testing.expect(!writable_permissions.readOnly());
+        try std.testing.expectEqualDeep(
+            expected_writable,
+            writable_permissions.toAttributes(),
+        );
+
+        const rich_writable: std.os.windows.FILE.ATTRIBUTE = .{
+            .HIDDEN = true,
+            .SYSTEM = true,
+            .ARCHIVE = true,
+            .NOT_CONTENT_INDEXED = true,
+            .NO_SCRUB_DATA = true,
+            .Reserved23 = 0b10_1010,
+            .STRICTLY_SEQUENTIAL = true,
+            .Reserved30 = 0b10,
+        };
+        var expected_rich_read_only = rich_writable;
+        expected_rich_read_only.READONLY = true;
+        const rich_read_only = Permissions.fromAttributes(rich_writable)
+            .setReadOnly(true)
+            .toAttributes();
+        try std.testing.expectEqualDeep(expected_rich_read_only, rich_read_only);
+    }
+}
+
+test "Permissions uses NORMAL as the Windows default" {
+    if (is_windows) {
+        comptime {
+            const expected: std.os.windows.FILE.ATTRIBUTE = .{ .NORMAL = true };
+            const actual = Permissions.default_file.toAttributes();
+            if (@as(std.os.windows.DWORD, @bitCast(actual)) !=
+                @as(std.os.windows.DWORD, @bitCast(expected)))
+            {
+                @compileError("default Windows file permissions must be NORMAL");
+            }
+        }
+    }
+}
+
 test "Windows file attributes separate generic copy application from freshness identity" {
     if (is_windows) {
         comptime {
@@ -830,6 +926,33 @@ test "Windows file attributes separate generic copy application from freshness i
                 {
                     @compileError("empty Windows attribute projections must canonicalize to NORMAL");
                 }
+            }
+        }
+    }
+}
+
+test "Permissions canonicalizes Windows normal attribute transitions" {
+    if (is_windows) {
+        comptime {
+            const normal: std.os.windows.FILE.ATTRIBUTE = .{ .NORMAL = true };
+            const expected_read_only: std.os.windows.FILE.ATTRIBUTE = .{ .READONLY = true };
+            const read_only = Permissions.fromAttributes(normal)
+                .setReadOnly(true)
+                .toAttributes();
+            if (@as(std.os.windows.DWORD, @bitCast(read_only)) !=
+                @as(std.os.windows.DWORD, @bitCast(expected_read_only)))
+            {
+                @compileError("setting read-only must replace the NORMAL attribute");
+            }
+
+            const expected_writable: std.os.windows.FILE.ATTRIBUTE = .{ .NORMAL = true };
+            const writable = Permissions.fromAttributes(expected_read_only)
+                .setReadOnly(false)
+                .toAttributes();
+            if (@as(std.os.windows.DWORD, @bitCast(writable)) !=
+                @as(std.os.windows.DWORD, @bitCast(expected_writable)))
+            {
+                @compileError("clearing the only attribute must produce NORMAL");
             }
         }
     }
