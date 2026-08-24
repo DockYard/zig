@@ -679,6 +679,51 @@ pub const FILE = struct {
         Reserved23: u6 = 0,
         STRICTLY_SEQUENTIAL: bool = false,
         Reserved30: u2 = 0,
+
+        /// Mutable attributes that generic byte copies may request on destinations.
+        pub const GENERIC_COPY_SET_FLAGS: ATTRIBUTE = .{
+            .READONLY = true,
+            .HIDDEN = true,
+            .SYSTEM = true,
+            .ARCHIVE = true,
+            .NORMAL = true,
+            .NOT_CONTENT_INDEXED = true,
+        };
+
+        /// Portable mutable identity compared by generic file update freshness checks.
+        pub const GENERIC_UPDATE_IDENTITY_FLAGS: ATTRIBUTE = .{
+            .READONLY = true,
+            .HIDDEN = true,
+            .SYSTEM = true,
+            .ARCHIVE = true,
+            .NORMAL = true,
+        };
+
+        /// Creation-only attribute requirements preserved by generic file copies.
+        pub const GENERIC_CREATE_ONLY_FLAGS: ATTRIBUTE = .{
+            .ENCRYPTED = true,
+        };
+
+        /// Projects observed attributes to mutable metadata that a generic byte
+        /// copy may request on its destination.
+        pub fn canonicalForGenericCopySet(attributes: ATTRIBUTE) ATTRIBUTE {
+            return canonicalForApplication(attributes, GENERIC_COPY_SET_FLAGS);
+        }
+
+        /// Projects observed attributes to portable mutable identity compared by
+        /// generic file update freshness checks.
+        pub fn canonicalForGenericUpdateIdentity(attributes: ATTRIBUTE) ATTRIBUTE {
+            return canonicalForApplication(attributes, GENERIC_UPDATE_IDENTITY_FLAGS);
+        }
+
+        fn canonicalForApplication(attributes: ATTRIBUTE, valid_flags: ATTRIBUTE) ATTRIBUTE {
+            var canonical: ATTRIBUTE = @bitCast(
+                @as(ULONG, @bitCast(attributes)) & @as(ULONG, @bitCast(valid_flags)),
+            );
+            canonical.NORMAL = false;
+            if (@as(ULONG, @bitCast(canonical)) == 0) canonical.NORMAL = true;
+            return canonical;
+        }
     };
 
     // ref: um/winternl.h

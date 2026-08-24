@@ -668,6 +668,29 @@ pub const PrevStatus = enum {
 
 pub const UpdateFileError = File.OpenError;
 
+fn windowsFileAttributesEqualForUpdate(
+    desired: std.os.windows.FILE.ATTRIBUTE,
+    actual: std.os.windows.FILE.ATTRIBUTE,
+) bool {
+    const windows = std.os.windows;
+    const desired_set = @as(
+        windows.DWORD,
+        @bitCast(desired.canonicalForGenericUpdateIdentity()),
+    );
+    const actual_set = @as(
+        windows.DWORD,
+        @bitCast(actual.canonicalForGenericUpdateIdentity()),
+    );
+    if (desired_set != actual_set) return false;
+
+    const create_only = @as(windows.DWORD, @bitCast(
+        windows.FILE.ATTRIBUTE.GENERIC_CREATE_ONLY_FLAGS,
+    ));
+    const desired_create_only = @as(windows.DWORD, @bitCast(desired)) & create_only;
+    const actual_create_only = @as(windows.DWORD, @bitCast(actual)) & create_only;
+    return (actual_create_only & desired_create_only) == desired_create_only;
+}
+
 /// Check the file size, mtime, and permissions of `source_path` and `dest_path`. If
 /// they are equal, does nothing. Otherwise, atomically copies `source_path` to
 /// `dest_path`, creating the parent directory hierarchy as needed. The
