@@ -1001,46 +1001,68 @@ test "Windows attribute authorities remain operation-specific" {
             }
 
             for (0..@bitSizeOf(Attribute)) |bit_index| {
-                const observed_bits = @as(windows.DWORD, 1) << @intCast(bit_index);
-                const observed: Attribute = @bitCast(observed_bits);
+                const raw_bit = @as(windows.DWORD, 1) << @intCast(bit_index);
+                const observed: Attribute = @bitCast(raw_bit);
+                const observed_with_normal: Attribute = @bitCast(raw_bit | normal_bits);
 
                 const create_substantive_bits =
-                    observed_bits & valid_create_bits & ~normal_bits;
+                    raw_bit & valid_create_bits & ~normal_bits;
                 const expected_create_bits = if (create_substantive_bits == 0)
                     normal_bits
                 else
                     create_substantive_bits;
-                if (@as(windows.DWORD, @bitCast(observed.canonicalForCreate())) !=
-                    expected_create_bits)
-                {
+                const actual_create_bits = @as(
+                    windows.DWORD,
+                    @bitCast(observed.canonicalForCreate()),
+                );
+                if (actual_create_bits != expected_create_bits) {
                     @compileError("each raw attribute bit must project exactly for creation");
+                }
+                if (@as(windows.DWORD, @bitCast(
+                    observed_with_normal.canonicalForCreate(),
+                )) != actual_create_bits) {
+                    @compileError("NORMAL must be neutral in creation projections");
                 }
 
                 const set_substantive_bits =
-                    observed_bits & valid_set_bits & ~normal_bits;
+                    raw_bit & valid_set_bits & ~normal_bits;
                 const expected_set_bits = if (set_substantive_bits == 0)
                     normal_bits
                 else
                     set_substantive_bits;
-                if (@as(windows.DWORD, @bitCast(observed.canonicalForSet())) !=
-                    expected_set_bits)
-                {
+                const actual_set_bits = @as(
+                    windows.DWORD,
+                    @bitCast(observed.canonicalForSet()),
+                );
+                if (actual_set_bits != expected_set_bits) {
                     @compileError("each raw attribute bit must project exactly for mutation");
+                }
+                if (@as(windows.DWORD, @bitCast(
+                    observed_with_normal.canonicalForSet(),
+                )) != actual_set_bits) {
+                    @compileError("NORMAL must be neutral in mutation projections");
                 }
 
                 const basic_information_substantive_bits =
-                    observed_bits & basic_information_mutable_bits;
+                    raw_bit & basic_information_mutable_bits & ~normal_bits;
                 const expected_basic_information_bits =
                     if (basic_information_substantive_bits == 0)
                         normal_bits
                     else
                         basic_information_substantive_bits;
-                if (@as(windows.DWORD, @bitCast(
-                    observed.canonicalForBasicInformation(),
-                )) != expected_basic_information_bits) {
+                const actual_basic_information_bits = @as(
+                    windows.DWORD,
+                    @bitCast(observed.canonicalForBasicInformation()),
+                );
+                if (actual_basic_information_bits != expected_basic_information_bits) {
                     @compileError(
                         "each raw attribute bit must project exactly for Basic information",
                     );
+                }
+                if (@as(windows.DWORD, @bitCast(
+                    observed_with_normal.canonicalForBasicInformation(),
+                )) != actual_basic_information_bits) {
+                    @compileError("NORMAL must be neutral in Basic-information projections");
                 }
             }
 
@@ -1200,13 +1222,11 @@ test "Windows generic copy plan phases metadata and creation requirements" {
             }
 
             const property_inputs = matrix ++ blk: {
-                var single_bits: [32]PlanCase = undefined;
+                var single_bits: [@bitSizeOf(Attribute)]PlanCase = undefined;
                 for (&single_bits, 0..) |*case, bit_index| {
-                    const observed: Attribute = @bitCast(
-                        @as(windows.DWORD, 1) << @intCast(bit_index),
-                    );
-                    const requirement_bits = @as(windows.DWORD, @bitCast(observed)) &
-                        generic_create_only_bits;
+                    const raw_bit = @as(windows.DWORD, 1) << @intCast(bit_index);
+                    const observed: Attribute = @bitCast(raw_bit);
+                    const requirement_bits = raw_bit & generic_create_only_bits;
                     const requirements: Attribute = @bitCast(requirement_bits);
                     case.* = .{
                         .observed = observed,
@@ -1235,14 +1255,16 @@ test "Windows generic copy plan phases metadata and creation requirements" {
                 else
                     expected_identity_substantive_bits;
 
-                if (@as(windows.DWORD, @bitCast(
+                const actual_final_bits = @as(windows.DWORD, @bitCast(
                     case.observed.canonicalForGenericCopySet(),
-                )) != expected_final_bits) {
+                ));
+                if (actual_final_bits != expected_final_bits) {
                     @compileError("generic copy metadata projection must match its policy mask");
                 }
-                if (@as(windows.DWORD, @bitCast(
+                const actual_identity_bits = @as(windows.DWORD, @bitCast(
                     case.observed.canonicalForGenericUpdateIdentity(),
-                )) != expected_identity_bits) {
+                ));
+                if (actual_identity_bits != expected_identity_bits) {
                     @compileError("generic update identity projection must match its policy mask");
                 }
 
@@ -1255,6 +1277,21 @@ test "Windows generic copy plan phases metadata and creation requirements" {
                 };
                 if (!std.meta.eql(plan, expected)) {
                     @compileError(case.message);
+                }
+
+                const observed_with_normal: Attribute = @bitCast(observed_bits | normal_bits);
+                if (@as(windows.DWORD, @bitCast(
+                    observed_with_normal.canonicalForGenericCopySet(),
+                )) != actual_final_bits) {
+                    @compileError("NORMAL must be neutral in generic copy projections");
+                }
+                if (@as(windows.DWORD, @bitCast(
+                    observed_with_normal.canonicalForGenericUpdateIdentity(),
+                )) != actual_identity_bits) {
+                    @compileError("NORMAL must be neutral in generic identity projections");
+                }
+                if (!std.meta.eql(observed_with_normal.genericCopyPlan(), plan)) {
+                    @compileError("NORMAL must be neutral across generic copy phases");
                 }
 
                 const staging_bits = @as(windows.DWORD, @bitCast(plan.staging_create));
