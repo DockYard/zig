@@ -95,6 +95,15 @@ const cases = [_]Case{
         .all_modes = true,
     },
     .{
+        .src_path = "custom_file_permissions_windows.zig",
+        .target = .{
+            .cpu_arch = .x86_64,
+            .os_tag = .windows,
+            .abi = .gnu,
+        },
+        .all_modes = true,
+    },
+    .{
         .src_path = "cat/main.zig",
     },
     // https://github.com/ziglang/zig/issues/6025

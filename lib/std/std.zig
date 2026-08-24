@@ -221,6 +221,13 @@ pub const Options = struct {
     pub const debug_io: Io = if (@hasDecl(root, "std_options_debug_io")) root.std_options_debug_io else debug_threaded_io.?.io();
 
     /// Overrides `std.Io.File.Permissions`.
+    ///
+    /// The type must provide `default_file`, `default_dir`, `executable_file`,
+    /// and `has_executable_bit`, and values must be comparable using `==`. On POSIX
+    /// targets it must also provide symmetric `fromMode` and `toMode`
+    /// conversions. On Windows targets it must provide symmetric
+    /// `fromAttributes` and `toAttributes` conversions that preserve the
+    /// complete `std.os.windows.FILE.ATTRIBUTE` bit pattern.
     pub const FilePermissions: ?type = if (@hasDecl(root, "std_options_FilePermissions")) root.std_options_FilePermissions else null;
 
     /// Overrides `std.Io.Dir.cwd`.
