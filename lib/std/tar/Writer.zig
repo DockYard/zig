@@ -398,6 +398,64 @@ test {
     _ = Header;
 }
 
+test "high-level entries preserve every nonzero permission mode" {
+    var file_name_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var link_name_buffer: [std.fs.max_path_bytes]u8 = undefined;
+
+    var output: Io.Writer.Allocating = .init(testing.allocator);
+    defer output.deinit();
+    var writer: Writer = .{ .underlying_writer = &output.writer };
+
+    try writer.writeFileBytes("default-file", "", .{ .mode = 0 });
+    try writer.writeDir("default-dir", .{ .mode = 0 });
+    try writer.writeLink("default-link", "target", .{ .mode = 0 });
+
+    var path_buffer: [32]u8 = undefined;
+    var mode: u32 = 1;
+    while (mode <= 0o7777) : (mode += 1) {
+        const file_path = try std.fmt.bufPrint(&path_buffer, "file-{o}", .{mode});
+        try writer.writeFileBytes(file_path, "", .{ .mode = mode });
+
+        const directory_path = try std.fmt.bufPrint(&path_buffer, "dir-{o}", .{mode});
+        try writer.writeDir(directory_path, .{ .mode = mode });
+
+        const link_path = try std.fmt.bufPrint(&path_buffer, "link-{o}", .{mode});
+        try writer.writeLink(link_path, "target", .{ .mode = mode });
+    }
+
+    var input: Io.Reader = .fixed(output.written());
+    var iterator: std.tar.Iterator = .init(&input, .{
+        .file_name_buffer = &file_name_buffer,
+        .link_name_buffer = &link_name_buffer,
+    });
+
+    const default_file = (try iterator.next()).?;
+    try testing.expectEqual(std.tar.FileKind.file, default_file.kind);
+    try testing.expectEqual(@as(u32, 0o664), default_file.mode);
+    const default_directory = (try iterator.next()).?;
+    try testing.expectEqual(std.tar.FileKind.directory, default_directory.kind);
+    try testing.expectEqual(@as(u32, 0o775), default_directory.mode);
+    const default_link = (try iterator.next()).?;
+    try testing.expectEqual(std.tar.FileKind.sym_link, default_link.kind);
+    try testing.expectEqual(@as(u32, 0o777), default_link.mode);
+
+    mode = 1;
+    while (mode <= 0o7777) : (mode += 1) {
+        const file = (try iterator.next()).?;
+        try testing.expectEqual(std.tar.FileKind.file, file.kind);
+        try testing.expectEqual(mode, file.mode);
+
+        const directory = (try iterator.next()).?;
+        try testing.expectEqual(std.tar.FileKind.directory, directory.kind);
+        try testing.expectEqual(mode, directory.mode);
+
+        const link = (try iterator.next()).?;
+        try testing.expectEqual(std.tar.FileKind.sym_link, link.kind);
+        try testing.expectEqual(mode, link.mode);
+    }
+    try testing.expectEqual(@as(?std.tar.Iterator.File, null), try iterator.next());
+}
+
 test "write files" {
     const files = [_]struct {
         path: []const u8,
