@@ -749,6 +749,92 @@ pub fn createMemoryMap(file: File, io: Io, options: MemoryMap.CreateOptions) Mem
     return .create(io, file, options);
 }
 
+test "Windows file attributes separate generic copy application from freshness identity" {
+    if (is_windows) {
+        comptime {
+            const windows = std.os.windows;
+            const Attribute = windows.FILE.ATTRIBUTE;
+
+            const generic_copy_set_bits = @as(windows.DWORD, @bitCast(
+                Attribute.GENERIC_COPY_SET_FLAGS,
+            ));
+            if (generic_copy_set_bits != 0x0000_20a7) {
+                @compileError("Windows generic copy application mask is incorrect");
+            }
+
+            const generic_update_identity_bits = @as(windows.DWORD, @bitCast(
+                Attribute.GENERIC_UPDATE_IDENTITY_FLAGS,
+            ));
+            if (generic_update_identity_bits != 0x0000_00a7) {
+                @compileError("Windows generic update identity mask is incorrect");
+            }
+
+            const generic_create_only_bits = @as(windows.DWORD, @bitCast(
+                Attribute.GENERIC_CREATE_ONLY_FLAGS,
+            ));
+            if (generic_create_only_bits != 0x0000_4000) {
+                @compileError("Windows generic create-only attribute mask is incorrect");
+            }
+
+            const observed: Attribute = .{
+                .READONLY = true,
+                .HIDDEN = true,
+                .DIRECTORY = true,
+                .NORMAL = true,
+                .TEMPORARY = true,
+                .OFFLINE = true,
+                .REPARSE_POINT = true,
+                .NOT_CONTENT_INDEXED = true,
+                .ENCRYPTED = true,
+                .NO_SCRUB_DATA = true,
+                .PINNED = true,
+                .UNPINNED = true,
+                .Reserved23 = 0b11_1111,
+            };
+
+            const expected_generic_copy_set: Attribute = .{
+                .READONLY = true,
+                .HIDDEN = true,
+                .NOT_CONTENT_INDEXED = true,
+            };
+            const generic_copy_set = observed.canonicalForGenericCopySet();
+            if (@as(windows.DWORD, @bitCast(generic_copy_set)) !=
+                @as(windows.DWORD, @bitCast(expected_generic_copy_set)))
+            {
+                @compileError("generic byte copies must not replay contextual provider state");
+            }
+
+            const expected_update_identity: Attribute = .{
+                .READONLY = true,
+                .HIDDEN = true,
+            };
+            const update_identity = observed.canonicalForGenericUpdateIdentity();
+            if (@as(windows.DWORD, @bitCast(update_identity)) !=
+                @as(windows.DWORD, @bitCast(expected_update_identity)))
+            {
+                @compileError("portable update identity must exclude best-effort copy metadata");
+            }
+
+            const status_only: Attribute = .{
+                .DIRECTORY = true,
+                .REPARSE_POINT = true,
+                .COMPRESSED = true,
+            };
+            const normal: Attribute = .{ .NORMAL = true };
+            for (.{
+                status_only.canonicalForGenericCopySet(),
+                status_only.canonicalForGenericUpdateIdentity(),
+            }) |canonical_status_only| {
+                if (@as(windows.DWORD, @bitCast(canonical_status_only)) !=
+                    @as(windows.DWORD, @bitCast(normal)))
+                {
+                    @compileError("empty Windows attribute projections must canonicalize to NORMAL");
+                }
+            }
+        }
+    }
+}
+
 test {
     _ = Reader;
     _ = Writer;
