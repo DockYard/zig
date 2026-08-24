@@ -738,6 +738,90 @@ pub fn updateFile(
     return .stale;
 }
 
+test "Windows update permission equality uses enforceable attributes" {
+    const desired: std.os.windows.FILE.ATTRIBUTE = .{
+        .HIDDEN = true,
+        .SYSTEM = true,
+        .COMPRESSED = true,
+    };
+    const inherited_encryption: std.os.windows.FILE.ATTRIBUTE = .{
+        .HIDDEN = true,
+        .SYSTEM = true,
+        .DIRECTORY = true,
+        .ENCRYPTED = true,
+    };
+    try std.testing.expect(windowsFileAttributesEqualForUpdate(
+        desired,
+        inherited_encryption,
+    ));
+
+    const contextual_attributes = [_]std.os.windows.FILE.ATTRIBUTE{
+        .{ .HIDDEN = true, .SYSTEM = true, .TEMPORARY = true },
+        .{ .HIDDEN = true, .SYSTEM = true, .OFFLINE = true },
+        .{ .HIDDEN = true, .SYSTEM = true, .NO_SCRUB_DATA = true },
+        .{ .HIDDEN = true, .SYSTEM = true, .PINNED = true },
+        .{ .HIDDEN = true, .SYSTEM = true, .UNPINNED = true },
+    };
+    for (contextual_attributes) |contextual| {
+        try std.testing.expect(windowsFileAttributesEqualForUpdate(
+            contextual,
+            desired,
+        ));
+        try std.testing.expect(windowsFileAttributesEqualForUpdate(
+            desired,
+            contextual,
+        ));
+    }
+
+    const not_content_indexed: std.os.windows.FILE.ATTRIBUTE = .{
+        .HIDDEN = true,
+        .SYSTEM = true,
+        .NOT_CONTENT_INDEXED = true,
+    };
+    try std.testing.expect(windowsFileAttributesEqualForUpdate(
+        not_content_indexed,
+        desired,
+    ));
+    try std.testing.expect(windowsFileAttributesEqualForUpdate(
+        desired,
+        not_content_indexed,
+    ));
+
+    const archived: std.os.windows.FILE.ATTRIBUTE = .{
+        .HIDDEN = true,
+        .SYSTEM = true,
+        .ARCHIVE = true,
+    };
+    try std.testing.expect(!windowsFileAttributesEqualForUpdate(
+        archived,
+        desired,
+    ));
+    try std.testing.expect(!windowsFileAttributesEqualForUpdate(
+        desired,
+        archived,
+    ));
+
+    var missing_settable_attribute = inherited_encryption;
+    missing_settable_attribute.SYSTEM = false;
+    try std.testing.expect(!windowsFileAttributesEqualForUpdate(
+        desired,
+        missing_settable_attribute,
+    ));
+
+    var desired_encryption = desired;
+    desired_encryption.ENCRYPTED = true;
+    var missing_encryption = inherited_encryption;
+    missing_encryption.ENCRYPTED = false;
+    try std.testing.expect(!windowsFileAttributesEqualForUpdate(
+        desired_encryption,
+        missing_encryption,
+    ));
+    try std.testing.expect(windowsFileAttributesEqualForUpdate(
+        desired_encryption,
+        inherited_encryption,
+    ));
+}
+
 pub const ReadFileError = File.OpenError || File.Reader.Error;
 
 /// Read all of file contents using a preallocated buffer.
