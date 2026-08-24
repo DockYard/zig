@@ -680,6 +680,45 @@ pub const FILE = struct {
         STRICTLY_SEQUENTIAL: bool = false,
         Reserved30: u2 = 0,
 
+        /// Attributes accepted when creating or overwriting a file.
+        pub const VALID_CREATE_FLAGS: ATTRIBUTE = .{
+            .READONLY = true,
+            .HIDDEN = true,
+            .SYSTEM = true,
+            .ARCHIVE = true,
+            .NORMAL = true,
+            .TEMPORARY = true,
+            .OFFLINE = true,
+            .ENCRYPTED = true,
+        };
+
+        /// Attributes accepted by current user-mode file-attribute mutation.
+        pub const VALID_SET_FLAGS: ATTRIBUTE = .{
+            .READONLY = true,
+            .HIDDEN = true,
+            .SYSTEM = true,
+            .ARCHIVE = true,
+            .NORMAL = true,
+            .TEMPORARY = true,
+            .OFFLINE = true,
+            .NOT_CONTENT_INDEXED = true,
+            .NO_SCRUB_DATA = true,
+            .PINNED = true,
+            .UNPINNED = true,
+        };
+
+        /// Substantive mutable state accepted by FileBasicInformation.
+        /// NORMAL is excluded because it is a solitary clear-state command.
+        pub const BASIC_INFORMATION_MUTABLE_FLAGS: ATTRIBUTE = .{
+            .READONLY = true,
+            .HIDDEN = true,
+            .SYSTEM = true,
+            .ARCHIVE = true,
+            .TEMPORARY = true,
+            .OFFLINE = true,
+            .NOT_CONTENT_INDEXED = true,
+        };
+
         /// Mutable attributes that generic byte copies may request on destinations.
         pub const GENERIC_COPY_SET_FLAGS: ATTRIBUTE = .{
             .READONLY = true,
@@ -704,6 +743,29 @@ pub const FILE = struct {
             .ENCRYPTED = true,
         };
 
+        /// Operation-specific Windows attribute projections for generic copies.
+        pub const GenericCopyPlan = struct {
+            staging_create: ATTRIBUTE,
+            final_set: ATTRIBUTE,
+            update_identity: ATTRIBUTE,
+            required_create_only: ATTRIBUTE,
+        };
+
+        /// Projects observed attributes to those accepted during file creation.
+        pub fn canonicalForCreate(attributes: ATTRIBUTE) ATTRIBUTE {
+            return canonicalForApplication(attributes, VALID_CREATE_FLAGS);
+        }
+
+        /// Projects observed attributes to those accepted during attribute mutation.
+        pub fn canonicalForSet(attributes: ATTRIBUTE) ATTRIBUTE {
+            return canonicalForApplication(attributes, VALID_SET_FLAGS);
+        }
+
+        /// Projects observed attributes to FileBasicInformation mutable state.
+        pub fn canonicalForBasicInformation(attributes: ATTRIBUTE) ATTRIBUTE {
+            return canonicalForApplication(attributes, BASIC_INFORMATION_MUTABLE_FLAGS);
+        }
+
         /// Projects observed attributes to mutable metadata that a generic byte
         /// copy may request on its destination.
         pub fn canonicalForGenericCopySet(attributes: ATTRIBUTE) ATTRIBUTE {
@@ -716,13 +778,33 @@ pub const FILE = struct {
             return canonicalForApplication(attributes, GENERIC_UPDATE_IDENTITY_FLAGS);
         }
 
+        /// Plans generic-copy attributes by operation authority and timing.
+        pub fn genericCopyPlan(attributes: ATTRIBUTE) GenericCopyPlan {
+            return .{
+                .staging_create = canonicalForApplication(
+                    attributes,
+                    GENERIC_CREATE_ONLY_FLAGS,
+                ),
+                .final_set = canonicalForGenericCopySet(attributes),
+                .update_identity = canonicalForGenericUpdateIdentity(attributes),
+                .required_create_only = maskAttributes(
+                    attributes,
+                    GENERIC_CREATE_ONLY_FLAGS,
+                ),
+            };
+        }
+
         fn canonicalForApplication(attributes: ATTRIBUTE, valid_flags: ATTRIBUTE) ATTRIBUTE {
-            var canonical: ATTRIBUTE = @bitCast(
-                @as(ULONG, @bitCast(attributes)) & @as(ULONG, @bitCast(valid_flags)),
-            );
+            var canonical = maskAttributes(attributes, valid_flags);
             canonical.NORMAL = false;
             if (@as(ULONG, @bitCast(canonical)) == 0) canonical.NORMAL = true;
             return canonical;
+        }
+
+        fn maskAttributes(attributes: ATTRIBUTE, valid_flags: ATTRIBUTE) ATTRIBUTE {
+            return @bitCast(
+                @as(ULONG, @bitCast(attributes)) & @as(ULONG, @bitCast(valid_flags)),
+            );
         }
     };
 
