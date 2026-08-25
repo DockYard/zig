@@ -84,3 +84,7 @@ pub fn replace(af: *Atomic, io: Io) ReplaceError!void {
     try af.dir.rename(&tmp_sub_path, af.dir, af.dest_sub_path, io);
     af.file_exists = false;
 }
+
+test {
+    _ = @import("Atomic/test.zig");
+}
