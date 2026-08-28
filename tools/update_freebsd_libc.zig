@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const Io = std.Io;
+const AtomicFileRoot = @import("atomic_file_support.zig").Root;
 
 const exempt_files = [_][]const u8{
     // This file is maintained by a separate project and does not come from FreeBSD.
@@ -15,6 +16,8 @@ const exempt_files = [_][]const u8{
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const io = init.io;
+    var atomic_files: AtomicFileRoot = .init(io);
+    defer atomic_files.deinit();
     const args = try init.minimal.args.toSlice(arena);
 
     const freebsd_src_path = args[1];
@@ -47,7 +50,7 @@ pub fn main(init: std.process.Init) !void {
                 dest_dir_path, entry.path, freebsd_src_path, entry.path,
             });
 
-            freebsd_src_dir.copyFile(entry.path, dest_dir, entry.path, io, .{}) catch |err| {
+            atomic_files.copyFile(freebsd_src_dir, entry.path, dest_dir, entry.path, .{}) catch |err| {
                 std.log.warn("unable to copy '{s}/{s}' to '{s}/{s}': {t}", .{
                     freebsd_src_path, entry.path, dest_dir_path, entry.path, err,
                 });

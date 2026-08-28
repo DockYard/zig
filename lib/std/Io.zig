@@ -161,7 +161,7 @@ pub const VTable = struct {
     dirStatFile: *const fn (?*anyopaque, Dir, []const u8, Dir.StatFileOptions) Dir.StatFileError!File.Stat,
     dirAccess: *const fn (?*anyopaque, Dir, []const u8, Dir.AccessOptions) Dir.AccessError!void,
     dirCreateFile: *const fn (?*anyopaque, Dir, []const u8, Dir.CreateFileOptions) File.OpenError!File,
-    dirCreateFileAtomic: *const fn (?*anyopaque, Dir, []const u8, Dir.CreateFileAtomicOptions) Dir.CreateFileAtomicError!File.Atomic,
+    dirCreateFileAtomic: *const fn (?*anyopaque, Dir, []const u8, Dir.CreateFileAtomicOptions) Dir.CreateFileAtomicError!File.Atomic.OwnedResult(File.Atomic),
     dirOpenFile: *const fn (?*anyopaque, Dir, []const u8, Dir.OpenFileOptions) File.OpenError!File,
     dirClose: *const fn (?*anyopaque, []const Dir) void,
     dirRead: *const fn (?*anyopaque, *Dir.Reader, []Dir.Entry) Dir.Reader.Error!usize,
@@ -2859,7 +2859,7 @@ pub fn failingDirCreateFile(userdata: ?*anyopaque, dir: Dir, sub_path: []const u
     return error.NoSpaceLeft;
 }
 
-pub fn failingDirCreateFileAtomic(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options: Dir.CreateFileAtomicOptions) Dir.CreateFileAtomicError!File.Atomic {
+pub fn failingDirCreateFileAtomic(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, options: Dir.CreateFileAtomicOptions) Dir.CreateFileAtomicError!File.Atomic.OwnedResult(File.Atomic) {
     _ = userdata;
     _ = dir;
     _ = sub_path;
@@ -3440,6 +3440,7 @@ test failing {
     // file stuff
     try std.testing.expectError(error.NoSpaceLeft, Dir.createDir(.cwd(), f, "test", .default_dir));
     try std.testing.expectError(error.NoSpaceLeft, Dir.createFile(.cwd(), f, "test", .{}));
+    try std.testing.expectError(error.NoSpaceLeft, Dir.createFileAtomic(.cwd(), f, "test", .{}));
     try std.testing.expectError(error.FileNotFound, Dir.openDir(.cwd(), f, "test", .{}));
     try std.testing.expectError(error.FileNotFound, Dir.openFile(.cwd(), f, "test", .{}));
     try File.writeStreamingAll(.stdout(), f, &.{});

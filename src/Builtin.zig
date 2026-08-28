@@ -353,20 +353,58 @@ pub fn updateFileOnDisk(file: *File, comp: *Compilation) !void {
     }
 
     // `make_path` matters because the dir hasn't actually been created yet.
-    var af = try root_dir.createFileAtomic(io, sub_path, .{ .make_path = true, .replace = true });
-    defer af.deinit(io);
-    try af.file.writeStreamingAll(io, file.source.?);
-    af.replace(io) catch |err| switch (err) {
-        error.AccessDenied => switch (builtin.os.tag) {
-            .windows => {
-                // Very likely happened due to another process or thread
-                // simultaneously creating the same, correct builtin.zig file.
-                // This is not a problem; ignore it.
-            },
-            else => return err,
+    if (!comp.retryAtomicAbortFailures()) return error.AtomicAbortPending;
+    const abort_node = try comp.allocateAtomicAbortNode();
+    var abort_node_owned = true;
+    defer if (abort_node_owned) comp.releaseAtomicAbortNode(abort_node);
+
+    var af = switch (try root_dir.createFileAtomic(io, sub_path, .{
+        .make_path = true,
+        .replace = true,
+    })) {
+        .value => |atomic_file| atomic_file,
+        .abort_failed => |owned_failure| {
+            var failure = owned_failure;
+            abort_node_owned = false;
+            return comp.retainAtomicAbortFailure(abort_node, &failure);
         },
-        else => return err,
     };
+    af.file.writeStreamingAll(io, file.source.?) catch |cause| {
+        var abort_result = af.abort(io, cause);
+        if (abort_result.takeFailure(io)) |owned_failure| {
+            var failure = owned_failure;
+            abort_node_owned = false;
+            return comp.retainAtomicAbortFailure(abort_node, &failure);
+        }
+        return cause;
+    };
+    switch (af.replace(io)) {
+        .published => |published| {
+            var terminal = published;
+            terminal.deinit(io);
+        },
+        .publication_failed => |owned_publication_failure| {
+            var publication_failure = owned_publication_failure;
+            const cause = publication_failure.cause;
+            var abort_result = publication_failure.abort(io);
+            if (abort_result.takeFailure(io)) |owned_failure| {
+                var failure = owned_failure;
+                abort_node_owned = false;
+                return comp.retainAtomicAbortFailure(abort_node, &failure);
+            }
+            switch (cause) {
+                error.AccessDenied => switch (builtin.os.tag) {
+                    .windows => {
+                        // Very likely happened due to another process or thread
+                        // simultaneously creating the same, correct builtin.zig file.
+                        // This is not a problem after the staging transaction aborts.
+                    },
+                    else => return cause,
+                },
+                else => return cause,
+            }
+        },
+    }
 
     file.stat = .{
         .size = file.source.?.len,

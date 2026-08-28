@@ -11,6 +11,7 @@ const Io = std.Io;
 const net = std.Io.net;
 const File = std.Io.File;
 const Dir = std.Io.Dir;
+const AtomicWindows = @import("File/Atomic/windows.zig");
 const HostName = net.HostName;
 const IpAddress = net.IpAddress;
 const process = std.process;
@@ -4418,86 +4419,15 @@ fn dirCreateFileWindows(
         },
     };
 
-    var io_status_block: windows.IO_STATUS_BLOCK = undefined;
-    var attempt: u5 = 0;
-    var handle: windows.HANDLE = undefined;
-    var syscall: Syscall = try .start();
-    while (true) switch (windows.ntdll.NtCreateFile(
-        &handle,
-        access_mask,
-        &attr,
-        &io_status_block,
-        null,
-        .{ .NORMAL = true },
-        .VALID_FLAGS, // share access
-        create_disposition,
-        .{
+    const handle = try createFileHandleWindows(&attr, .{
+        .access = access_mask,
+        .attributes = flags.permissions.toAttributes().canonicalForCreate(),
+        .disposition = create_disposition,
+        .mode = .{
             .NON_DIRECTORY_FILE = true,
             .IO = .SYNCHRONOUS_NONALERT,
         },
-        null,
-        0,
-    )) {
-        .SUCCESS => {
-            syscall.finish();
-            break;
-        },
-        .CANCELLED => {
-            try syscall.checkCancel();
-            continue;
-        },
-        .SHARING_VIOLATION => {
-            // This occurs if the file attempting to be opened is a running
-            // executable. However, there's a kernel bug: the error may be
-            // incorrectly returned for an indeterminate amount of time
-            // after an executable file is closed. Here we work around the
-            // kernel bug with retry attempts.
-            syscall.finish();
-            if (max_windows_kernel_bug_retries - attempt == 0) return error.FileBusy;
-            try parking_sleep.sleep(.{ .duration = .{
-                .raw = .fromMilliseconds((@as(u32, 1) << attempt) >> 1),
-                .clock = .awake,
-            } });
-            attempt += 1;
-            syscall = try .start();
-            continue;
-        },
-        .DELETE_PENDING => {
-            // This error means that there *was* a file in this location on
-            // the file system, but it was deleted. However, the OS is not
-            // finished with the deletion operation, and so this CreateFile
-            // call has failed. Here, we simulate the kernel bug being
-            // fixed by sleeping and retrying until the error goes away.
-            syscall.finish();
-            if (max_windows_kernel_bug_retries - attempt == 0) return error.FileBusy;
-            try parking_sleep.sleep(.{ .duration = .{
-                .raw = .fromMilliseconds((@as(u32, 1) << attempt) >> 1),
-                .clock = .awake,
-            } });
-            attempt += 1;
-            syscall = try .start();
-            continue;
-        },
-        .OBJECT_NAME_INVALID => return syscall.fail(error.BadPathName),
-        .OBJECT_NAME_NOT_FOUND => return syscall.fail(error.FileNotFound),
-        .OBJECT_PATH_NOT_FOUND => return syscall.fail(error.FileNotFound),
-        .BAD_NETWORK_PATH => return syscall.fail(error.NetworkNotFound), // \\server was not found
-        .BAD_NETWORK_NAME => return syscall.fail(error.NetworkNotFound), // \\server was found but \\server\share wasn't
-        .NO_MEDIA_IN_DEVICE => return syscall.fail(error.NoDevice),
-        .ACCESS_DENIED => return syscall.fail(error.AccessDenied),
-        .PIPE_BUSY => return syscall.fail(error.PipeBusy),
-        .PIPE_NOT_AVAILABLE => return syscall.fail(error.NoDevice),
-        .OBJECT_NAME_COLLISION => return syscall.fail(error.PathAlreadyExists),
-        .FILE_IS_A_DIRECTORY => return syscall.fail(error.IsDir),
-        .NOT_A_DIRECTORY => return syscall.fail(error.NotDir),
-        .USER_MAPPED_FILE => return syscall.fail(error.AccessDenied),
-        .VIRUS_INFECTED, .VIRUS_DELETED => return syscall.fail(error.AntivirusInterference),
-        .DISK_FULL => return syscall.fail(error.NoSpaceLeft),
-        .INVALID_PARAMETER => |status| return syscall.ntstatusBug(status),
-        .OBJECT_PATH_SYNTAX_BAD => |status| return syscall.ntstatusBug(status),
-        .INVALID_HANDLE => |status| return syscall.ntstatusBug(status),
-        else => |status| return syscall.unexpectedNtstatus(status),
-    };
+    });
     errdefer windows.CloseHandle(handle);
 
     const exclusive = switch (flags.lock) {
@@ -4509,7 +4439,8 @@ fn dirCreateFileWindows(
         .exclusive => true,
     };
 
-    syscall = try .start();
+    var io_status_block: windows.IO_STATUS_BLOCK = undefined;
+    var syscall: Syscall = try .start();
     while (true) switch (windows.ntdll.NtLockFile(
         handle,
         null,
@@ -4616,12 +4547,1163 @@ fn dirCreateFileWasi(
     }
 }
 
-fn dirCreateFileAtomic(
+const WindowsRenameError = Dir.RenameError || error{PathAlreadyExists};
+const WindowsRenameExError = WindowsRenameError || error{OperationUnsupported};
+
+const WindowsRenameRequest = struct {
+    allocator: Allocator,
+    buffer: []align(@alignOf(windows.FILE.RENAME_INFORMATION)) u8,
+
+    fn init(
+        allocator: Allocator,
+        root_directory: ?windows.HANDLE,
+        file_name: []const windows.WCHAR,
+        flags: windows.FILE.RENAME_INFORMATION.FLAGS,
+    ) Allocator.Error!WindowsRenameRequest {
+        const buffer = try allocator.alignedAlloc(
+            u8,
+            .of(windows.FILE.RENAME_INFORMATION),
+            windows.FILE.RENAME_INFORMATION.bufferSize(file_name.len),
+        );
+        _ = windows.FILE.RENAME_INFORMATION.initBuffer(buffer, .{
+            .Flags = flags,
+            .RootDirectory = root_directory,
+            .FileName = file_name,
+        });
+        return .{ .allocator = allocator, .buffer = buffer };
+    }
+
+    fn initWtf8(
+        allocator: Allocator,
+        root_directory: ?windows.HANDLE,
+        file_name: []const u8,
+        flags: windows.FILE.RENAME_INFORMATION.FLAGS,
+    ) (Allocator.Error || error{BadPathName})!WindowsRenameRequest {
+        const file_name_len = std.unicode.calcWtf16LeLen(file_name) catch
+            return error.BadPathName;
+        const buffer = try allocator.alignedAlloc(
+            u8,
+            .of(windows.FILE.RENAME_INFORMATION),
+            windows.FILE.RENAME_INFORMATION.bufferSize(file_name_len),
+        );
+        errdefer allocator.free(buffer);
+        const rename_information: *windows.FILE.RENAME_INFORMATION = @ptrCast(buffer.ptr);
+        rename_information.* = .{
+            .Flags = flags,
+            .RootDirectory = root_directory,
+            .FileNameLength = @intCast(file_name_len * @sizeOf(windows.WCHAR)),
+            .FileName = .{},
+        };
+        const destination: [*]windows.WCHAR = @ptrCast(&rename_information.FileName);
+        const written = std.unicode.wtf8ToWtf16Le(destination[0..file_name_len], file_name) catch
+            return error.BadPathName;
+        assert(written == file_name_len);
+        return .{ .allocator = allocator, .buffer = buffer };
+    }
+
+    fn deinit(request: *WindowsRenameRequest) void {
+        request.allocator.free(request.buffer);
+        request.* = undefined;
+    }
+
+    fn information(request: *const WindowsRenameRequest) *windows.FILE.RENAME_INFORMATION {
+        return @ptrCast(@constCast(request.buffer.ptr));
+    }
+
+    fn executeEx(
+        request: *const WindowsRenameRequest,
+        source: windows.HANDLE,
+    ) WindowsRenameExError!void {
+        return request.execute(source, .RenameEx);
+    }
+
+    fn executeLegacy(
+        request: *const WindowsRenameRequest,
+        source: windows.HANDLE,
+    ) WindowsRenameError!void {
+        return request.execute(source, .Rename) catch |failure| switch (failure) {
+            error.OperationUnsupported => unreachable,
+            else => |err| return err,
+        };
+    }
+
+    fn execute(
+        request: *const WindowsRenameRequest,
+        source: windows.HANDLE,
+        information_class: windows.FILE.INFORMATION_CLASS,
+    ) WindowsRenameExError!void {
+        var io_status_block: windows.IO_STATUS_BLOCK = undefined;
+        const information_buffer = request.information().toBuffer();
+        const syscall: Syscall = try .start();
+        while (true) switch (windows.ntdll.NtSetInformationFile(
+            source,
+            &io_status_block,
+            information_buffer.ptr,
+            @intCast(information_buffer.len),
+            information_class,
+        )) {
+            .SUCCESS => return syscall.finish(),
+            .CANCELLED => {
+                try syscall.checkCancel();
+                continue;
+            },
+            .INVALID_PARAMETER, .INVALID_INFO_CLASS, .NOT_SUPPORTED => |status| {
+                if (information_class == .RenameEx) {
+                    return syscall.fail(error.OperationUnsupported);
+                }
+                return syscall.ntstatusBug(status);
+            },
+            .INVALID_HANDLE, .INFO_LENGTH_MISMATCH, .OBJECT_PATH_SYNTAX_BAD => |status| {
+                return syscall.ntstatusBug(status);
+            },
+            .OBJECT_NAME_INVALID => return syscall.fail(error.BadPathName),
+            .OBJECT_NAME_NOT_FOUND, .OBJECT_PATH_NOT_FOUND => {
+                return syscall.fail(error.FileNotFound);
+            },
+            .BAD_NETWORK_PATH, .BAD_NETWORK_NAME => return syscall.fail(error.NetworkNotFound),
+            .NO_MEDIA_IN_DEVICE => return syscall.fail(error.NoDevice),
+            .ACCESS_DENIED => return syscall.fail(error.AccessDenied),
+            .SHARING_VIOLATION,
+            .DELETE_PENDING,
+            .USER_MAPPED_FILE,
+            .CANNOT_BREAK_OPLOCK,
+            .OPLOCK_NOT_GRANTED,
+            => return syscall.fail(error.FileBusy),
+            .NOT_SAME_DEVICE => return syscall.fail(error.CrossDevice),
+            .OBJECT_NAME_COLLISION => return syscall.fail(error.PathAlreadyExists),
+            .DIRECTORY_NOT_EMPTY => return syscall.fail(error.DirNotEmpty),
+            .FILE_IS_A_DIRECTORY => return syscall.fail(error.IsDir),
+            .NOT_A_DIRECTORY => return syscall.fail(error.NotDir),
+            .NO_MEMORY, .INSUFFICIENT_RESOURCES, .COMMITMENT_LIMIT => {
+                return syscall.fail(error.SystemResources);
+            },
+            .DISK_FULL => return syscall.fail(error.NoSpaceLeft),
+            .DISK_QUOTA_EXCEEDED => return syscall.fail(error.DiskQuota),
+            .MEDIA_WRITE_PROTECTED => return syscall.fail(error.ReadOnlyFileSystem),
+            .PIPE_BUSY => return syscall.fail(error.PipeBusy),
+            .VIRUS_INFECTED, .VIRUS_DELETED => return syscall.fail(error.AntivirusInterference),
+            .DEVICE_DATA_ERROR, .IO_DEVICE_ERROR, .FILE_CORRUPT_ERROR => {
+                return syscall.fail(error.HardwareFailure);
+            },
+            else => |status| return syscall.unexpectedNtstatus(status),
+        };
+    }
+};
+
+const WindowsCreateFileOptions = struct {
+    access: windows.ACCESS_MASK,
+    attributes: windows.FILE.ATTRIBUTE = .{ .NORMAL = true },
+    share: windows.FILE.SHARE = .VALID_FLAGS,
+    disposition: windows.FILE.CREATE_DISPOSITION,
+    mode: windows.FILE.MODE,
+};
+
+const WindowsCreateFileRetryAction = union(enum) {
+    not_applicable,
+    exhausted,
+    delay_milliseconds: u32,
+};
+
+fn windowsCreateFileRetryAction(
+    status: windows.NTSTATUS,
+    attempt: u5,
+) WindowsCreateFileRetryAction {
+    return switch (status) {
+        .SHARING_VIOLATION, .DELETE_PENDING => if (attempt >= max_windows_kernel_bug_retries)
+            .exhausted
+        else
+            .{ .delay_milliseconds = (@as(u32, 1) << attempt) >> 1 },
+        else => .not_applicable,
+    };
+}
+
+fn createFileHandleWindows(
+    object_attributes: *const windows.OBJECT.ATTRIBUTES,
+    options: WindowsCreateFileOptions,
+) File.OpenError!windows.HANDLE {
+    var io_status_block: windows.IO_STATUS_BLOCK = undefined;
+    var handle: windows.HANDLE = undefined;
+    var attempt: u5 = 0;
+    var syscall: Syscall = try .start();
+    while (true) switch (windows.ntdll.NtCreateFile(
+        &handle,
+        options.access,
+        object_attributes,
+        &io_status_block,
+        null,
+        options.attributes,
+        options.share,
+        options.disposition,
+        options.mode,
+        null,
+        0,
+    )) {
+        .SUCCESS => {
+            syscall.finish();
+            return handle;
+        },
+        .CANCELLED => {
+            try syscall.checkCancel();
+            continue;
+        },
+        .SHARING_VIOLATION, .DELETE_PENDING => |status| {
+            const action = windowsCreateFileRetryAction(status, attempt);
+            switch (action) {
+                .not_applicable => unreachable,
+                .exhausted => return syscall.fail(error.FileBusy),
+                .delay_milliseconds => |delay_milliseconds| {
+                    syscall.finish();
+                    try parking_sleep.sleep(.{ .duration = .{
+                        .raw = .fromMilliseconds(delay_milliseconds),
+                        .clock = .awake,
+                    } });
+                    attempt += 1;
+                    syscall = try .start();
+                    continue;
+                },
+            }
+        },
+        .OBJECT_NAME_INVALID => return syscall.fail(error.BadPathName),
+        .OBJECT_NAME_NOT_FOUND, .OBJECT_PATH_NOT_FOUND => return syscall.fail(error.FileNotFound),
+        .BAD_NETWORK_PATH, .BAD_NETWORK_NAME => return syscall.fail(error.NetworkNotFound),
+        .NO_MEDIA_IN_DEVICE, .PIPE_NOT_AVAILABLE => return syscall.fail(error.NoDevice),
+        .ACCESS_DENIED => return syscall.fail(error.AccessDenied),
+        .PIPE_BUSY => return syscall.fail(error.PipeBusy),
+        .OBJECT_NAME_COLLISION => return syscall.fail(error.PathAlreadyExists),
+        .FILE_IS_A_DIRECTORY => return syscall.fail(error.IsDir),
+        .NOT_A_DIRECTORY => return syscall.fail(error.NotDir),
+        .USER_MAPPED_FILE => return syscall.fail(error.AccessDenied),
+        .VIRUS_INFECTED, .VIRUS_DELETED => return syscall.fail(error.AntivirusInterference),
+        .DISK_FULL => return syscall.fail(error.NoSpaceLeft),
+        .MEDIA_WRITE_PROTECTED => return syscall.fail(error.ReadOnlyFileSystem),
+        .NO_MEMORY, .INSUFFICIENT_RESOURCES, .COMMITMENT_LIMIT => {
+            return syscall.fail(error.SystemResources);
+        },
+        .TOO_MANY_OPENED_FILES => return syscall.fail(error.ProcessFdQuotaExceeded),
+        .INVALID_PARAMETER, .OBJECT_PATH_SYNTAX_BAD, .INVALID_HANDLE => |status| {
+            return syscall.ntstatusBug(status);
+        },
+        else => |status| return syscall.unexpectedNtstatus(status),
+    };
+}
+
+fn reopenFileHandleWindows(
+    handle: windows.HANDLE,
+    access: windows.ACCESS_MASK,
+    share: windows.FILE.SHARE,
+    flags_and_attributes: windows.DWORD,
+) File.OpenError!windows.HANDLE {
+    const syscall: Syscall = try .start();
+    while (true) {
+        const reopened = windows.kernel32.ReOpenFile(
+            handle,
+            @bitCast(access),
+            @bitCast(share),
+            flags_and_attributes,
+        );
+        if (reopened != windows.INVALID_HANDLE_VALUE) {
+            syscall.finish();
+            return reopened;
+        }
+        switch (windows.GetLastError()) {
+            .OPERATION_ABORTED => {
+                try syscall.checkCancel();
+                continue;
+            },
+            .ACCESS_DENIED => return syscall.fail(error.AccessDenied),
+            .FILE_NOT_FOUND, .PATH_NOT_FOUND => return syscall.fail(error.FileNotFound),
+            .SHARING_VIOLATION => return syscall.fail(error.FileBusy),
+            .TOO_MANY_OPEN_FILES => return syscall.fail(error.ProcessFdQuotaExceeded),
+            .NOT_ENOUGH_MEMORY, .OUTOFMEMORY => return syscall.fail(error.SystemResources),
+            .INVALID_HANDLE, .INVALID_PARAMETER => |win32_error| {
+                return syscall.fail(windows.errorBug(win32_error));
+            },
+            else => |win32_error| return syscall.fail(windows.unexpectedError(win32_error)),
+        }
+    }
+}
+
+fn windowsAtomicStagingBasename(value: u64) [16]windows.WCHAR {
+    const hexadecimal = std.fmt.hex(value);
+    var result: [hexadecimal.len]windows.WCHAR = undefined;
+    for (&result, hexadecimal) |*code_unit, byte| code_unit.* = byte;
+    return result;
+}
+
+fn windowsRenameExSupported(version: *const windows.RTL_OSVERSIONINFOW) bool {
+    return version.dwMajorVersion > 10 or
+        (version.dwMajorVersion == 10 and version.dwBuildNumber >= 17_763);
+}
+
+fn windowsAtomicProviderKind(
+    attributes: windows.FILE.FS_ATTRIBUTE,
+    file_system_name: []const windows.WCHAR,
+) WindowsAtomicNativeOps.ProviderKind {
+    if (attributes.READ_ONLY_VOLUME) return .none;
+    const ntfs_name = std.unicode.wtf8ToWtf16LeStringLiteral("NTFS");
+    if (windows.eqlIgnoreCaseWtf16(file_system_name, ntfs_name)) return .ntfs;
+    inline for (.{ "FAT", "FAT32", "exFAT" }) |fast_fat_name| {
+        if (windows.eqlIgnoreCaseWtf16(
+            file_system_name,
+            std.unicode.wtf8ToWtf16LeStringLiteral(fast_fat_name),
+        )) return .fast_fat;
+    }
+    return .unknown;
+}
+
+fn duplicateDirWindows(dir: Dir) Dir.OpenError!Dir {
+    return dirOpenDirWindows(dir, &.{}, .{});
+}
+
+fn syncFileHandleWindows(handle: windows.HANDLE) File.SyncError!void {
+    var io_status_block: windows.IO_STATUS_BLOCK = undefined;
+    const syscall: Syscall = try .start();
+    while (true) switch (windows.ntdll.NtFlushBuffersFile(handle, &io_status_block)) {
+        .SUCCESS => return syscall.finish(),
+        .CANCELLED => {
+            try syscall.checkCancel();
+            continue;
+        },
+        .INVALID_HANDLE => |status| return syscall.ntstatusBug(status),
+        .ACCESS_DENIED => return syscall.fail(error.AccessDenied),
+        .UNEXPECTED_NETWORK_ERROR => return syscall.fail(error.InputOutput),
+        else => |status| return syscall.unexpectedNtstatus(status),
+    };
+}
+
+const WindowsDeleteError = Dir.DeleteFileError || Dir.DeleteDirError;
+const WindowsDeleteDispositionExError = WindowsDeleteError || error{OperationUnsupported};
+
+fn setDeleteDispositionExWindows(
+    handle: windows.HANDLE,
+) WindowsDeleteDispositionExError!void {
+    var information: windows.FILE.DISPOSITION.INFORMATION.EX = .{ .Flags = .{
+        .DELETE = true,
+        .POSIX_SEMANTICS = true,
+        .IGNORE_READONLY_ATTRIBUTE = true,
+    } };
+    var io_status_block: windows.IO_STATUS_BLOCK = undefined;
+    const syscall: Syscall = try .start();
+    while (true) switch (windows.ntdll.NtSetInformationFile(
+        handle,
+        &io_status_block,
+        &information,
+        @sizeOf(windows.FILE.DISPOSITION.INFORMATION.EX),
+        .DispositionEx,
+    )) {
+        .SUCCESS => return syscall.finish(),
+        .CANCELLED => {
+            try syscall.checkCancel();
+            continue;
+        },
+        .INVALID_PARAMETER, .INVALID_INFO_CLASS, .NOT_SUPPORTED => {
+            syscall.finish();
+            return error.OperationUnsupported;
+        },
+        .INVALID_HANDLE, .INFO_LENGTH_MISMATCH => |status| return syscall.ntstatusBug(status),
+        .CANNOT_DELETE, .MEDIA_WRITE_PROTECTED, .ACCESS_DENIED => {
+            return syscall.fail(error.AccessDenied);
+        },
+        .DIRECTORY_NOT_EMPTY => return syscall.fail(error.DirNotEmpty),
+        .SHARING_VIOLATION, .DELETE_PENDING, .USER_MAPPED_FILE => {
+            return syscall.fail(error.FileBusy);
+        },
+        else => |status| return syscall.unexpectedNtstatus(status),
+    };
+}
+
+fn setDeleteDispositionLegacyWindows(
+    handle: windows.HANDLE,
+) WindowsDeleteError!void {
+    var information: windows.FILE.DISPOSITION.INFORMATION = .{ .DeleteFile = .TRUE };
+    var io_status_block: windows.IO_STATUS_BLOCK = undefined;
+    const syscall: Syscall = try .start();
+    while (true) switch (windows.ntdll.NtSetInformationFile(
+        handle,
+        &io_status_block,
+        &information,
+        @sizeOf(windows.FILE.DISPOSITION.INFORMATION),
+        .Disposition,
+    )) {
+        .SUCCESS => return syscall.finish(),
+        .CANCELLED => {
+            try syscall.checkCancel();
+            continue;
+        },
+        .INVALID_HANDLE, .INVALID_PARAMETER, .INFO_LENGTH_MISMATCH => |status| {
+            return syscall.ntstatusBug(status);
+        },
+        .CANNOT_DELETE, .MEDIA_WRITE_PROTECTED, .ACCESS_DENIED => {
+            return syscall.fail(error.AccessDenied);
+        },
+        .DIRECTORY_NOT_EMPTY => return syscall.fail(error.DirNotEmpty),
+        .SHARING_VIOLATION, .DELETE_PENDING, .USER_MAPPED_FILE => {
+            return syscall.fail(error.FileBusy);
+        },
+        else => |status| return syscall.unexpectedNtstatus(status),
+    };
+}
+
+const WindowsAtomicNativeOps = struct {
+    pub const AtomicHandle = windows.HANDLE;
+    pub const AtomicFileIdentity = windows.LARGE_INTEGER;
+    pub const AtomicDestinationCoordinate = enum {
+        staging,
+        destination,
+    };
+    pub const AtomicPublicationMechanism = enum {
+        rename_ex,
+        hard_link_unnamed,
+    };
+    pub const AtomicPublicationMode = enum {
+        link,
+        replace,
+    };
+    pub const ProviderKind = enum {
+        none,
+        ntfs,
+        fast_fat,
+        unknown,
+    };
+    pub const ProviderDescriptor = struct {
+        kind: ProviderKind,
+        serial: u64,
+        forces_archive_on_publication: bool,
+        rename_ex_supported: bool,
+    };
+    pub const AttributePostcondition = struct {
+        set: u32,
+        clear: u32,
+        preserve: u32,
+    };
+    pub const TimestampPostcondition = struct {
+        token: u64,
+    };
+    pub const AtomicCancellationToken = Io.CancelProtection;
+    pub const AtomicCapabilityKey = struct {
+        provider: ProviderDescriptor,
+        mechanism: AtomicPublicationMechanism,
+        mode: AtomicPublicationMode,
+        required_attribute_postcondition: AttributePostcondition,
+        required_timestamp_postcondition: TimestampPostcondition,
+        required_creation_only: u32,
+    };
+    pub const BasicInformation = struct {
+        attributes: u32,
+        timestamp_token: u64,
+        native: windows.FILE.BASIC_INFORMATION,
+    };
+    pub const AtomicBasicInformation = BasicInformation;
+    pub const AtomicMetadataPlan = struct {
+        staging_create: u32,
+        required_create_only: u32,
+        final_set: u32,
+        final_clear: u32,
+        timestamp_token: u64,
+    };
+    pub const Role = enum {
+        staging_anchor,
+        writer,
+        metadata,
+        publication_abort,
+    };
+    pub const CreationDisposition = enum {
+        none,
+        create,
+        open,
+    };
+    pub const OpenSource = union(enum) {
+        named_path: AtomicDestinationCoordinate,
+        handle_relative: struct {
+            root_handle: AtomicHandle,
+            object_name_empty: bool,
+        },
+    };
+    pub const OpenRequest = struct {
+        role: Role,
+        source: OpenSource,
+        access: u32,
+        share: u32,
+        creation: CreationDisposition,
+        create_attributes: u32,
+    };
+    pub const BasicInformationUpdate = struct {
+        set_attributes: u32,
+        clear_attributes: u32,
+        timestamp_token: u64,
+        combined: bool,
+    };
+
+    pub const atomic_default_metadata_plan: AtomicMetadataPlan = .{
+        .staging_create = 0,
+        .required_create_only = 0,
+        .final_set = 0,
+        .final_clear = 0,
+        .timestamp_token = 0,
+    };
+    pub const atomic_attribute_readonly: u32 = 0x0000_0001;
+    pub const atomic_attribute_archive: u32 = 0x0000_0020;
+    pub const atomic_rollback_readonly_update: BasicInformationUpdate = .{
+        .set_attributes = 0,
+        .clear_attributes = atomic_attribute_readonly,
+        .timestamp_token = 0,
+        .combined = true,
+    };
+
+    allocator: Allocator,
+    threaded: *Threaded,
+    dir: Dir,
+    rename_request: WindowsRenameRequest,
+    staging_basename_hex: u64,
+    pending_timestamps: File.SetTimestampsOptions = .{},
+    expected_timestamp_token: u64 = 0,
+    expected_last_access_time: ?windows.LARGE_INTEGER = null,
+    expected_last_write_time: ?windows.LARGE_INTEGER = null,
+
+    pub fn createStagingIdentity(
+        native_ops: *WindowsAtomicNativeOps,
+        request: OpenRequest,
+    ) Dir.CreateFileAtomicError!AtomicHandle {
+        assert(request.role == .staging_anchor);
+        assert(request.creation == .create);
+        const coordinate = switch (request.source) {
+            .named_path => |coordinate| coordinate,
+            .handle_relative => unreachable,
+        };
+        assert(coordinate == .staging);
+
+        retry_name: while (true) {
+            const staging_path = windowsAtomicStagingBasename(native_ops.staging_basename_hex);
+            const object_name = windows.UNICODE_STRING.init(&staging_path);
+            const object_attributes: windows.OBJECT.ATTRIBUTES = .{
+                .RootDirectory = native_ops.dir.handle,
+                .ObjectName = @constCast(&object_name),
+            };
+            return createFileHandleWindows(&object_attributes, .{
+                .access = @bitCast(request.access),
+                .attributes = @bitCast(request.create_attributes),
+                .share = @bitCast(request.share),
+                .disposition = .CREATE,
+                .mode = .{
+                    .NON_DIRECTORY_FILE = true,
+                    .IO = .SYNCHRONOUS_NONALERT,
+                },
+            }) catch |failure| switch (failure) {
+                error.PathAlreadyExists => {
+                    native_ops.threaded.io().random(@ptrCast(&native_ops.staging_basename_hex));
+                    continue :retry_name;
+                },
+                else => |err| return err,
+            };
+        }
+    }
+
+    pub fn reopenFile(
+        native_ops: *WindowsAtomicNativeOps,
+        request: OpenRequest,
+    ) File.OpenError!AtomicHandle {
+        _ = native_ops;
+        assert(request.creation == .open);
+        const relative = switch (request.source) {
+            .handle_relative => |relative| relative,
+            .named_path => unreachable,
+        };
+        assert(relative.object_name_empty);
+
+        return reopenFileHandleWindows(
+            relative.root_handle,
+            @bitCast(request.access),
+            @bitCast(request.share),
+            0,
+        );
+    }
+
+    pub fn queryCreationRequirements(
+        native_ops: *WindowsAtomicNativeOps,
+        handle: AtomicHandle,
+    ) !u32 {
+        const info = try native_ops.queryBasicInformation(handle);
+        return @bitCast(info.FileAttributes);
+    }
+
+    pub fn queryIdentity(
+        native_ops: *WindowsAtomicNativeOps,
+        handle: AtomicHandle,
+    ) !AtomicFileIdentity {
+        var info: windows.FILE.INTERNAL_INFORMATION = undefined;
+        try native_ops.queryFileInformation(handle, &info, .Internal);
+        return info.IndexNumber;
+    }
+
+    pub fn closeHandle(native_ops: *WindowsAtomicNativeOps, handle: AtomicHandle) !void {
+        _ = native_ops;
+        windows.CloseHandle(handle);
+    }
+
+    pub fn flushWriter(
+        native_ops: *WindowsAtomicNativeOps,
+        handle: AtomicHandle,
+    ) File.SyncError!void {
+        _ = native_ops;
+        return syncFileHandleWindows(handle);
+    }
+
+    pub fn enterCancellationProtection(
+        native_ops: *WindowsAtomicNativeOps,
+    ) !AtomicCancellationToken {
+        return native_ops.threaded.io().swapCancelProtection(.blocked);
+    }
+
+    pub fn restoreCancellationProtection(
+        native_ops: *WindowsAtomicNativeOps,
+        token: AtomicCancellationToken,
+    ) void {
+        _ = native_ops.threaded.io().swapCancelProtection(token);
+    }
+
+    pub fn setFinalBasicInformation(
+        native_ops: *WindowsAtomicNativeOps,
+        handle: AtomicHandle,
+        update: BasicInformationUpdate,
+    ) !void {
+        assert(update.combined);
+        var observed = try native_ops.queryBasicInformation(handle);
+        const original_last_access_time = observed.LastAccessTime;
+        const original_last_write_time = observed.LastWriteTime;
+        const observed_attributes: u32 = @bitCast(observed.FileAttributes);
+        const desired_attributes: windows.FILE.ATTRIBUTE = @bitCast(
+            (observed_attributes & ~update.clear_attributes) | update.set_attributes,
+        );
+        const pending_timestamps = native_ops.pending_timestamps;
+        const now_sys = if (pending_timestamps.access_timestamp == .now or
+            pending_timestamps.modify_timestamp == .now)
+            windows.ntdll.RtlGetSystemTimePrecise()
+        else
+            undefined;
+        const last_access_time: windows.LARGE_INTEGER = switch (pending_timestamps.access_timestamp) {
+            .unchanged => 0,
+            .now => now_sys,
+            .new => |timestamp| windows.toSysTime(timestamp),
+        };
+        const last_write_time: windows.LARGE_INTEGER = switch (pending_timestamps.modify_timestamp) {
+            .unchanged => 0,
+            .now => now_sys,
+            .new => |timestamp| windows.toSysTime(timestamp),
+        };
+        observed.CreationTime = 0;
+        observed.LastAccessTime = last_access_time;
+        observed.LastWriteTime = last_write_time;
+        observed.ChangeTime = 0;
+        observed.FileAttributes = desired_attributes.canonicalForBasicInformation();
+        try native_ops.setBasicInformation(handle, &observed);
+        native_ops.expected_timestamp_token = update.timestamp_token;
+        native_ops.expected_last_access_time = switch (pending_timestamps.access_timestamp) {
+            .unchanged => original_last_access_time,
+            .now, .new => last_access_time,
+        };
+        native_ops.expected_last_write_time = switch (pending_timestamps.modify_timestamp) {
+            .unchanged => original_last_write_time,
+            .now, .new => last_write_time,
+        };
+    }
+
+    pub fn queryFinalBasicInformation(
+        native_ops: *WindowsAtomicNativeOps,
+        handle: AtomicHandle,
+    ) !BasicInformation {
+        const info = try native_ops.queryBasicInformation(handle);
+        if (native_ops.expected_last_access_time) |expected_last_access_time| {
+            if (info.LastAccessTime != expected_last_access_time) {
+                return error.FinalMetadataVerificationFailed;
+            }
+        }
+        if (native_ops.expected_last_write_time) |expected_last_write_time| {
+            if (info.LastWriteTime != expected_last_write_time) {
+                return error.FinalMetadataVerificationFailed;
+            }
+        }
+        return .{
+            .attributes = @bitCast(info.FileAttributes),
+            .timestamp_token = native_ops.expected_timestamp_token,
+            .native = info,
+        };
+    }
+
+    pub fn queryProviderDescriptor(
+        native_ops: *WindowsAtomicNativeOps,
+        handle: AtomicHandle,
+    ) !ProviderDescriptor {
+        const attribute_name_offset = @offsetOf(windows.FILE.FS_ATTRIBUTE_INFORMATION, "FileSystemName");
+        var attribute_bytes align(@alignOf(windows.FILE.FS_ATTRIBUTE_INFORMATION)) =
+            [_]u8{0} ** (attribute_name_offset + windows.MAX_PATH * @sizeOf(windows.WCHAR));
+        try native_ops.queryVolumeInformation(handle, &attribute_bytes, .Attribute);
+        const attribute_info: *const windows.FILE.FS_ATTRIBUTE_INFORMATION = @ptrCast(&attribute_bytes);
+        const file_system_name = attribute_info.getFileSystemName(attribute_bytes.len) orelse
+            return error.Unexpected;
+
+        var volume_bytes align(@alignOf(windows.FILE.FS_VOLUME_INFORMATION)) =
+            [_]u8{0} ** (@offsetOf(windows.FILE.FS_VOLUME_INFORMATION, "VolumeLabel") +
+                windows.MAX_PATH * @sizeOf(windows.WCHAR));
+        try native_ops.queryVolumeInformation(handle, &volume_bytes, .Volume);
+        const volume_info: *const windows.FILE.FS_VOLUME_INFORMATION = @ptrCast(&volume_bytes);
+
+        const file_system_attributes = attribute_info.FileSystemAttributes;
+        const rename_ex_supported = file_system_attributes.SUPPORTS_POSIX_UNLINK_RENAME and
+            windowsRenameExSupported(try windows.runtimeVersion());
+        const kind = windowsAtomicProviderKind(file_system_attributes, file_system_name);
+        return .{
+            .kind = kind,
+            .serial = volume_info.VolumeSerialNumber,
+            .forces_archive_on_publication = kind == .fast_fat,
+            .rename_ex_supported = rename_ex_supported,
+        };
+    }
+
+    pub fn publishNamespace(
+        native_ops: *WindowsAtomicNativeOps,
+        handle: AtomicHandle,
+        destination: AtomicDestinationCoordinate,
+        mechanism: AtomicPublicationMechanism,
+        mode: AtomicPublicationMode,
+    ) !void {
+        assert(destination == .destination);
+        if (mechanism != .rename_ex) return error.OperationUnsupported;
+
+        native_ops.rename_request.executeEx(handle) catch |failure| switch (failure) {
+            error.OperationUnsupported => return error.UnsupportedAtomicMetadataPostcondition,
+            error.PathAlreadyExists => if (mode == .link)
+                return error.PathAlreadyExists
+            else
+                return error.Unexpected,
+            else => |err| return err,
+        };
+    }
+
+    pub fn abortQueryBasicInformation(
+        native_ops: *WindowsAtomicNativeOps,
+        handle: AtomicHandle,
+    ) !BasicInformation {
+        const info = try native_ops.queryBasicInformation(handle);
+        return .{
+            .attributes = @bitCast(info.FileAttributes),
+            .timestamp_token = @bitCast(info.LastWriteTime),
+            .native = info,
+        };
+    }
+
+    pub fn abortClearReadOnly(
+        native_ops: *WindowsAtomicNativeOps,
+        handle: AtomicHandle,
+        observed: BasicInformation,
+        update: BasicInformationUpdate,
+    ) !void {
+        assert(update.combined);
+        var info = observed.native;
+        const observed_attributes: u32 = @bitCast(info.FileAttributes);
+        const desired_attributes: windows.FILE.ATTRIBUTE = @bitCast(
+            (observed_attributes & ~update.clear_attributes) | update.set_attributes,
+        );
+        info.CreationTime = 0;
+        info.LastAccessTime = 0;
+        info.LastWriteTime = 0;
+        info.ChangeTime = 0;
+        info.FileAttributes = desired_attributes.canonicalForBasicInformation();
+        try native_ops.setBasicInformation(handle, &info);
+    }
+
+    pub fn armDispositionEx(
+        native_ops: *WindowsAtomicNativeOps,
+        handle: AtomicHandle,
+    ) (File.Atomic.AbortError || error{ExtendedDispositionUnsupported})!void {
+        _ = native_ops;
+        return setDeleteDispositionExWindows(handle) catch |failure| switch (failure) {
+            error.OperationUnsupported => error.ExtendedDispositionUnsupported,
+            error.DirNotEmpty => error.AccessDenied,
+            else => |err| err,
+        };
+    }
+
+    pub fn armLegacyDisposition(
+        native_ops: *WindowsAtomicNativeOps,
+        handle: AtomicHandle,
+    ) !void {
+        _ = native_ops;
+        return setDeleteDispositionLegacyWindows(handle) catch |failure| switch (failure) {
+            error.DirNotEmpty => error.AccessDenied,
+            else => |err| err,
+        };
+    }
+
+    fn queryFileInformation(
+        native_ops: *WindowsAtomicNativeOps,
+        handle: AtomicHandle,
+        information: anytype,
+        information_class: windows.FILE.INFORMATION_CLASS,
+    ) !void {
+        _ = native_ops;
+        var io_status_block: windows.IO_STATUS_BLOCK = undefined;
+        const syscall: Syscall = try .start();
+        while (true) switch (windows.ntdll.NtQueryInformationFile(
+            handle,
+            &io_status_block,
+            information,
+            @sizeOf(@TypeOf(information.*)),
+            information_class,
+        )) {
+            .SUCCESS => return syscall.finish(),
+            .CANCELLED => {
+                try syscall.checkCancel();
+                continue;
+            },
+            .INVALID_HANDLE, .INVALID_PARAMETER => |status| return syscall.ntstatusBug(status),
+            .ACCESS_DENIED => return syscall.fail(error.AccessDenied),
+            else => |status| return syscall.unexpectedNtstatus(status),
+        };
+    }
+
+    fn queryBasicInformation(
+        native_ops: *WindowsAtomicNativeOps,
+        handle: AtomicHandle,
+    ) !windows.FILE.BASIC_INFORMATION {
+        var info: windows.FILE.BASIC_INFORMATION = undefined;
+        try native_ops.queryFileInformation(handle, &info, .Basic);
+        return info;
+    }
+
+    fn setBasicInformation(
+        native_ops: *WindowsAtomicNativeOps,
+        handle: AtomicHandle,
+        information: *windows.FILE.BASIC_INFORMATION,
+    ) !void {
+        _ = native_ops;
+        var io_status_block: windows.IO_STATUS_BLOCK = undefined;
+        const syscall: Syscall = try .start();
+        while (true) switch (windows.ntdll.NtSetInformationFile(
+            handle,
+            &io_status_block,
+            information,
+            @sizeOf(windows.FILE.BASIC_INFORMATION),
+            .Basic,
+        )) {
+            .SUCCESS => return syscall.finish(),
+            .CANCELLED => {
+                try syscall.checkCancel();
+                continue;
+            },
+            .INVALID_HANDLE, .INVALID_PARAMETER => |status| return syscall.ntstatusBug(status),
+            .ACCESS_DENIED => return syscall.fail(error.AccessDenied),
+            else => |status| return syscall.unexpectedNtstatus(status),
+        };
+    }
+
+    fn queryVolumeInformation(
+        native_ops: *WindowsAtomicNativeOps,
+        handle: AtomicHandle,
+        buffer: []u8,
+        information_class: windows.FS_INFORMATION_CLASS,
+    ) !void {
+        _ = native_ops;
+        var io_status_block: windows.IO_STATUS_BLOCK = undefined;
+        const syscall: Syscall = try .start();
+        while (true) switch (windows.ntdll.NtQueryVolumeInformationFile(
+            handle,
+            &io_status_block,
+            buffer.ptr,
+            @intCast(buffer.len),
+            information_class,
+        )) {
+            .SUCCESS => return syscall.finish(),
+            .CANCELLED => {
+                try syscall.checkCancel();
+                continue;
+            },
+            .INVALID_HANDLE, .INVALID_PARAMETER => |status| return syscall.ntstatusBug(status),
+            .ACCESS_DENIED => return syscall.fail(error.AccessDenied),
+            else => |status| return syscall.unexpectedNtstatus(status),
+        };
+    }
+};
+
+const WindowsAtomicTransaction = AtomicWindows.Transaction(WindowsAtomicNativeOps);
+
+const WindowsAtomicState = struct {
+    native_ops: WindowsAtomicNativeOps,
+    transaction: WindowsAtomicTransaction,
+};
+
+const windows_atomic_ops: File.Atomic.Ops = .{
+    .set_permissions = windowsAtomicSetPermissions,
+    .set_timestamps = windowsAtomicSetTimestamps,
+    .link = windowsAtomicLink,
+    .replace = windowsAtomicReplace,
+    .abort = windowsAtomicAbort,
+    .destroy_terminal = windowsAtomicDestroyTerminal,
+};
+
+fn windowsAtomicState(context: *anyopaque) *WindowsAtomicState {
+    return @ptrCast(@alignCast(context));
+}
+
+fn windowsAtomicSetPermissions(
+    context: *anyopaque,
+    t_io: Io,
+    permissions: File.Permissions,
+) File.Atomic.SetPermissionsError!void {
+    const state = windowsAtomicState(context);
+    assert(state.native_ops.threaded.io().userdata == t_io.userdata);
+    assert(state.transaction.current_phase == .writing);
+    try state.transaction.updateMetadataPlan(
+        try windowsAtomicMetadataPlanWithPermissions(
+            state.transaction.options.metadata_plan,
+            permissions.toAttributes(),
+        ),
+    );
+}
+
+fn windowsAtomicSetTimestamps(
+    context: *anyopaque,
+    t_io: Io,
+    options: File.SetTimestampsOptions,
+) File.Atomic.SetTimestampsError!void {
+    const state = windowsAtomicState(context);
+    assert(state.native_ops.threaded.io().userdata == t_io.userdata);
+    assert(state.transaction.current_phase == .writing);
+    try state.transaction.updateMetadataPlan(windowsAtomicMetadataPlanWithTimestamps(
+        state.transaction.options.metadata_plan,
+        options,
+    ));
+    state.native_ops.pending_timestamps = options;
+}
+
+fn windowsAtomicLink(context: *anyopaque, t_io: Io) File.Atomic.LinkError!void {
+    const state = windowsAtomicState(context);
+    assert(state.native_ops.threaded.io().userdata == t_io.userdata);
+    assert(state.transaction.options.mode == .link);
+    return state.transaction.finalize();
+}
+
+fn windowsAtomicReplace(context: *anyopaque, t_io: Io) File.Atomic.ReplaceError!void {
+    const state = windowsAtomicState(context);
+    assert(state.native_ops.threaded.io().userdata == t_io.userdata);
+    assert(state.transaction.options.mode == .replace);
+    return state.transaction.finalize() catch |err| switch (err) {
+        error.PathAlreadyExists, error.OperationUnsupported => return error.Unexpected,
+        else => |failure| return failure,
+    };
+}
+
+fn windowsAtomicAbort(context: *anyopaque, t_io: Io) File.Atomic.AbortError!void {
+    const state = windowsAtomicState(context);
+    assert(state.native_ops.threaded.io().userdata == t_io.userdata);
+    return state.transaction.abort() catch |err| switch (err) {
+        error.ExtendedDispositionUnsupported => unreachable,
+        else => |failure| return failure,
+    };
+}
+
+fn windowsAtomicDestroyTerminal(context: *anyopaque, t_io: Io) void {
+    const state = windowsAtomicState(context);
+    assert(state.transaction.current_phase == .published or state.transaction.current_phase == .aborted);
+    assert(state.transaction.staging_anchor == null);
+    assert(state.transaction.metadata == null);
+    assert(state.transaction.publication_abort == null);
+    assert(state.transaction.writer == null);
+    state.native_ops.dir.close(t_io);
+    const allocator = state.native_ops.allocator;
+    state.native_ops.rename_request.deinit();
+    allocator.destroy(state);
+}
+
+fn windowsAtomicMetadataPlanWithPermissions(
+    current: WindowsAtomicNativeOps.AtomicMetadataPlan,
+    attributes: windows.FILE.ATTRIBUTE,
+) File.Atomic.SetPermissionsError!WindowsAtomicNativeOps.AtomicMetadataPlan {
+    const requested = windowsAtomicMetadataPlanFromAttributes(attributes);
+    if (requested.required_create_only & current.required_create_only !=
+        requested.required_create_only)
+    {
+        return error.UnsupportedAtomicMetadataPostcondition;
+    }
+
+    var updated = current;
+    updated.final_set = requested.final_set;
+    updated.final_clear = requested.final_clear;
+    return updated;
+}
+
+fn windowsAtomicMetadataPlanWithTimestamps(
+    current: WindowsAtomicNativeOps.AtomicMetadataPlan,
+    options: File.SetTimestampsOptions,
+) WindowsAtomicNativeOps.AtomicMetadataPlan {
+    var updated = current;
+    switch (options.modify_timestamp) {
+        .unchanged => updated.timestamp_token = 0,
+        .now => unreachable,
+        .new => |timestamp| {
+            updated.timestamp_token = @bitCast(windows.toSysTime(timestamp));
+        },
+    }
+    return updated;
+}
+
+fn windowsAtomicMetadataPlanFromAttributes(
+    attributes: windows.FILE.ATTRIBUTE,
+) WindowsAtomicNativeOps.AtomicMetadataPlan {
+    const attribute_bits: u32 = @bitCast(attributes);
+    const create_only_attributes: u32 = @bitCast(
+        windows.FILE.ATTRIBUTE.GENERIC_CREATE_ONLY_FLAGS,
+    );
+    const mutable_attributes: u32 = @bitCast(
+        windows.FILE.ATTRIBUTE.BASIC_INFORMATION_MUTABLE_FLAGS,
+    );
+    const required_create_only = attribute_bits & create_only_attributes;
+    const final_set = attribute_bits & mutable_attributes;
+    const normal_command: u32 = @bitCast(windows.FILE.ATTRIBUTE{ .NORMAL = true });
+    return .{
+        .staging_create = if (required_create_only == 0) normal_command else required_create_only,
+        .required_create_only = required_create_only,
+        .final_set = final_set,
+        .final_clear = mutable_attributes & ~final_set,
+        .timestamp_token = 0,
+    };
+}
+
+fn windowsAtomicFileInit(
+    t: *Threaded,
+    t_io: Io,
+    destination_path: []const u8,
+    permissions: File.Permissions,
+    transaction_dir: Dir,
+    mode: File.Atomic.PublicationMode,
+) Dir.CreateFileAtomicError!File.Atomic.OwnedResult(File.Atomic) {
+    var dir_owned = true;
+    errdefer if (dir_owned) transaction_dir.close(t_io);
+
+    const state = try t.allocator.create(WindowsAtomicState);
+    var state_owned = true;
+    errdefer if (state_owned) t.allocator.destroy(state);
+
+    var rename_request = try WindowsRenameRequest.initWtf8(
+        t.allocator,
+        transaction_dir.handle,
+        destination_path,
+        .{
+            .REPLACE_IF_EXISTS = mode == .replace,
+            .POSIX_SEMANTICS = true,
+            .IGNORE_READONLY_ATTRIBUTE = true,
+        },
+    );
+    var rename_request_owned = true;
+    errdefer if (rename_request_owned) rename_request.deinit();
+
+    var random_integer: u64 = undefined;
+    t_io.random(@ptrCast(&random_integer));
+    state.* = .{
+        .native_ops = .{
+            .allocator = t.allocator,
+            .threaded = t,
+            .dir = transaction_dir,
+            .rename_request = rename_request,
+            .staging_basename_hex = random_integer,
+        },
+        .transaction = undefined,
+    };
+    const transaction_options: WindowsAtomicTransaction.InitOptions = .{
+        .metadata_plan = windowsAtomicMetadataPlanFromAttributes(permissions.toAttributes()),
+        .destination = .destination,
+        .mechanism = .rename_ex,
+        .mode = switch (mode) {
+            .link => .link,
+            .replace => .replace,
+        },
+    };
+    state.transaction = WindowsAtomicTransaction.init(&state.native_ops, transaction_options);
+
+    var owner: File.Atomic.Owner = .{
+        .context = state,
+        .ops = &windows_atomic_ops,
+        .io = t_io,
+    };
+    dir_owned = false;
+    state_owned = false;
+    rename_request_owned = false;
+
+    state.transaction.setup() catch |setup_error| {
+        switch (File.Atomic.abortOwner(&owner, t_io, setup_error)) {
+            .aborted => |aborted| {
+                var terminal = aborted.terminal;
+                terminal.deinit(t_io);
+                return setup_error;
+            },
+            .abort_failed => |failure| return .{ .abort_failed = failure },
+        }
+    };
+
+    return .{ .value = File.Atomic.initBackend(.{
+        .handle = state.transaction.writer.?,
+        .flags = .{ .nonblocking = false },
+    }, owner) };
+}
+
+fn dirCreateFileAtomicWindows(
     userdata: ?*anyopaque,
     dir: Dir,
     dest_path: []const u8,
     options: Dir.CreateFileAtomicOptions,
-) Dir.CreateFileAtomicError!File.Atomic {
+) Dir.CreateFileAtomicError!File.Atomic.OwnedResult(File.Atomic) {
+    const t: *Threaded = @ptrCast(@alignCast(userdata));
+    const t_io = io(t);
+    const mode: File.Atomic.PublicationMode = if (options.replace) .replace else .link;
+
+    if (Dir.path.dirname(dest_path)) |dirname| {
+        const transaction_dir = if (options.make_path)
+            dir.createDirPathOpen(t_io, dirname, .{}) catch |err| switch (err) {
+                error.IsDir,
+                error.Streaming,
+                error.DiskQuota,
+                error.PathAlreadyExists,
+                error.LinkQuotaExceeded,
+                error.PipeBusy,
+                error.FileTooBig,
+                error.FileLocksUnsupported,
+                error.DeviceBusy,
+                => return error.Unexpected,
+                else => |failure| return failure,
+            }
+        else
+            try dir.openDir(t_io, dirname, .{});
+        return windowsAtomicFileInit(
+            t,
+            t_io,
+            Dir.path.basename(dest_path),
+            options.permissions,
+            transaction_dir,
+            mode,
+        );
+    }
+
+    const transaction_dir = try duplicateDirWindows(dir);
+    return windowsAtomicFileInit(
+        t,
+        t_io,
+        dest_path,
+        options.permissions,
+        transaction_dir,
+        mode,
+    );
+}
+
+const dirCreateFileAtomic = switch (native_os) {
+    .windows => dirCreateFileAtomicWindows,
+    else => dirCreateFileAtomicPortable,
+};
+
+fn dirCreateFileAtomicPortable(
+    userdata: ?*anyopaque,
+    dir: Dir,
+    dest_path: []const u8,
+    options: Dir.CreateFileAtomicOptions,
+) Dir.CreateFileAtomicError!File.Atomic.OwnedResult(File.Atomic) {
     const t: *Threaded = @ptrCast(@alignCast(userdata));
     const t_io = io(t);
 
@@ -4667,24 +5749,36 @@ fn dirCreateFileAtomic(
         var path_buffer: [posix.PATH_MAX]u8 = undefined;
         const sub_path_posix = try pathToPosix(dest_dirname orelse ".", &path_buffer);
 
+        const transaction_dir = try dir.openDir(t_io, dest_dirname orelse ".", .{});
+        var transaction_dir_owned = true;
+        defer if (transaction_dir_owned) transaction_dir.close(t_io);
+        var preparation = try File.Atomic.preparePortable(
+            t.allocator,
+            t_io,
+            Dir.path.basename(dest_path),
+            .link,
+        );
+        var preparation_owned = true;
+        defer if (preparation_owned) preparation.deinit();
+
         const syscall: Syscall = try .start();
         while (true) {
             const rc = openat_sym(dir.handle, sub_path_posix, flags, options.permissions.toMode());
             switch (posix.errno(rc)) {
                 .SUCCESS => {
                     syscall.finish();
-                    return .{
-                        .file = .{
-                            .handle = @intCast(rc),
-                            .flags = .{ .nonblocking = false },
-                        },
-                        .file_basename_hex = 0,
-                        .dest_sub_path = dest_path,
-                        .file_open = true,
-                        .file_exists = false,
-                        .close_dir_on_deinit = false,
-                        .dir = dir,
+                    const file: File = .{
+                        .handle = @intCast(rc),
+                        .flags = .{ .nonblocking = false },
                     };
+                    transaction_dir_owned = false;
+                    preparation_owned = false;
+                    return .{ .value = preparation.finish(
+                        file,
+                        transaction_dir,
+                        0,
+                        false,
+                    ) };
                 },
                 .INTR => {
                     try syscall.checkCancel();
@@ -4736,10 +5830,24 @@ fn dirCreateFileAtomic(
         else
             try dir.openDir(t_io, dirname, .{});
 
-        return atomicFileInit(t_io, Dir.path.basename(dest_path), options.permissions, new_dir, true);
+        return atomicFileInit(
+            t_io,
+            Dir.path.basename(dest_path),
+            options.permissions,
+            new_dir,
+            true,
+            if (options.replace) .replace else .link,
+        );
     }
 
-    return atomicFileInit(t_io, dest_path, options.permissions, dir, false);
+    return atomicFileInit(
+        t_io,
+        dest_path,
+        options.permissions,
+        dir,
+        false,
+        if (options.replace) .replace else .link,
+    );
 }
 
 fn atomicFileInit(
@@ -4748,7 +5856,25 @@ fn atomicFileInit(
     permissions: File.Permissions,
     dir: Dir,
     close_dir_on_deinit: bool,
-) Dir.CreateFileAtomicError!File.Atomic {
+    mode: File.Atomic.PublicationMode,
+) Dir.CreateFileAtomicError!File.Atomic.OwnedResult(File.Atomic) {
+    const transaction_dir = if (close_dir_on_deinit)
+        dir
+    else
+        try dir.openDir(t_io, ".", .{});
+    var transaction_dir_owned = true;
+    errdefer if (transaction_dir_owned) transaction_dir.close(t_io);
+
+    const t: *Threaded = @ptrCast(@alignCast(t_io.userdata));
+    var preparation = try File.Atomic.preparePortable(
+        t.allocator,
+        t_io,
+        dest_basename,
+        mode,
+    );
+    var preparation_owned = true;
+    errdefer if (preparation_owned) preparation.deinit();
+
     while (true) {
         var random_integer: u64 = undefined;
         t_io.random(@ptrCast(&random_integer));
@@ -4768,15 +5894,14 @@ fn atomicFileInit(
 
             else => |e| return e,
         };
-        return .{
-            .file = file,
-            .file_basename_hex = random_integer,
-            .dest_sub_path = dest_basename,
-            .file_open = true,
-            .file_exists = true,
-            .close_dir_on_deinit = close_dir_on_deinit,
-            .dir = dir,
-        };
+        transaction_dir_owned = false;
+        preparation_owned = false;
+        return .{ .value = preparation.finish(
+            file,
+            transaction_dir,
+            random_integer,
+            true,
+        ) };
     }
 }
 
@@ -5006,97 +6131,26 @@ pub fn dirOpenFileWtf16(
     if (!allow_directory and std.mem.eql(u16, sub_path_w, &.{ '.', '.' })) return error.IsDir;
     const w = windows;
 
-    var io_status_block: w.IO_STATUS_BLOCK = undefined;
-    var attempt: u5 = 0;
-    var syscall: Syscall = try .start();
-    const handle = while (true) {
-        var result: w.HANDLE = undefined;
-        switch (w.ntdll.NtCreateFile(
-            &result,
-            .{
-                .STANDARD = .{ .SYNCHRONIZE = true },
-                .GENERIC = .{
-                    .READ = flags.isRead(),
-                    .WRITE = flags.isWrite(),
-                },
-            },
-            &.{
-                .RootDirectory = dir_handle,
-                .ObjectName = @constCast(&w.UNICODE_STRING.init(sub_path_w)),
-            },
-            &io_status_block,
-            null,
-            .{ .NORMAL = true },
-            .VALID_FLAGS,
-            .OPEN,
-            .{
-                .IO = if (flags.follow_symlinks) .SYNCHRONOUS_NONALERT else .ASYNCHRONOUS,
-                .NON_DIRECTORY_FILE = !allow_directory,
-                .OPEN_REPARSE_POINT = !flags.follow_symlinks,
-            },
-            null,
-            0,
-        )) {
-            .SUCCESS => {
-                syscall.finish();
-                break result;
-            },
-            .OBJECT_NAME_INVALID => return syscall.fail(error.BadPathName),
-            .OBJECT_NAME_NOT_FOUND => return syscall.fail(error.FileNotFound),
-            .OBJECT_PATH_NOT_FOUND => return syscall.fail(error.FileNotFound),
-            .BAD_NETWORK_PATH => return syscall.fail(error.NetworkNotFound), // \\server was not found
-            .BAD_NETWORK_NAME => return syscall.fail(error.NetworkNotFound), // \\server was found but \\server\share wasn't
-            .NO_MEDIA_IN_DEVICE => return syscall.fail(error.NoDevice),
-            .INVALID_PARAMETER => |err| return syscall.ntstatusBug(err),
-            .CANCELLED => {
-                try syscall.checkCancel();
-                continue;
-            },
-            .SHARING_VIOLATION => {
-                // This occurs if the file attempting to be opened is a running
-                // executable. However, there's a kernel bug: the error may be
-                // incorrectly returned for an indeterminate amount of time
-                // after an executable file is closed. Here we work around the
-                // kernel bug with retry attempts.
-                syscall.finish();
-                if (max_windows_kernel_bug_retries - attempt == 0) return error.FileBusy;
-                try parking_sleep.sleep(.{ .duration = .{
-                    .raw = .fromMilliseconds((@as(u32, 1) << attempt) >> 1),
-                    .clock = .awake,
-                } });
-                attempt += 1;
-                syscall = try .start();
-                continue;
-            },
-            .ACCESS_DENIED => return syscall.fail(error.AccessDenied),
-            .PIPE_BUSY => return syscall.fail(error.PipeBusy),
-            .PIPE_NOT_AVAILABLE => return syscall.fail(error.NoDevice),
-            .OBJECT_PATH_SYNTAX_BAD => |err| return syscall.ntstatusBug(err),
-            .OBJECT_NAME_COLLISION => return syscall.fail(error.PathAlreadyExists),
-            .FILE_IS_A_DIRECTORY => return syscall.fail(error.IsDir),
-            .NOT_A_DIRECTORY => return syscall.fail(error.NotDir),
-            .USER_MAPPED_FILE => return syscall.fail(error.AccessDenied),
-            .INVALID_HANDLE => |err| return syscall.ntstatusBug(err),
-            .DELETE_PENDING => {
-                // This error means that there *was* a file in this location on
-                // the file system, but it was deleted. However, the OS is not
-                // finished with the deletion operation, and so this CreateFile
-                // call has failed. Here, we simulate the kernel bug being
-                // fixed by sleeping and retrying until the error goes away.
-                syscall.finish();
-                if (max_windows_kernel_bug_retries - attempt == 0) return error.FileBusy;
-                try parking_sleep.sleep(.{ .duration = .{
-                    .raw = .fromMilliseconds((@as(u32, 1) << attempt) >> 1),
-                    .clock = .awake,
-                } });
-                attempt += 1;
-                syscall = try .start();
-                continue;
-            },
-            .VIRUS_INFECTED, .VIRUS_DELETED => return syscall.fail(error.AntivirusInterference),
-            else => |rc| return syscall.unexpectedNtstatus(rc),
-        }
+    const object_name = w.UNICODE_STRING.init(sub_path_w);
+    const object_attributes: w.OBJECT.ATTRIBUTES = .{
+        .RootDirectory = dir_handle,
+        .ObjectName = @constCast(&object_name),
     };
+    const handle = try createFileHandleWindows(&object_attributes, .{
+        .access = .{
+            .STANDARD = .{ .SYNCHRONIZE = true },
+            .GENERIC = .{
+                .READ = flags.isRead(),
+                .WRITE = flags.isWrite(),
+            },
+        },
+        .disposition = .OPEN,
+        .mode = .{
+            .IO = if (flags.follow_symlinks) .SYNCHRONOUS_NONALERT else .ASYNCHRONOUS,
+            .NON_DIRECTORY_FILE = !allow_directory,
+            .OPEN_REPARSE_POINT = !flags.follow_symlinks,
+        },
+    });
     errdefer w.CloseHandle(handle);
 
     const exclusive = switch (flags.lock) {
@@ -5107,7 +6161,8 @@ pub fn dirOpenFileWtf16(
         .shared => false,
         .exclusive => true,
     };
-    syscall = try .start();
+    var io_status_block: w.IO_STATUS_BLOCK = undefined;
+    var syscall: Syscall = try .start();
     while (true) switch (w.ntdll.NtLockFile(
         handle,
         null,
@@ -7176,82 +8231,10 @@ fn dirDeleteWindows(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8, remov
     }
     defer w.CloseHandle(tmp_handle);
 
-    // FileDispositionInformationEx has varying levels of support:
-    // - FILE_DISPOSITION_INFORMATION_EX requires >= win10_rs1
-    //   (INVALID_INFO_CLASS is returned if not supported)
-    // - Requires the NTFS filesystem
-    //   (on filesystems like FAT32, INVALID_PARAMETER is returned)
-    // - FILE_DISPOSITION_POSIX_SEMANTICS requires >= win10_rs1
-    // - FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE requires >= win10_rs5
-    //   (NOT_SUPPORTED is returned if a flag is unsupported)
-    //
-    // The strategy here is just to try using FileDispositionInformationEx and fall back to
-    // FileDispositionInformation if the return value lets us know that some aspect of it is not supported.
-    const rc = rc: {
-        // Deletion with posix semantics if the filesystem supports it.
-        var info: w.FILE.DISPOSITION.INFORMATION.EX = .{ .Flags = .{
-            .DELETE = true,
-            .POSIX_SEMANTICS = true,
-            .IGNORE_READONLY_ATTRIBUTE = true,
-        } };
-
-        const syscall: Syscall = try .start();
-        while (true) switch (w.ntdll.NtSetInformationFile(
-            tmp_handle,
-            &io_status_block,
-            &info,
-            @sizeOf(w.FILE.DISPOSITION.INFORMATION.EX),
-            .DispositionEx,
-        )) {
-            .CANCELLED => {
-                try syscall.checkCancel();
-                continue;
-            },
-            // The filesystem does not support FileDispositionInformationEx
-            .INVALID_PARAMETER,
-            // The operating system does not support FileDispositionInformationEx
-            .INVALID_INFO_CLASS,
-            // The operating system does not support one of the flags
-            .NOT_SUPPORTED,
-            => break, // use fallback path below; `syscall` still active
-
-            // For all other statuses, fall down to the switch below to handle them.
-            else => |rc| {
-                syscall.finish();
-                break :rc rc;
-            },
-        };
-
-        // Deletion with file pending semantics, which requires waiting or moving
-        // files to get them removed (from here).
-        var file_dispo: w.FILE.DISPOSITION.INFORMATION = .{ .DeleteFile = .TRUE };
-
-        while (true) switch (w.ntdll.NtSetInformationFile(
-            tmp_handle,
-            &io_status_block,
-            &file_dispo,
-            @sizeOf(w.FILE.DISPOSITION.INFORMATION),
-            .Disposition,
-        )) {
-            .CANCELLED => {
-                try syscall.checkCancel();
-                continue;
-            },
-            else => |rc| {
-                syscall.finish();
-                break :rc rc;
-            },
-        };
+    setDeleteDispositionExWindows(tmp_handle) catch |failure| switch (failure) {
+        error.OperationUnsupported => try setDeleteDispositionLegacyWindows(tmp_handle),
+        else => |err| return err,
     };
-    switch (rc) {
-        .SUCCESS => {},
-        .DIRECTORY_NOT_EMPTY => return error.DirNotEmpty,
-        .INVALID_PARAMETER => |err| return w.statusBug(err),
-        .CANNOT_DELETE => return error.AccessDenied,
-        .MEDIA_WRITE_PROTECTED => return error.AccessDenied,
-        .ACCESS_DENIED => return error.AccessDenied,
-        else => return w.unexpectedStatus(rc),
-    }
 }
 
 fn dirDeleteDirWasi(userdata: ?*anyopaque, dir: Dir, sub_path: []const u8) Dir.DeleteDirError!void {
@@ -7357,8 +8340,7 @@ fn dirRenameWindows(
     new_sub_path: []const u8,
 ) Dir.RenameError!void {
     const t: *Threaded = @ptrCast(@alignCast(userdata));
-    _ = t;
-    return dirRenameWindowsInner(old_dir, old_sub_path, new_dir, new_sub_path, true) catch |err| switch (err) {
+    return dirRenameWindowsInner(t.allocator, old_dir, old_sub_path, new_dir, new_sub_path, true) catch |err| switch (err) {
         error.PathAlreadyExists => return error.Unexpected,
         error.OperationUnsupported => return error.Unexpected,
         else => |e| return e,
@@ -7373,7 +8355,7 @@ fn dirRenamePreserve(
     new_sub_path: []const u8,
 ) Dir.RenamePreserveError!void {
     const t: *Threaded = @ptrCast(@alignCast(userdata));
-    if (is_windows) return dirRenameWindowsInner(old_dir, old_sub_path, new_dir, new_sub_path, false);
+    if (is_windows) return dirRenameWindowsInner(t.allocator, old_dir, old_sub_path, new_dir, new_sub_path, false);
     if (native_os == .linux) return dirRenamePreserveLinux(old_dir, old_sub_path, new_dir, new_sub_path);
     // Make a hard link then delete the original.
     try dirHardLink(t, old_dir, old_sub_path, new_dir, new_sub_path, .{ .follow_symlinks = false });
@@ -7383,6 +8365,7 @@ fn dirRenamePreserve(
 }
 
 fn dirRenameWindowsInner(
+    allocator: Allocator,
     old_dir: Dir,
     old_sub_path: []const u8,
     new_dir: Dir,
@@ -7399,7 +8382,6 @@ fn dirRenameWindowsInner(
         if (OpenFile(old_path_w, .{
             .dir = old_dir.handle,
             .access_mask = .{
-                .GENERIC = .{ .WRITE = true },
                 .STANDARD = .{
                     .RIGHTS = .{ .DELETE = true },
                     .SYNCHRONIZE = true,
@@ -7417,83 +8399,31 @@ fn dirRenameWindowsInner(
     };
     defer w.CloseHandle(src_fd);
 
-    var rc: w.NTSTATUS = undefined;
-    // FileRenameInformationEx has varying levels of support:
-    // - FILE_RENAME_INFORMATION_EX requires >= win10_rs1
-    //   (INVALID_INFO_CLASS is returned if not supported)
-    // - Requires the NTFS filesystem
-    //   (on filesystems like FAT32, INVALID_PARAMETER is returned)
-    // - FILE_RENAME_POSIX_SEMANTICS requires >= win10_rs1
-    // - FILE_RENAME_IGNORE_READONLY_ATTRIBUTE requires >= win10_rs5
-    //   (NOT_SUPPORTED is returned if a flag is unsupported)
-    //
-    // The strategy here is just to try using FileRenameInformationEx and fall back to
-    // FileRenameInformation if the return value lets us know that some aspect of it is not supported.
-    const need_fallback = need_fallback: {
-        var rename_info: w.FILE.RENAME_INFORMATION = .init(.{
-            .Flags = .{
-                .REPLACE_IF_EXISTS = replace_if_exists,
-                .POSIX_SEMANTICS = true,
-                .IGNORE_READONLY_ATTRIBUTE = true,
-            },
-            .RootDirectory = if (Dir.path.isAbsoluteWindowsWtf16(new_path_w)) null else new_dir.handle,
-            .FileName = new_path_w,
-        });
-        var io_status_block: w.IO_STATUS_BLOCK = undefined;
-        const rename_info_buf = rename_info.toBuffer();
-        rc = w.ntdll.NtSetInformationFile(
-            src_fd,
-            &io_status_block,
-            rename_info_buf.ptr,
-            @intCast(rename_info_buf.len),
-            .RenameEx,
-        );
-        switch (rc) {
-            .SUCCESS => return,
-            // The filesystem does not support FileDispositionInformationEx
-            .INVALID_PARAMETER,
-            // The operating system does not support FileDispositionInformationEx
-            .INVALID_INFO_CLASS,
-            // The operating system does not support one of the flags
-            .NOT_SUPPORTED,
-            => break :need_fallback true,
-            // For all other statuses, fall down to the switch below to handle them.
-            else => break :need_fallback false,
-        }
+    const root_directory = if (Dir.path.isAbsoluteWindowsWtf16(new_path_w)) null else new_dir.handle;
+    var extended_request = WindowsRenameRequest.init(
+        allocator,
+        root_directory,
+        new_path_w,
+        .{
+            .REPLACE_IF_EXISTS = replace_if_exists,
+            .POSIX_SEMANTICS = true,
+            .IGNORE_READONLY_ATTRIBUTE = true,
+        },
+    ) catch return error.SystemResources;
+    defer extended_request.deinit();
+    extended_request.executeEx(src_fd) catch |failure| switch (failure) {
+        error.OperationUnsupported => {
+            var legacy_request = WindowsRenameRequest.init(
+                allocator,
+                root_directory,
+                new_path_w,
+                .{ .REPLACE_IF_EXISTS = replace_if_exists },
+            ) catch return error.SystemResources;
+            defer legacy_request.deinit();
+            try legacy_request.executeLegacy(src_fd);
+        },
+        else => |err| return err,
     };
-
-    if (need_fallback) {
-        var rename_info: w.FILE.RENAME_INFORMATION = .init(.{
-            .Flags = .{ .REPLACE_IF_EXISTS = replace_if_exists },
-            .RootDirectory = if (Dir.path.isAbsoluteWindowsWtf16(new_path_w)) null else new_dir.handle,
-            .FileName = new_path_w,
-        });
-        var io_status_block: w.IO_STATUS_BLOCK = undefined;
-        const rename_info_buf = rename_info.toBuffer();
-        rc = w.ntdll.NtSetInformationFile(
-            src_fd,
-            &io_status_block,
-            rename_info_buf.ptr,
-            @intCast(rename_info_buf.len),
-            .Rename,
-        );
-    }
-
-    switch (rc) {
-        .SUCCESS => {},
-        .INVALID_HANDLE => |err| return w.statusBug(err),
-        .INVALID_PARAMETER => |err| return w.statusBug(err),
-        .OBJECT_PATH_SYNTAX_BAD => |err| return w.statusBug(err),
-        .ACCESS_DENIED => return error.AccessDenied,
-        .OBJECT_NAME_NOT_FOUND => return error.FileNotFound,
-        .OBJECT_PATH_NOT_FOUND => return error.FileNotFound,
-        .NOT_SAME_DEVICE => return error.CrossDevice,
-        .OBJECT_NAME_COLLISION => return error.PathAlreadyExists,
-        .DIRECTORY_NOT_EMPTY => return error.DirNotEmpty,
-        .FILE_IS_A_DIRECTORY => return error.IsDir,
-        .NOT_A_DIRECTORY => return error.NotDir,
-        else => return w.unexpectedStatus(rc),
-    }
 }
 
 fn dirRenameWasi(
@@ -8498,22 +9428,7 @@ const fileSync = switch (native_os) {
 fn fileSyncWindows(userdata: ?*anyopaque, file: File) File.SyncError!void {
     const t: *Threaded = @ptrCast(@alignCast(userdata));
     _ = t;
-
-    var io_status_block: windows.IO_STATUS_BLOCK = undefined;
-    const syscall: Syscall = try .start();
-    while (true) {
-        switch (windows.ntdll.NtFlushBuffersFile(file.handle, &io_status_block)) {
-            .SUCCESS => break syscall.finish(),
-            .CANCELLED => {
-                try syscall.checkCancel();
-                continue;
-            },
-            .INVALID_HANDLE => unreachable,
-            .ACCESS_DENIED => return syscall.fail(error.AccessDenied), // a sync was performed but the system couldn't update the access time
-            .UNEXPECTED_NETWORK_ERROR => return syscall.fail(error.InputOutput),
-            else => |status| return syscall.unexpectedNtstatus(status),
-        }
-    }
+    return syncFileHandleWindows(file.handle);
 }
 
 fn fileSyncPosix(userdata: ?*anyopaque, file: File) File.SyncError!void {
@@ -8920,7 +9835,7 @@ fn fileSetPermissions(userdata: ?*anyopaque, file: File, permissions: File.Permi
                 .LastAccessTime = 0,
                 .LastWriteTime = 0,
                 .ChangeTime = 0,
-                .FileAttributes = permissions.toAttributes(),
+                .FileAttributes = permissions.toAttributes().canonicalForSet(),
             };
             const syscall: Syscall = try .start();
             while (true) switch (windows.ntdll.NtSetInformationFile(
@@ -17271,6 +18186,297 @@ test {
     _ = @import("Threaded/test.zig");
 }
 
+test "File.Atomic Windows metadata plan preserves operation timing" {
+    const attributes: windows.FILE.ATTRIBUTE = .{
+        .READONLY = true,
+        .HIDDEN = true,
+        .SYSTEM = true,
+        .ARCHIVE = true,
+        .TEMPORARY = true,
+        .OFFLINE = true,
+        .NOT_CONTENT_INDEXED = true,
+        .ENCRYPTED = true,
+    };
+    const plan = windowsAtomicMetadataPlanFromAttributes(attributes);
+    try std.testing.expectEqual(
+        @as(u32, 0x0000_4000),
+        plan.staging_create,
+    );
+    try std.testing.expectEqual(
+        @as(u32, 0x0000_4000),
+        plan.required_create_only,
+    );
+    try std.testing.expectEqual(
+        @as(u32, 0x0000_3127),
+        plan.final_set,
+    );
+    try std.testing.expectEqual(
+        @as(u32, 0),
+        plan.final_clear & 0x0000_3127,
+    );
+    try std.testing.expect(plan.final_set & 0x0000_1100 == 0x0000_1100);
+    try std.testing.expectEqual(@as(u64, 0), plan.timestamp_token);
+
+    const encrypted_only = windowsAtomicMetadataPlanFromAttributes(.{ .ENCRYPTED = true });
+    try std.testing.expectEqual(@as(u32, 0), encrypted_only.final_set);
+    try std.testing.expectEqual(@as(u32, 0), encrypted_only.final_set & 0x0000_0080);
+
+    const normal_only = windowsAtomicMetadataPlanFromAttributes(.{ .NORMAL = true });
+    try std.testing.expectEqual(@as(u32, 0x0000_0080), normal_only.staging_create);
+    try std.testing.expectEqual(@as(u32, 0), normal_only.final_set);
+    try std.testing.expectEqual(@as(u32, 0), normal_only.required_create_only);
+
+    const modify_timestamp = Io.Timestamp.fromNanoseconds(123_456_789);
+    const timestamped = windowsAtomicMetadataPlanWithTimestamps(normal_only, .{
+        .modify_timestamp = .{ .new = modify_timestamp },
+    });
+    try std.testing.expectEqual(
+        @as(u64, @bitCast(windows.toSysTime(modify_timestamp))),
+        timestamped.timestamp_token,
+    );
+    try std.testing.expectEqual(normal_only.final_set, timestamped.final_set);
+    const access_only = windowsAtomicMetadataPlanWithTimestamps(timestamped, .{
+        .access_timestamp = .{ .new = modify_timestamp },
+    });
+    try std.testing.expectEqual(@as(u64, 0), access_only.timestamp_token);
+}
+
+test "File.Atomic Windows metadata updates reject new creation-only requirements" {
+    if (comptime @hasDecl(Threaded, "windowsAtomicMetadataPlanWithPermissions")) {
+        const update = @field(Threaded, "windowsAtomicMetadataPlanWithPermissions");
+        const unencrypted = windowsAtomicMetadataPlanFromAttributes(.{ .HIDDEN = true });
+        try std.testing.expectError(
+            error.UnsupportedAtomicMetadataPostcondition,
+            update(unencrypted, .{ .ENCRYPTED = true }),
+        );
+
+        const encrypted = windowsAtomicMetadataPlanFromAttributes(.{ .ENCRYPTED = true });
+        const updated = try update(encrypted, .{ .HIDDEN = true });
+        try std.testing.expectEqual(encrypted.staging_create, updated.staging_create);
+        try std.testing.expectEqual(
+            encrypted.required_create_only,
+            updated.required_create_only,
+        );
+        try std.testing.expectEqual(
+            @as(u32, @bitCast(windows.FILE.ATTRIBUTE{ .HIDDEN = true })),
+            updated.final_set,
+        );
+    } else {
+        return error.WindowsAtomicPermissionPlanUpdateUnavailable;
+    }
+}
+
+test "File.Atomic Windows RenameEx request is compact and preencoded" {
+    if (comptime @hasDecl(Threaded, "WindowsRenameRequest")) {
+        const RenameRequest = @field(Threaded, "WindowsRenameRequest");
+        try std.testing.expect(@sizeOf(RenameRequest) <= 4 * @sizeOf(usize));
+
+        const file_name = [_]windows.WCHAR{ 'δ', 'e', 's', 't' };
+        var request = try RenameRequest.init(
+            std.testing.allocator,
+            null,
+            &file_name,
+            .{ .POSIX_SEMANTICS = true },
+        );
+        defer request.deinit();
+        try std.testing.expectEqualSlices(
+            windows.WCHAR,
+            &file_name,
+            request.information().getFileName(),
+        );
+        try std.testing.expectEqual(
+            windows.FILE.RENAME_INFORMATION.bufferSize(file_name.len),
+            request.buffer.len,
+        );
+        try std.testing.expectEqual(
+            @as(usize, 2),
+            @typeInfo(@TypeOf(RenameRequest.executeEx)).@"fn".params.len,
+        );
+        if (@hasField(WindowsAtomicNativeOps, "destination_path")) {
+            return error.AtomicDestinationStillEncodedAsWtf8;
+        }
+    } else {
+        return error.WindowsRenameRequestUnavailable;
+    }
+}
+
+test "File.Atomic Windows sync and disposition primitives are shared and split" {
+    if (comptime @hasDecl(Threaded, "syncFileHandleWindows") and
+        @hasDecl(Threaded, "setDeleteDispositionExWindows") and
+        @hasDecl(Threaded, "setDeleteDispositionLegacyWindows"))
+    {
+        const Sync = @field(Threaded, "syncFileHandleWindows");
+        try std.testing.expect(
+            @typeInfo(@TypeOf(Sync)).@"fn".return_type.? == File.SyncError!void,
+        );
+
+        const DispositionEx = @field(Threaded, "setDeleteDispositionExWindows");
+        const disposition_ex_return = @typeInfo(@TypeOf(DispositionEx)).@"fn".return_type.?;
+        const disposition_ex_errors = @typeInfo(disposition_ex_return).error_union.error_set;
+        const unsupported: disposition_ex_errors = error.OperationUnsupported;
+        try std.testing.expectEqualStrings("OperationUnsupported", @errorName(unsupported));
+
+        const DispositionLegacy = @field(Threaded, "setDeleteDispositionLegacyWindows");
+        const legacy_return = @typeInfo(@TypeOf(DispositionLegacy)).@"fn".return_type.?;
+        const legacy_errors = @typeInfo(legacy_return).error_union.error_set;
+        inline for (@typeInfo(legacy_errors).error_set.?) |legacy_error| {
+            if (std.mem.eql(u8, legacy_error.name, "OperationUnsupported")) {
+                return error.LegacyDispositionExposesSupportProbe;
+            }
+        }
+    } else {
+        return error.WindowsHandlePrimitiveUnavailable;
+    }
+}
+
+test "File.Atomic Windows create helper retries transient kernel states and encodes exact basename" {
+    if (comptime @hasDecl(Threaded, "WindowsCreateFileOptions") and
+        @hasDecl(Threaded, "createFileHandleWindows") and
+        @hasDecl(Threaded, "reopenFileHandleWindows") and
+        @hasDecl(Threaded, "windowsCreateFileRetryAction") and
+        @hasDecl(Threaded, "windowsAtomicStagingBasename"))
+    {
+        const RetryAction = @field(Threaded, "windowsCreateFileRetryAction");
+        try std.testing.expect(std.meta.eql(
+            RetryAction(.SHARING_VIOLATION, 0),
+            RetryAction(.DELETE_PENDING, 0),
+        ));
+        try std.testing.expect(std.meta.eql(
+            RetryAction(.SHARING_VIOLATION, max_windows_kernel_bug_retries),
+            RetryAction(.DELETE_PENDING, max_windows_kernel_bug_retries),
+        ));
+        try std.testing.expectEqual(
+            .exhausted,
+            std.meta.activeTag(RetryAction(.SHARING_VIOLATION, max_windows_kernel_bug_retries)),
+        );
+
+        const basename = @field(Threaded, "windowsAtomicStagingBasename")(
+            0x1234_5678_abcd_ef00,
+        );
+        try std.testing.expect(@TypeOf(basename) == [16]windows.WCHAR);
+        try std.testing.expectEqualSlices(
+            windows.WCHAR,
+            std.unicode.wtf8ToWtf16LeStringLiteral("00efcdab78563412"),
+            &basename,
+        );
+    } else {
+        return error.WindowsCreateFilePrimitiveUnavailable;
+    }
+}
+
+test "File.Atomic Windows provider capability and directory ownership use shared helpers" {
+    if (comptime @hasDecl(windows, "runtimeVersion") and
+        @hasDecl(Threaded, "windowsRenameExSupported") and
+        @hasDecl(Threaded, "windowsAtomicProviderKind") and
+        @hasDecl(Threaded, "duplicateDirWindows"))
+    {
+        const ProviderKind = WindowsAtomicNativeOps.ProviderKind;
+        const classify = @field(Threaded, "windowsAtomicProviderKind");
+        try std.testing.expectEqual(
+            ProviderKind.ntfs,
+            classify(.{}, std.unicode.wtf8ToWtf16LeStringLiteral("nTfS")),
+        );
+        inline for (.{ "FAT", "fat32", "ExFaT" }) |file_system_name| {
+            try std.testing.expectEqual(
+                ProviderKind.fast_fat,
+                classify(.{}, std.unicode.wtf8ToWtf16LeStringLiteral(file_system_name)),
+            );
+        }
+        try std.testing.expectEqual(
+            ProviderKind.unknown,
+            classify(.{}, std.unicode.wtf8ToWtf16LeStringLiteral("ReFS")),
+        );
+        try std.testing.expectEqual(
+            ProviderKind.none,
+            classify(
+                .{ .READ_ONLY_VOLUME = true },
+                std.unicode.wtf8ToWtf16LeStringLiteral("NTFS"),
+            ),
+        );
+
+        var version = std.mem.zeroes(windows.RTL_OSVERSIONINFOW);
+        version.dwMajorVersion = 10;
+        version.dwBuildNumber = 17_762;
+        try std.testing.expect(!@field(Threaded, "windowsRenameExSupported")(&version));
+        version.dwBuildNumber = 17_763;
+        try std.testing.expect(@field(Threaded, "windowsRenameExSupported")(&version));
+
+        if (builtin.os.tag == .windows) {
+            const first = try windows.runtimeVersion();
+            const second = try windows.runtimeVersion();
+            try std.testing.expect(first == second);
+        }
+    } else {
+        return error.WindowsProviderHelperUnavailable;
+    }
+}
+
+test "File.Atomic Windows production backend binds the NativeOps contract" {
+    if (comptime @hasDecl(Threaded, "WindowsAtomicNativeOps")) {
+        const NativeOps = @field(Threaded, "WindowsAtomicNativeOps");
+        inline for (.{
+            "AtomicHandle",
+            "AtomicBasicInformation",
+            "AtomicFileIdentity",
+            "AtomicMetadataPlan",
+            "AtomicDestinationCoordinate",
+            "AtomicPublicationMechanism",
+            "AtomicPublicationMode",
+            "AtomicCapabilityKey",
+            "AtomicCancellationToken",
+            "atomic_default_metadata_plan",
+            "atomic_attribute_readonly",
+            "atomic_attribute_archive",
+            "atomic_rollback_readonly_update",
+            "createStagingIdentity",
+            "reopenFile",
+            "queryCreationRequirements",
+            "queryIdentity",
+            "closeHandle",
+            "flushWriter",
+            "enterCancellationProtection",
+            "restoreCancellationProtection",
+            "setFinalBasicInformation",
+            "queryFinalBasicInformation",
+            "queryProviderDescriptor",
+            "publishNamespace",
+            "abortQueryBasicInformation",
+            "abortClearReadOnly",
+            "armDispositionEx",
+            "armLegacyDisposition",
+        }) |declaration_name| {
+            if (!@hasDecl(NativeOps, declaration_name)) {
+                return error.WindowsAtomicNativeOperationUnavailable;
+            }
+        }
+        inline for (.{
+            "recordCreationRequirementsVerified",
+            "recordRoleIdentityValidated",
+            "transition",
+            "recordFinalBasicInformationVerified",
+            "recordCapabilityDecision",
+        }) |observer_name| {
+            if (@hasDecl(NativeOps, observer_name)) {
+                return error.TestObserverLeakedIntoWindowsAtomicBackend;
+            }
+        }
+        if (@hasField(NativeOps, "previous_cancel_protection")) {
+            return error.DuplicatedCancellationProtectionState;
+        }
+        if (@hasField(NativeOps, "abort_basic_information")) {
+            return error.RollbackSnapshotHiddenInNativeOps;
+        }
+        if (@hasField(WindowsAtomicState, "allocator") or
+            @hasField(WindowsAtomicState, "destination_path"))
+        {
+            return error.DuplicatedWindowsAtomicOwnershipState;
+        }
+        _ = @import("File/Atomic/windows.zig").Transaction(NativeOps);
+    } else {
+        return error.BackendOwnedWindowsAtomicTransactionSubjectUnavailable;
+    }
+}
+
 const use_parking_futex = switch (native_os) {
     .windows => true, // RtlWaitOnAddress is a userland implementation anyway
     .netbsd => true, // NetBSD has `futex(2)`, but it's historically been quite buggy. TODO: evaluate whether it's okay to use now.
@@ -18832,98 +20038,37 @@ fn OpenFile(sub_path_w: []const u16, options: OpenFileOptions) OpenError!windows
         return error.IsDir;
     }
 
-    var result: windows.HANDLE = undefined;
-
-    const attr: windows.OBJECT.ATTRIBUTES = .{
+    const object_name = windows.UNICODE_STRING.init(sub_path_w);
+    const object_attributes: windows.OBJECT.ATTRIBUTES = .{
         .RootDirectory = if (Dir.path.isAbsoluteWindowsWtf16(sub_path_w)) null else options.dir,
         .Attributes = .{ .INHERIT = if (options.sa) |sa| sa.bInheritHandle.toBool() else false },
-        .ObjectName = @constCast(&windows.UNICODE_STRING.init(sub_path_w)),
+        .ObjectName = @constCast(&object_name),
         .SecurityDescriptor = if (options.sa) |ptr| ptr.lpSecurityDescriptor else null,
     };
-
-    var iosb: windows.IO_STATUS_BLOCK = undefined;
-    var attempt: u5 = 0;
-    var syscall: Syscall = try .start();
-    while (true) {
-        switch (windows.ntdll.NtCreateFile(
-            &result,
-            options.access_mask,
-            &attr,
-            &iosb,
-            null,
-            .{ .NORMAL = true },
-            options.share_access,
-            options.creation,
-            .{
-                .DIRECTORY_FILE = options.filter == .dir_only,
-                .NON_DIRECTORY_FILE = options.filter == .non_directory_only,
-                .IO = if (options.follow_symlinks) .SYNCHRONOUS_NONALERT else .ASYNCHRONOUS,
-                .OPEN_REPARSE_POINT = !options.follow_symlinks,
-            },
-            null,
-            0,
-        )) {
-            .SUCCESS => {
-                syscall.finish();
-                return result;
-            },
-            .CANCELLED => {
-                try syscall.checkCancel();
-                continue;
-            },
-            .SHARING_VIOLATION => {
-                // This occurs if the file attempting to be opened is a running
-                // executable. However, there's a kernel bug: the error may be
-                // incorrectly returned for an indeterminate amount of time
-                // after an executable file is closed. Here we work around the
-                // kernel bug with retry attempts.
-                syscall.finish();
-                if (max_windows_kernel_bug_retries - attempt == 0) return error.FileBusy;
-                try parking_sleep.sleep(.{ .duration = .{
-                    .raw = .fromMilliseconds((@as(u32, 1) << attempt) >> 1),
-                    .clock = .awake,
-                } });
-                attempt += 1;
-                syscall = try .start();
-                continue;
-            },
-            .DELETE_PENDING => {
-                // This error means that there *was* a file in this location on
-                // the file system, but it was deleted. However, the OS is not
-                // finished with the deletion operation, and so this CreateFile
-                // call has failed. There is not really a sane way to handle
-                // this other than retrying the creation after the OS finishes
-                // the deletion.
-                syscall.finish();
-                if (max_windows_kernel_bug_retries - attempt == 0) return error.FileBusy;
-                try parking_sleep.sleep(.{ .duration = .{
-                    .raw = .fromMilliseconds((@as(u32, 1) << attempt) >> 1),
-                    .clock = .awake,
-                } });
-                attempt += 1;
-                syscall = try .start();
-                continue;
-            },
-            .OBJECT_NAME_INVALID => return syscall.fail(error.BadPathName),
-            .OBJECT_NAME_NOT_FOUND => return syscall.fail(error.FileNotFound),
-            .OBJECT_PATH_NOT_FOUND => return syscall.fail(error.FileNotFound),
-            .BAD_NETWORK_PATH => return syscall.fail(error.NetworkNotFound), // \\server was not found
-            .BAD_NETWORK_NAME => return syscall.fail(error.NetworkNotFound), // \\server was found but \\server\share wasn't
-            .NO_MEDIA_IN_DEVICE => return syscall.fail(error.NoDevice),
-            .ACCESS_DENIED => return syscall.fail(error.AccessDenied),
-            .PIPE_BUSY => return syscall.fail(error.PipeBusy),
-            .PIPE_NOT_AVAILABLE => return syscall.fail(error.NoDevice),
-            .OBJECT_NAME_COLLISION => return syscall.fail(error.PathAlreadyExists),
-            .FILE_IS_A_DIRECTORY => return syscall.fail(error.IsDir),
-            .NOT_A_DIRECTORY => return syscall.fail(error.NotDir),
-            .USER_MAPPED_FILE => return syscall.fail(error.AccessDenied),
-            .VIRUS_INFECTED, .VIRUS_DELETED => return syscall.fail(error.AntivirusInterference),
-            .INVALID_PARAMETER => |status| return syscall.ntstatusBug(status),
-            .OBJECT_PATH_SYNTAX_BAD => |status| return syscall.ntstatusBug(status),
-            .INVALID_HANDLE => |status| return syscall.ntstatusBug(status),
-            else => |status| return syscall.unexpectedNtstatus(status),
-        }
-    }
+    return createFileHandleWindows(&object_attributes, .{
+        .access = options.access_mask,
+        .share = options.share_access,
+        .disposition = options.creation,
+        .mode = .{
+            .DIRECTORY_FILE = options.filter == .dir_only,
+            .NON_DIRECTORY_FILE = options.filter == .non_directory_only,
+            .IO = if (options.follow_symlinks) .SYNCHRONOUS_NONALERT else .ASYNCHRONOUS,
+            .OPEN_REPARSE_POINT = !options.follow_symlinks,
+        },
+    }) catch |failure| switch (failure) {
+        error.PermissionDenied,
+        error.SymLinkLoop,
+        error.ProcessFdQuotaExceeded,
+        error.SystemFdQuotaExceeded,
+        error.SystemResources,
+        error.FileTooBig,
+        error.NoSpaceLeft,
+        error.ReadOnlyFileSystem,
+        error.DeviceBusy,
+        error.FileLocksUnsupported,
+        => error.Unexpected,
+        else => |err| err,
+    };
 }
 
 pub fn closeFd(fd: posix.fd_t) void {

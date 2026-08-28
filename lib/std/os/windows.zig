@@ -21,6 +21,41 @@ pub const ws2_32 = @import("windows/ws2_32.zig");
 pub const crypt32 = @import("windows/crypt32.zig");
 pub const nls = @import("windows/nls.zig");
 
+const RuntimeVersionState = enum(u8) {
+    uninitialized,
+    initializing,
+    initialized,
+};
+
+var runtime_version_state: std.atomic.Value(RuntimeVersionState) = .init(.uninitialized);
+var runtime_version_value: RTL_OSVERSIONINFOW = undefined;
+
+/// Returns one process-wide cached Windows runtime version record.
+pub fn runtimeVersion() UnexpectedError!*const RTL_OSVERSIONINFOW {
+    while (true) switch (runtime_version_state.load(.acquire)) {
+        .initialized => return &runtime_version_value,
+        .initializing => std.atomic.spinLoopHint(),
+        .uninitialized => {
+            if (runtime_version_state.cmpxchgStrong(
+                .uninitialized,
+                .initializing,
+                .acquire,
+                .monotonic,
+            ) != null) continue;
+            runtime_version_value = std.mem.zeroes(RTL_OSVERSIONINFOW);
+            runtime_version_value.dwOSVersionInfoSize = @sizeOf(RTL_OSVERSIONINFOW);
+            switch (ntdll.RtlGetVersion(&runtime_version_value)) {
+                .SUCCESS => runtime_version_state.store(.initialized, .release),
+                else => |status| {
+                    runtime_version_state.store(.uninitialized, .release);
+                    return unexpectedStatus(status);
+                },
+            }
+            return &runtime_version_value;
+        },
+    };
+}
+
 pub const current_process: HANDLE = @ptrFromInt(@as(usize, @bitCast(@as(isize, -1))));
 
 pub const PS = struct {
@@ -196,6 +231,67 @@ pub const FILE = struct {
 
         pub fn getVolumeLabel(fvi: *const FS_VOLUME_INFORMATION) []const WCHAR {
             return (&fvi).ptr[0..@divExact(fvi.VolumeLabelLength, @sizeOf(WCHAR))];
+        }
+    };
+
+    pub const FS_ATTRIBUTE = packed struct(ULONG) {
+        CASE_SENSITIVE_SEARCH: bool = false,
+        CASE_PRESERVED_NAMES: bool = false,
+        UNICODE_ON_DISK: bool = false,
+        PERSISTENT_ACLS: bool = false,
+        FILE_COMPRESSION: bool = false,
+        VOLUME_QUOTAS: bool = false,
+        SUPPORTS_SPARSE_FILES: bool = false,
+        SUPPORTS_REPARSE_POINTS: bool = false,
+        SUPPORTS_REMOTE_STORAGE: bool = false,
+        RETURNS_CLEANUP_RESULT_INFO: bool = false,
+        SUPPORTS_POSIX_UNLINK_RENAME: bool = false,
+        SUPPORTS_BYPASS_IO: bool = false,
+        SUPPORTS_STREAM_SNAPSHOTS: bool = false,
+        SUPPORTS_CASE_SENSITIVE_DIRS: bool = false,
+        Reserved14: u1 = 0,
+        VOLUME_IS_COMPRESSED: bool = false,
+        SUPPORTS_OBJECT_IDS: bool = false,
+        SUPPORTS_ENCRYPTION: bool = false,
+        NAMED_STREAMS: bool = false,
+        READ_ONLY_VOLUME: bool = false,
+        SEQUENTIAL_WRITE_ONCE: bool = false,
+        SUPPORTS_TRANSACTIONS: bool = false,
+        SUPPORTS_HARD_LINKS: bool = false,
+        SUPPORTS_EXTENDED_ATTRIBUTES: bool = false,
+        SUPPORTS_OPEN_BY_FILE_ID: bool = false,
+        SUPPORTS_USN_JOURNAL: bool = false,
+        SUPPORTS_INTEGRITY_STREAMS: bool = false,
+        SUPPORTS_BLOCK_REFCOUNTING: bool = false,
+        SUPPORTS_SPARSE_VDL: bool = false,
+        DAX_VOLUME: bool = false,
+        SUPPORTS_GHOSTING: bool = false,
+        Reserved31: u1 = 0,
+    };
+
+    pub const FS_ATTRIBUTE_INFORMATION = extern struct {
+        FileSystemAttributes: FS_ATTRIBUTE,
+        MaximumComponentNameLength: LONG,
+        FileSystemNameLength: ULONG,
+        FileSystemName: [0]WCHAR,
+
+        /// Returns the filesystem name when the fixed header and declared
+        /// UTF-16 payload both fit inside `buffer_len` bytes.
+        pub fn getFileSystemName(
+            info: *const FS_ATTRIBUTE_INFORMATION,
+            buffer_len: usize,
+        ) ?[]const WCHAR {
+            const name_offset = @offsetOf(FS_ATTRIBUTE_INFORMATION, "FileSystemName");
+            if (buffer_len < name_offset or
+                info.FileSystemNameLength % @sizeOf(WCHAR) != 0 or
+                info.FileSystemNameLength > buffer_len - name_offset)
+            {
+                return null;
+            }
+            return (&info.FileSystemName).ptr[0..@divExact(
+                info.FileSystemNameLength,
+                @sizeOf(WCHAR),
+            )];
         }
     };
 
@@ -435,22 +531,7 @@ pub const FILE = struct {
         Flags: FLAGS,
         RootDirectory: ?HANDLE,
         FileNameLength: ULONG,
-        FileName: [PATH_MAX_WIDE]WCHAR,
-
-        pub fn init(opts: struct {
-            Flags: FLAGS = .{},
-            RootDirectory: ?HANDLE = null,
-            FileName: []const WCHAR,
-        }) RENAME_INFORMATION {
-            var fri: RENAME_INFORMATION = .{
-                .Flags = opts.Flags,
-                .RootDirectory = opts.RootDirectory,
-                .FileNameLength = @intCast(@sizeOf(WCHAR) * opts.FileName.len),
-                .FileName = undefined,
-            };
-            @memcpy(fri.FileName[0..opts.FileName.len], opts.FileName);
-            return fri;
-        }
+        FileName: [0]WCHAR,
 
         pub const FLAGS = packed struct(ULONG) {
             REPLACE_IF_EXISTS: bool = false,
@@ -473,17 +554,55 @@ pub const FILE = struct {
             Reserved9: u23 = 0,
         };
 
-        pub fn getFileName(ri: *const RENAME_INFORMATION) []const WCHAR {
-            return ri.FileName[0..@divExact(ri.FileNameLength, @sizeOf(WCHAR))];
+        /// Returns the allocation size for a rename request with `file_name_len`
+        /// UTF-16 code units.
+        pub fn bufferSize(file_name_len: usize) usize {
+            const file_name_bytes = std.math.mul(usize, file_name_len, @sizeOf(WCHAR)) catch
+                return std.math.maxInt(usize);
+            const exact_size = std.math.add(
+                usize,
+                @offsetOf(RENAME_INFORMATION, "FileName"),
+                file_name_bytes,
+            ) catch return std.math.maxInt(usize);
+            // The documented ABI requires at least 24 bytes even when the
+            // flexible file-name payload is shorter than that boundary.
+            return @max(24, exact_size);
         }
 
+        /// Initializes an exact-size aligned rename request in `buffer`.
+        pub fn initBuffer(
+            buffer: []align(@alignOf(RENAME_INFORMATION)) u8,
+            opts: struct {
+                Flags: FLAGS = .{},
+                RootDirectory: ?HANDLE = null,
+                FileName: []const WCHAR,
+            },
+        ) *RENAME_INFORMATION {
+            const expected_size = bufferSize(opts.FileName.len);
+            std.debug.assert(expected_size != std.math.maxInt(usize));
+            std.debug.assert(buffer.len == expected_size);
+            const information: *RENAME_INFORMATION = @ptrCast(buffer.ptr);
+            information.* = .{
+                .Flags = opts.Flags,
+                .RootDirectory = opts.RootDirectory,
+                .FileNameLength = @intCast(@sizeOf(WCHAR) * opts.FileName.len),
+                .FileName = .{},
+            };
+            const file_name: [*]WCHAR = @ptrCast(&information.FileName);
+            @memcpy(file_name[0..opts.FileName.len], opts.FileName);
+            return information;
+        }
+
+        /// Returns the request's UTF-16 destination name.
+        pub fn getFileName(ri: *const RENAME_INFORMATION) []const WCHAR {
+            const file_name: [*]const WCHAR = @ptrCast(&ri.FileName);
+            return file_name[0..@divExact(ri.FileNameLength, @sizeOf(WCHAR))];
+        }
+
+        /// Returns the exact initialized request buffer.
         pub fn toBuffer(fri: *RENAME_INFORMATION) []u8 {
             const start: [*]u8 = @ptrCast(fri);
-            // The ABI size of the documented struct is 24 bytes, and attempting to use any size
-            // less than that will trigger INFO_LENGTH_MISMATCH, so enforce a minimum in cases where,
-            // for example, FileNameLength is 1 so only 22 bytes are technically needed.
-            const size = @max(24, @offsetOf(RENAME_INFORMATION, "FileName") + fri.FileNameLength);
-            return start[0..size];
+            return start[0..bufferSize(@divExact(fri.FileNameLength, @sizeOf(WCHAR)))];
         }
     };
 
@@ -3917,6 +4036,60 @@ fn testEqlIgnoreCase(comptime expect_eql: bool, comptime a: []const u8, comptime
         std.unicode.utf8ToUtf16LeStringLiteral(a),
         std.unicode.utf8ToUtf16LeStringLiteral(b),
     ));
+}
+
+test "FILE.FS_ATTRIBUTE_INFORMATION validates its flexible name" {
+    const Information = FILE.FS_ATTRIBUTE_INFORMATION;
+    const name = [_]WCHAR{ 'N', 'T', 'F', 'S' };
+    var buffer: [@offsetOf(Information, "FileSystemName") + @sizeOf(@TypeOf(name))]u8 align(@alignOf(Information)) = @splat(0);
+    const information: *Information = @ptrCast(&buffer);
+    information.FileSystemNameLength = @sizeOf(@TypeOf(name));
+    const name_storage: [*]WCHAR = @ptrCast(&information.FileSystemName);
+    @memcpy(name_storage[0..name.len], &name);
+
+    try std.testing.expectEqualSlices(
+        WCHAR,
+        &name,
+        information.getFileSystemName(buffer.len).?,
+    );
+    information.FileSystemNameLength -= 1;
+    try std.testing.expectEqual(
+        @as(?[]const WCHAR, null),
+        information.getFileSystemName(buffer.len),
+    );
+    information.FileSystemNameLength = @sizeOf(@TypeOf(name)) + @sizeOf(WCHAR);
+    try std.testing.expectEqual(
+        @as(?[]const WCHAR, null),
+        information.getFileSystemName(buffer.len),
+    );
+    try std.testing.expectEqual(
+        @as(?[]const WCHAR, null),
+        information.getFileSystemName(@offsetOf(Information, "FileSystemName") - 1),
+    );
+}
+
+test "FILE.RENAME_INFORMATION uses exact flexible buffers" {
+    const RenameInformation = FILE.RENAME_INFORMATION;
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        @sizeOf(@FieldType(RenameInformation, "FileName")),
+    );
+    try std.testing.expect(@sizeOf(RenameInformation) <= 24);
+
+    if (comptime @hasDecl(RenameInformation, "bufferSize") and
+        @hasDecl(RenameInformation, "initBuffer"))
+    {
+        const file_name = [_]WCHAR{ 'a', 'β', 'z' };
+        var buffer: [RenameInformation.bufferSize(file_name.len)]u8 align(@alignOf(RenameInformation)) = undefined;
+        const information = RenameInformation.initBuffer(&buffer, .{
+            .Flags = .{ .POSIX_SEMANTICS = true },
+            .FileName = &file_name,
+        });
+        try std.testing.expectEqualSlices(WCHAR, &file_name, information.getFileName());
+        try std.testing.expectEqual(buffer.len, information.toBuffer().len);
+    } else {
+        return error.WindowsRenameFlexibleBufferAPIUnavailable;
+    }
 }
 
 test "eqlIgnoreCaseWtf16/Wtf8" {

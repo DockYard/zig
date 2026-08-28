@@ -1740,15 +1740,26 @@ fn getZigArgs(compile: *Compile, fuzz: bool) ![][]const u8 {
             // The args file is already present from a previous run.
         } else |err| switch (err) {
             error.FileNotFound => {
-                var af = b.cache_root.handle.createFileAtomic(io, args_file, .{
+                try step.prepareAtomicAbortSlot();
+                var af = switch (b.cache_root.handle.createFileAtomic(io, args_file, .{
                     .replace = false,
                     .make_path = true,
                 }) catch |e| return step.fail("failed creating tmp args file {f}{s}: {t}", .{
                     b.cache_root, args_file, e,
-                });
-                defer af.deinit(io);
+                })) {
+                    .value => |atomic_file| atomic_file,
+                    .abort_failed => |owned_failure| {
+                        var failure = owned_failure;
+                        return step.retainAtomicAbortFailure(&failure);
+                    },
+                };
 
                 af.file.writeStreamingAll(io, args) catch |e| {
+                    var abort_result = af.abort(io, e);
+                    if (abort_result.takeFailure(io)) |owned_failure| {
+                        var failure = owned_failure;
+                        return step.retainAtomicAbortFailure(&failure);
+                    }
                     return step.fail("failed writing args data to tmp file {f}{s}: {t}", .{
                         b.cache_root, args_file, e,
                     });
@@ -1756,14 +1767,29 @@ fn getZigArgs(compile: *Compile, fuzz: bool) ![][]const u8 {
                 // Note we can't clean up this file, not even after build
                 // success, because that might interfere with another build
                 // process that needs the same file.
-                af.link(io) catch |e| switch (e) {
-                    error.PathAlreadyExists => {
-                        // The args file was created by another concurrent build process.
+                switch (af.link(io)) {
+                    .published => |published| {
+                        var terminal = published;
+                        terminal.deinit(io);
                     },
-                    else => |other_err| return step.fail("failed linking tmp file {f}{s}: {t}", .{
-                        b.cache_root, args_file, other_err,
-                    }),
-                };
+                    .publication_failed => |owned_publication_failure| {
+                        var publication_failure = owned_publication_failure;
+                        const cause = publication_failure.cause;
+                        var abort_result = publication_failure.abort(io);
+                        if (abort_result.takeFailure(io)) |owned_failure| {
+                            var failure = owned_failure;
+                            return step.retainAtomicAbortFailure(&failure);
+                        }
+                        switch (cause) {
+                            error.PathAlreadyExists => {
+                                // The args file was created by another concurrent build process.
+                            },
+                            else => return step.fail("failed linking tmp file {f}{s}: {t}", .{
+                                b.cache_root, args_file, cause,
+                            }),
+                        }
+                    },
+                }
             },
             else => |other_err| return other_err,
         }

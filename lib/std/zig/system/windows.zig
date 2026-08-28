@@ -12,13 +12,7 @@ pub const IsProcessorFeaturePresent = std.os.windows.IsProcessorFeaturePresent;
 /// Returns the highest known WindowsVersion deduced from reported runtime information.
 /// Discards information about in-between versions we don't differentiate.
 pub fn detectRuntimeVersion() WindowsVersion {
-    var version_info: std.os.windows.RTL_OSVERSIONINFOW = undefined;
-    version_info.dwOSVersionInfoSize = @sizeOf(@TypeOf(version_info));
-
-    switch (std.os.windows.ntdll.RtlGetVersion(&version_info)) {
-        .SUCCESS => {},
-        else => unreachable,
-    }
+    const version_info = std.os.windows.runtimeVersion() catch unreachable;
 
     // Starting from the system infos build a NTDDI-like version
     // constant whose format is:

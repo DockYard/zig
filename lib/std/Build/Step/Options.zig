@@ -476,29 +476,56 @@ fn make(step: *Step, make_options: Step.MakeOptions) !void {
         return;
     } else |outer_err| switch (outer_err) {
         error.FileNotFound => {
-            var atomic_file = b.cache_root.handle.createFileAtomic(io, sub_path, .{
+            try step.prepareAtomicAbortSlot();
+            var atomic_file = switch (b.cache_root.handle.createFileAtomic(io, sub_path, .{
                 .replace = false,
                 .make_path = true,
             }) catch |err| return step.fail("failed to create temporary path for '{f}{s}': {t}", .{
                 b.cache_root, sub_path, err,
-            });
-            defer atomic_file.deinit(io);
+            })) {
+                .value => |atomic_file| atomic_file,
+                .abort_failed => |owned_failure| {
+                    var failure = owned_failure;
+                    return step.retainAtomicAbortFailure(&failure);
+                },
+            };
 
             atomic_file.file.writeStreamingAll(io, options.contents.items) catch |err| {
+                var abort_result = atomic_file.abort(io, err);
+                if (abort_result.takeFailure(io)) |owned_failure| {
+                    var failure = owned_failure;
+                    return step.retainAtomicAbortFailure(&failure);
+                }
                 return step.fail("failed to write options to temporary path for '{f}{s}': {t}", .{
                     b.cache_root, sub_path, err,
                 });
             };
 
-            atomic_file.link(io) catch |err| switch (err) {
-                error.PathAlreadyExists => {
-                    step.result_cached = true;
-                    return;
+            switch (atomic_file.link(io)) {
+                .published => |published| {
+                    var terminal = published;
+                    terminal.deinit(io);
                 },
-                else => return step.fail("failed to link temporary file into '{f}{s}': {t}", .{
-                    b.cache_root, sub_path, err,
-                }),
-            };
+                .publication_failed => |owned_publication_failure| {
+                    var publication_failure = owned_publication_failure;
+                    const cause = publication_failure.cause;
+                    var abort_result = publication_failure.abort(io);
+                    if (abort_result.takeFailure(io)) |owned_failure| {
+                        var failure = owned_failure;
+                        return step.retainAtomicAbortFailure(&failure);
+                    }
+                    switch (cause) {
+                        error.PathAlreadyExists => {
+                            step.result_cached = true;
+                            return;
+                        },
+                        else => return step.fail(
+                            "failed to link temporary file into '{f}{s}': {t}",
+                            .{ b.cache_root, sub_path, cause },
+                        ),
+                    }
+                },
+            }
         },
         else => |e| return step.fail("unable to access options file '{f}{s}': {t}", .{
             b.cache_root, sub_path, e,

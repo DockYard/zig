@@ -13,6 +13,13 @@ const SECURITY_ATTRIBUTES = windows.SECURITY_ATTRIBUTES;
 const SIZE_T = windows.SIZE_T;
 const STARTUPINFOW = windows.STARTUPINFOW;
 
+pub extern "kernel32" fn ReOpenFile(
+    hOriginalFile: HANDLE,
+    dwDesiredAccess: DWORD,
+    dwShareMode: DWORD,
+    dwFlagsAndAttributes: DWORD,
+) callconv(.winapi) HANDLE;
+
 pub extern "kernel32" fn CreateProcessW(
     lpApplicationName: ?LPCWSTR,
     lpCommandLine: ?LPWSTR,

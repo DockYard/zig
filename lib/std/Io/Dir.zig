@@ -673,22 +673,87 @@ fn windowsFileAttributesEqualForUpdate(
     actual: std.os.windows.FILE.ATTRIBUTE,
 ) bool {
     const windows = std.os.windows;
-    const desired_set = @as(
-        windows.DWORD,
-        @bitCast(desired.canonicalForGenericUpdateIdentity()),
-    );
-    const actual_set = @as(
-        windows.DWORD,
-        @bitCast(actual.canonicalForGenericUpdateIdentity()),
-    );
-    if (desired_set != actual_set) return false;
+    const desired_plan = desired.genericCopyPlan();
+    const actual_plan = actual.genericCopyPlan();
+    if (!std.meta.eql(desired_plan.update_identity, actual_plan.update_identity)) {
+        return false;
+    }
 
-    const create_only = @as(windows.DWORD, @bitCast(
-        windows.FILE.ATTRIBUTE.GENERIC_CREATE_ONLY_FLAGS,
+    const desired_create_only = @as(windows.DWORD, @bitCast(
+        desired_plan.required_create_only,
     ));
-    const desired_create_only = @as(windows.DWORD, @bitCast(desired)) & create_only;
-    const actual_create_only = @as(windows.DWORD, @bitCast(actual)) & create_only;
+    const actual_create_only = @as(windows.DWORD, @bitCast(
+        actual_plan.required_create_only,
+    ));
     return (actual_create_only & desired_create_only) == desired_create_only;
+}
+
+fn filePermissionsEqualForUpdate(
+    desired: File.Permissions,
+    actual: File.Permissions,
+) bool {
+    if (comptime native_os == .windows and
+        @hasDecl(File.Permissions, "toAttributes"))
+    {
+        return windowsFileAttributesEqualForUpdate(
+            desired.toAttributes(),
+            actual.toAttributes(),
+        );
+    }
+    return desired == actual;
+}
+
+fn genericCopyPermissions(permissions: File.Permissions) File.Permissions {
+    if (comptime native_os == .windows and
+        @hasDecl(File.Permissions, "toAttributes") and
+        @hasDecl(File.Permissions, "fromAttributes"))
+    {
+        const windows = std.os.windows;
+        const plan = permissions.toAttributes().genericCopyPlan();
+        return .fromAttributes(@bitCast(
+            @as(windows.DWORD, @bitCast(plan.staging_create)) |
+                @as(windows.DWORD, @bitCast(plan.final_set)),
+        ));
+    }
+    return permissions;
+}
+
+fn abortAtomicWithCause(
+    comptime T: type,
+    atomic: *File.Atomic,
+    io: Io,
+    cause: anytype,
+) @TypeOf(cause)!File.Atomic.OwnedResult(T) {
+    var abort_result = atomic.abort(io, cause);
+    if (abort_result.takeFailure(io)) |failure| {
+        return .{ .abort_failed = failure };
+    }
+    return cause;
+}
+
+fn completeAtomicPublication(
+    comptime T: type,
+    comptime PublicationError: type,
+    publication_result: File.Atomic.PublishResult(PublicationError),
+    io: Io,
+    value: T,
+) PublicationError!File.Atomic.OwnedResult(T) {
+    return switch (publication_result) {
+        .published => |published| result: {
+            var terminal = published;
+            terminal.deinit(io);
+            break :result .{ .value = value };
+        },
+        .publication_failed => |publication_failure| result: {
+            var failure = publication_failure;
+            const cause = failure.cause;
+            var abort_result = failure.abort(io);
+            if (abort_result.takeFailure(io)) |abort_failure| {
+                break :result .{ .abort_failed = abort_failure };
+            }
+            return cause;
+        },
+    };
 }
 
 /// Check the file size, mtime, and permissions of `source_path` and `dest_path`. If
@@ -710,7 +775,7 @@ pub fn updateFile(
     /// If directories in this path do not exist, they are created.
     dest_path: []const u8,
     options: CopyFileOptions,
-) !PrevStatus {
+) !File.Atomic.OwnedResult(PrevStatus) {
     var src_file = try source_dir.openFile(io, source_path, .{});
     defer src_file.close(io);
 
@@ -729,36 +794,48 @@ pub fn updateFile(
 
         if (src_stat.size == dest_stat.size and
             src_stat.mtime.nanoseconds == dest_stat.mtime.nanoseconds and
-            actual_permissions == dest_stat.permissions)
+            filePermissionsEqualForUpdate(actual_permissions, dest_stat.permissions))
         {
-            return .fresh;
+            return .{ .value = .fresh };
         }
     }
 
-    var atomic_file = try dest_dir.createFileAtomic(io, dest_path, .{
-        .permissions = actual_permissions,
+    var atomic_file = switch (try dest_dir.createFileAtomic(io, dest_path, .{
+        .permissions = genericCopyPermissions(actual_permissions),
         .make_path = true,
         .replace = true,
-    });
-    defer atomic_file.deinit(io);
+    })) {
+        .value => |atomic_file| atomic_file,
+        .abort_failed => |failure| return .{ .abort_failed = failure },
+    };
 
     var buffer: [1024]u8 = undefined; // Used only when direct fd-to-fd is not available.
     var file_writer = atomic_file.file.writer(io, &buffer);
-
     var src_reader: File.Reader = .initSize(src_file, io, &.{}, src_stat.size);
-    const dest_writer = &file_writer.interface;
 
-    _ = dest_writer.sendFileAll(&src_reader, .unlimited) catch |err| switch (err) {
-        error.ReadFailed => return src_reader.err.?,
-        error.WriteFailed => return file_writer.err.?,
+    const copy_failure: ?anyerror = copy: {
+        _ = file_writer.interface.sendFileAll(&src_reader, .unlimited) catch |err| switch (err) {
+            error.ReadFailed => break :copy src_reader.err.?,
+            error.WriteFailed => break :copy file_writer.err.?,
+        };
+        file_writer.flush() catch |cause| break :copy cause;
+        atomic_file.setTimestamps(io, .{
+            .access_timestamp = .init(src_stat.atime),
+            .modify_timestamp = .init(src_stat.mtime),
+        }) catch |cause| break :copy cause;
+        break :copy null;
     };
-    try file_writer.flush();
-    try file_writer.file.setTimestamps(io, .{
-        .access_timestamp = .init(src_stat.atime),
-        .modify_timestamp = .init(src_stat.mtime),
-    });
-    try atomic_file.replace(io);
-    return .stale;
+    if (copy_failure) |cause| {
+        return abortAtomicWithCause(PrevStatus, &atomic_file, io, cause);
+    }
+
+    return completeAtomicPublication(
+        PrevStatus,
+        File.Atomic.ReplaceError,
+        atomic_file.replace(io),
+        io,
+        .stale,
+    );
 }
 
 test "Windows update permission equality uses enforceable attributes" {
@@ -843,6 +920,35 @@ test "Windows update permission equality uses enforceable attributes" {
         desired_encryption,
         inherited_encryption,
     ));
+}
+
+test "atomic copy APIs preserve abort-failure ownership" {
+    const UpdateReturn = @typeInfo(@TypeOf(updateFile)).@"fn".return_type.?;
+    const CopyReturn = @typeInfo(@TypeOf(copyFile)).@"fn".return_type.?;
+    const CopyAbsoluteReturn = @typeInfo(@TypeOf(copyFileAbsolute)).@"fn".return_type.?;
+
+    const update_payload = switch (@typeInfo(UpdateReturn)) {
+        .error_union => |error_union| error_union.payload,
+        else => return error.UpdateFileReturnIsNotFallible,
+    };
+    const copy_payload = switch (@typeInfo(CopyReturn)) {
+        .error_union => |error_union| error_union.payload,
+        else => return error.CopyFileReturnIsNotFallible,
+    };
+    const copy_absolute_payload = switch (@typeInfo(CopyAbsoluteReturn)) {
+        .error_union => |error_union| error_union.payload,
+        else => return error.CopyFileAbsoluteReturnIsNotFallible,
+    };
+
+    if (update_payload != File.Atomic.OwnedResult(PrevStatus)) {
+        return error.UpdateFileCanDiscardAbortFailure;
+    }
+    if (copy_payload != File.Atomic.OwnedResult(void)) {
+        return error.CopyFileCanDiscardAbortFailure;
+    }
+    if (copy_absolute_payload != File.Atomic.OwnedResult(void)) {
+        return error.CopyFileAbsoluteCanDiscardAbortFailure;
+    }
 }
 
 pub const ReadFileError = File.OpenError || File.Reader.Error;
@@ -1920,7 +2026,7 @@ pub fn copyFile(
     dest_path: []const u8,
     io: Io,
     options: CopyFileOptions,
-) CopyFileError!void {
+) CopyFileError!File.Atomic.OwnedResult(void) {
     const file = try source_dir.openFile(io, source_path, .{});
     var file_reader: File.Reader = .init(file, io, &.{});
     defer file_reader.file.close(io);
@@ -1931,27 +2037,46 @@ pub fn copyFile(
         break :blk st.permissions;
     };
 
-    var atomic_file = try dest_dir.createFileAtomic(io, dest_path, .{
-        .permissions = permissions,
+    var atomic_file = switch (try dest_dir.createFileAtomic(io, dest_path, .{
+        .permissions = genericCopyPermissions(permissions),
         .make_path = options.make_path,
         .replace = options.replace,
-    });
-    defer atomic_file.deinit(io);
+    })) {
+        .value => |atomic_file| atomic_file,
+        .abort_failed => |failure| return .{ .abort_failed = failure },
+    };
 
     var buffer: [1024]u8 = undefined; // Used only when direct fd-to-fd is not available.
     var file_writer = atomic_file.file.writer(io, &buffer);
-
-    _ = file_writer.interface.sendFileAll(&file_reader, .unlimited) catch |err| switch (err) {
-        error.ReadFailed => return file_reader.err.?,
-        error.WriteFailed => return file_writer.err.?,
+    const CopyContentsError = File.Reader.Error || File.Writer.Error;
+    const copy_failure: ?CopyContentsError = copy: {
+        _ = file_writer.interface.sendFileAll(&file_reader, .unlimited) catch |err| switch (err) {
+            error.ReadFailed => break :copy file_reader.err.?,
+            error.WriteFailed => break :copy file_writer.err.?,
+        };
+        file_writer.flush() catch |cause| break :copy cause;
+        break :copy null;
     };
-
-    try file_writer.flush();
-
-    switch (options.replace) {
-        true => try atomic_file.replace(io),
-        false => try atomic_file.link(io),
+    if (copy_failure) |cause| {
+        return abortAtomicWithCause(void, &atomic_file, io, cause);
     }
+
+    return switch (options.replace) {
+        true => completeAtomicPublication(
+            void,
+            File.Atomic.ReplaceError,
+            atomic_file.replace(io),
+            io,
+            {},
+        ),
+        false => completeAtomicPublication(
+            void,
+            File.Atomic.LinkError,
+            atomic_file.link(io),
+            io,
+            {},
+        ),
+    };
 }
 
 /// Same as `copyFile`, except asserts that both `source_path` and `dest_path`
@@ -1965,7 +2090,7 @@ pub fn copyFileAbsolute(
     dest_path: []const u8,
     io: Io,
     options: CopyFileOptions,
-) !void {
+) CopyFileError!File.Atomic.OwnedResult(void) {
     assert(path.isAbsolute(source_path));
     assert(path.isAbsolute(dest_path));
     const my_cwd = cwd();
@@ -1985,7 +2110,8 @@ pub const CreateFileAtomicOptions = struct {
     replace: bool = false,
 };
 
-pub const CreateFileAtomicError = error{
+pub const CreateFileAtomicError = File.Atomic.InitError || error{
+    OutOfMemory,
     NoDevice,
     /// On Windows, `\\server` or `\\server\share` was not found.
     NetworkNotFound,
@@ -2033,7 +2159,7 @@ pub fn createFileAtomic(
     io: Io,
     sub_path: []const u8,
     options: CreateFileAtomicOptions,
-) CreateFileAtomicError!File.Atomic {
+) CreateFileAtomicError!File.Atomic.OwnedResult(File.Atomic) {
     return io.vtable.dirCreateFileAtomic(io.userdata, dir, sub_path, options);
 }
 

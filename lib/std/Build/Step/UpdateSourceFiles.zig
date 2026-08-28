@@ -95,7 +95,8 @@ fn make(step: *Step, options: Step.MakeOptions) !void {
                 if (!step.inputs.populated()) try step.addWatchInput(file_source);
 
                 const source_path = file_source.getPath2(b, step);
-                const prev_status = Io.Dir.updateFile(
+                try step.prepareAtomicAbortSlot();
+                const update_result = Io.Dir.updateFile(
                     .cwd(),
                     io,
                     source_path,
@@ -106,6 +107,13 @@ fn make(step: *Step, options: Step.MakeOptions) !void {
                     return step.fail("unable to update file from '{s}' to '{f}{s}': {t}", .{
                         source_path, b.build_root, output_source_file.sub_path, err,
                     });
+                };
+                const prev_status = switch (update_result) {
+                    .value => |status| status,
+                    .abort_failed => |owned_failure| {
+                        var failure = owned_failure;
+                        return step.retainAtomicAbortFailure(&failure);
+                    },
                 };
                 any_miss = any_miss or prev_status == .stale;
             },

@@ -38,8 +38,27 @@ const Fmt = struct {
     io: Io,
     out_buffer: std.Io.Writer.Allocating,
     stdout_writer: *Io.File.Writer,
+    pending_atomic_abort: Io.File.Atomic.AbortFailureSlot,
 
     const SeenMap = std.AutoHashMap(Io.File.INode, void);
+
+    fn retainAtomicAbortFailure(
+        fmt: *Fmt,
+        failure: *Io.File.Atomic.AbortFailure,
+    ) error{AtomicAbortPending} {
+        fmt.pending_atomic_abort.store(failure);
+        return error.AtomicAbortPending;
+    }
+
+    fn resolveAtomicAbort(fmt: *Fmt) void {
+        for (0..16) |_| {
+            if (fmt.pending_atomic_abort.retry(fmt.io)) return;
+        }
+        fatal("atomic cleanup remains pending after {t}: {t}", .{
+            fmt.pending_atomic_abort.cause().?,
+            fmt.pending_atomic_abort.lastError().?,
+        });
+    }
 };
 
 pub fn run(gpa: Allocator, arena: Allocator, io: Io, args: []const []const u8) !void {
@@ -175,9 +194,11 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, args: []const []const u8) !
         .color = color,
         .out_buffer = .init(gpa),
         .stdout_writer = &stdout_writer,
+        .pending_atomic_abort = .{},
     };
     defer fmt.seen.deinit();
     defer fmt.out_buffer.deinit();
+    defer fmt.resolveAtomicAbort();
 
     // Mark any excluded files/directories as already seen,
     // so that they are skipped later during actual processing
@@ -200,6 +221,7 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, args: []const []const u8) !
     }
     try fmt.stdout_writer.interface.flush();
     if (fmt.any_error) {
+        fmt.resolveAtomicAbort();
         process.exit(1);
     }
 }
@@ -261,6 +283,7 @@ fn fmtPathFile(
     sub_path: []const u8,
 ) !void {
     const io = fmt.io;
+    if (!fmt.pending_atomic_abort.retry(io)) return error.AtomicAbortPending;
 
     const source_file = try dir.openFile(io, sub_path, .{});
     var file_closed = false;
@@ -355,11 +378,41 @@ fn fmtPathFile(
         try fmt.stdout_writer.interface.print("{s}\n", .{file_path});
         fmt.any_error = true;
     } else {
-        var af = try dir.createFileAtomic(io, sub_path, .{ .permissions = stat.permissions, .replace = true });
-        defer af.deinit(io);
+        var af = switch (try dir.createFileAtomic(io, sub_path, .{
+            .permissions = stat.permissions,
+            .replace = true,
+        })) {
+            .value => |atomic_file| atomic_file,
+            .abort_failed => |owned_failure| {
+                var failure = owned_failure;
+                return fmt.retainAtomicAbortFailure(&failure);
+            },
+        };
 
-        try af.file.writeStreamingAll(io, fmt.out_buffer.written());
-        try af.replace(io);
+        af.file.writeStreamingAll(io, fmt.out_buffer.written()) catch |cause| {
+            var abort_result = af.abort(io, cause);
+            if (abort_result.takeFailure(io)) |owned_failure| {
+                var failure = owned_failure;
+                return fmt.retainAtomicAbortFailure(&failure);
+            }
+            return cause;
+        };
+        switch (af.replace(io)) {
+            .published => |published| {
+                var terminal = published;
+                terminal.deinit(io);
+            },
+            .publication_failed => |owned_publication_failure| {
+                var publication_failure = owned_publication_failure;
+                const cause = publication_failure.cause;
+                var abort_result = publication_failure.abort(io);
+                if (abort_result.takeFailure(io)) |owned_failure| {
+                    var failure = owned_failure;
+                    return fmt.retainAtomicAbortFailure(&failure);
+                }
+                return cause;
+            },
+        }
         try fmt.stdout_writer.interface.print("{s}\n", .{file_path});
     }
 }

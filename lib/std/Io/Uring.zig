@@ -2841,7 +2841,7 @@ fn dirCreateFileAtomic(
     dir: Dir,
     dest_path: []const u8,
     options: Dir.CreateFileAtomicOptions,
-) Dir.CreateFileAtomicError!File.Atomic {
+) Dir.CreateFileAtomicError!File.Atomic.OwnedResult(File.Atomic) {
     const ev: *Evented = @ptrCast(@alignCast(userdata));
     // Linux has O_TMPFILE, but linkat() does not support AT_REPLACE, so it's
     // useless when we have to make up a bogus path name to do the rename()
@@ -2885,37 +2885,49 @@ fn dirCreateFileAtomic(
         var path_buffer: [PATH_MAX]u8 = undefined;
         const sub_path_posix = try pathToPosix(dest_dirname orelse ".", &path_buffer);
 
+        const transaction_dir = try dirOpenDir(ev, dir, dest_dirname orelse ".", .{});
+        var transaction_dir_owned = true;
+        defer if (transaction_dir_owned) transaction_dir.close(io(ev));
+        var preparation = try File.Atomic.preparePortable(
+            ev.allocator(),
+            io(ev),
+            Dir.path.basename(dest_path),
+            .link,
+        );
+        var preparation_owned = true;
+        defer if (preparation_owned) preparation.deinit();
+
         var cancel_region: CancelRegion = .init();
         defer cancel_region.deinit();
-        return .{
-            .file = .{
-                .handle = ev.openat(
-                    &cancel_region,
-                    dir.handle,
-                    sub_path_posix,
-                    flags,
-                    options.permissions.toMode(),
-                ) catch |err| switch (err) {
-                    error.IsDir, error.FileNotFound, error.OperationUnsupported => {
-                        // Ambiguous error code. It might mean the file system
-                        // does not support O_TMPFILE. Therefore, we must fall
-                        // back to not using O_TMPFILE.
-                        break :tmpfile;
-                    },
-                    error.FileTooBig => return errnoBug(.FBIG),
-                    error.DeviceBusy => return errnoBug(.BUSY), // O_EXCL not passed
-                    error.PathAlreadyExists => return errnoBug(.EXIST), // Not creating.
-                    else => |e| return e,
+        const file: File = .{
+            .handle = ev.openat(
+                &cancel_region,
+                dir.handle,
+                sub_path_posix,
+                flags,
+                options.permissions.toMode(),
+            ) catch |err| switch (err) {
+                error.IsDir, error.FileNotFound, error.OperationUnsupported => {
+                    // Ambiguous error code. It might mean the file system
+                    // does not support O_TMPFILE. Therefore, we must fall
+                    // back to not using O_TMPFILE.
+                    break :tmpfile;
                 },
-                .flags = .{ .nonblocking = false },
+                error.FileTooBig => return errnoBug(.FBIG),
+                error.DeviceBusy => return errnoBug(.BUSY), // O_EXCL not passed
+                error.PathAlreadyExists => return errnoBug(.EXIST), // Not creating.
+                else => |e| return e,
             },
-            .file_basename_hex = 0,
-            .dest_sub_path = dest_path,
-            .file_open = true,
-            .file_exists = false,
-            .close_dir_on_deinit = false,
-            .dir = dir,
+            .flags = .{ .nonblocking = false },
         };
+        transaction_dir_owned = false;
+        preparation_owned = false;
+        return .{ .value = preparation.finish(
+            file,
+            transaction_dir,
+            0,
+            false,
+        ) };
     }
 
     if (Dir.path.dirname(dest_path)) |dirname| {
@@ -2938,10 +2950,22 @@ fn dirCreateFileAtomic(
         else
             try dirOpenDir(ev, dir, dirname, .{});
 
-        return ev.atomicFileInit(Dir.path.basename(dest_path), options.permissions, new_dir, true);
+        return ev.atomicFileInit(
+            Dir.path.basename(dest_path),
+            options.permissions,
+            new_dir,
+            true,
+            if (options.replace) .replace else .link,
+        );
     }
 
-    return ev.atomicFileInit(dest_path, options.permissions, dir, false);
+    return ev.atomicFileInit(
+        dest_path,
+        options.permissions,
+        dir,
+        false,
+        if (options.replace) .replace else .link,
+    );
 }
 
 fn atomicFileInit(
@@ -2950,7 +2974,24 @@ fn atomicFileInit(
     permissions: File.Permissions,
     dir: Dir,
     close_dir_on_deinit: bool,
-) Dir.CreateFileAtomicError!File.Atomic {
+    mode: File.Atomic.PublicationMode,
+) Dir.CreateFileAtomicError!File.Atomic.OwnedResult(File.Atomic) {
+    const transaction_dir = if (close_dir_on_deinit)
+        dir
+    else
+        try dirOpenDir(ev, dir, ".", .{});
+    var transaction_dir_owned = true;
+    errdefer if (transaction_dir_owned) transaction_dir.close(io(ev));
+
+    var preparation = try File.Atomic.preparePortable(
+        ev.allocator(),
+        io(ev),
+        dest_basename,
+        mode,
+    );
+    var preparation_owned = true;
+    errdefer if (preparation_owned) preparation.deinit();
+
     while (true) {
         var random_integer: u64 = undefined;
         random(ev, @ptrCast(&random_integer));
@@ -2970,15 +3011,14 @@ fn atomicFileInit(
 
             else => |e| return e,
         };
-        return .{
-            .file = file,
-            .file_basename_hex = random_integer,
-            .dest_sub_path = dest_basename,
-            .file_open = true,
-            .file_exists = true,
-            .close_dir_on_deinit = close_dir_on_deinit,
-            .dir = dir,
-        };
+        transaction_dir_owned = false;
+        preparation_owned = false;
+        return .{ .value = preparation.finish(
+            file,
+            transaction_dir,
+            random_integer,
+            true,
+        ) };
     }
 }
 

@@ -1,10 +1,13 @@
 const std = @import("std");
 const Io = std.Io;
 const Dir = std.Io.Dir;
+const AtomicFileRoot = @import("atomic_file_support.zig").Root;
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const io = init.io;
+    var atomic_files: AtomicFileRoot = .init(io);
+    defer atomic_files.deinit();
     const args = try init.minimal.args.toSlice(arena);
 
     const zig_src_lib_path = args[1];
@@ -41,7 +44,7 @@ pub fn main(init: std.process.Init) !void {
         while (try walker.next(io)) |entry| {
             if (entry.kind != .file) continue;
 
-            src_crt_dir.copyFile(entry.path, dest_crt_dir, entry.path, io, .{}) catch |err| switch (err) {
+            atomic_files.copyFile(src_crt_dir, entry.path, dest_crt_dir, entry.path, .{}) catch |err| switch (err) {
                 error.FileNotFound => {
                     const keep = for (kept_crt_files) |item| {
                         if (std.mem.eql(u8, entry.path, item)) break true;
@@ -60,7 +63,7 @@ pub fn main(init: std.process.Init) !void {
             };
         }
 
-        if (fail) std.process.exit(1);
+        if (fail) atomic_files.exit(1);
     }
 
     {
@@ -92,7 +95,13 @@ pub fn main(init: std.process.Init) !void {
             while (try walker.next(io)) |entry| {
                 if (entry.kind != .file) continue;
 
-                src_winpthreads_dir.copyFile(entry.path, dest_winpthreads_dir, entry.path, io, .{}) catch |err| switch (err) {
+                atomic_files.copyFile(
+                    src_winpthreads_dir,
+                    entry.path,
+                    dest_winpthreads_dir,
+                    entry.path,
+                    .{},
+                ) catch |err| switch (err) {
                     error.FileNotFound => {
                         std.log.warn("deleting {s}", .{entry.path});
                         try dest_winpthreads_dir.deleteFile(io, entry.path);
@@ -104,7 +113,7 @@ pub fn main(init: std.process.Init) !void {
                 };
             }
 
-            if (fail) std.process.exit(1);
+            if (fail) atomic_files.exit(1);
         }
     }
 
@@ -152,12 +161,12 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.endsWith(u8, entry.basename, "_onecore.def"))
                 continue;
 
-            src_crt_dir.copyFile(entry.path, dest_crt_dir, entry.path, io, .{}) catch |err| {
+            atomic_files.copyFile(src_crt_dir, entry.path, dest_crt_dir, entry.path, .{}) catch |err| {
                 std.log.err("unable to copy {s}: {t}", .{ entry.path, err });
                 fail = true;
             };
         }
-        if (fail) std.process.exit(1);
+        if (fail) atomic_files.exit(1);
     }
 
     return std.process.cleanExit(io);

@@ -19,6 +19,11 @@ const expectEqualSlices = std.testing.expectEqualSlices;
 const expectEqualStrings = std.testing.expectEqualStrings;
 const expectError = std.testing.expectError;
 const tmpDir = std.testing.tmpDir;
+const atomic_test_support = @import("../Io/File/Atomic/test_support.zig");
+const expectAtomicOwnedValue = atomic_test_support.expectOwnedValue;
+const expectAtomicPublished = atomic_test_support.expectPublished;
+const expectAtomicPublicationError = atomic_test_support.expectPublicationError;
+const abortAtomicAndReturnError = atomic_test_support.abortAndReturnError;
 
 // This is kept in sync with Io.Threaded.realPath .
 pub inline fn isRealPathSupported() bool {
@@ -1645,10 +1650,18 @@ test "copyFile" {
             try ctx.dir.writeFile(io, .{ .sub_path = src_file, .data = data });
             defer ctx.dir.deleteFile(io, src_file) catch {};
 
-            try ctx.dir.copyFile(src_file, ctx.dir, dest_file, io, .{});
+            _ = try expectAtomicOwnedValue(
+                void,
+                try ctx.dir.copyFile(src_file, ctx.dir, dest_file, io, .{}),
+                io,
+            );
             defer ctx.dir.deleteFile(io, dest_file) catch {};
 
-            try ctx.dir.copyFile(src_file, ctx.dir, dest_file2, io, .{});
+            _ = try expectAtomicOwnedValue(
+                void,
+                try ctx.dir.copyFile(src_file, ctx.dir, dest_file2, io, .{}),
+                io,
+            );
             defer ctx.dir.deleteFile(io, dest_file2) catch {};
 
             try expectFileContents(io, ctx.dir, dest_file, data);
@@ -1679,24 +1692,44 @@ test "AtomicFile" {
 
             // link() succeeds with no file already present
             {
-                var af = try ctx.dir.createFileAtomic(io, test_out_file, .{ .replace = false });
-                defer af.deinit(io);
-                try af.file.writeStreamingAll(io, test_content);
-                try af.link(io);
+                var af = try expectAtomicOwnedValue(
+                    File.Atomic,
+                    try ctx.dir.createFileAtomic(io, test_out_file, .{ .replace = false }),
+                    io,
+                );
+                af.file.writeStreamingAll(io, test_content) catch |cause| {
+                    return abortAtomicAndReturnError(&af, io, cause);
+                };
+                try expectAtomicPublished(File.Atomic.LinkError, af.link(io), io);
             }
             // link() returns error.PathAlreadyExists if file already present
             {
-                var af = try ctx.dir.createFileAtomic(io, test_out_file, .{ .replace = false });
-                defer af.deinit(io);
-                try af.file.writeStreamingAll(io, test_content);
-                try expectError(error.PathAlreadyExists, af.link(io));
+                var af = try expectAtomicOwnedValue(
+                    File.Atomic,
+                    try ctx.dir.createFileAtomic(io, test_out_file, .{ .replace = false }),
+                    io,
+                );
+                af.file.writeStreamingAll(io, test_content) catch |cause| {
+                    return abortAtomicAndReturnError(&af, io, cause);
+                };
+                try expectAtomicPublicationError(
+                    File.Atomic.LinkError,
+                    error.PathAlreadyExists,
+                    af.link(io),
+                    io,
+                );
             }
             // replace() succeeds if file already present
             {
-                var af = try ctx.dir.createFileAtomic(io, test_out_file, .{ .replace = true });
-                defer af.deinit(io);
-                try af.file.writeStreamingAll(io, test_content);
-                try af.replace(io);
+                var af = try expectAtomicOwnedValue(
+                    File.Atomic,
+                    try ctx.dir.createFileAtomic(io, test_out_file, .{ .replace = true }),
+                    io,
+                );
+                af.file.writeStreamingAll(io, test_content) catch |cause| {
+                    return abortAtomicAndReturnError(&af, io, cause);
+                };
+                try expectAtomicPublished(File.Atomic.ReplaceError, af.replace(io), io);
             }
             const content = try ctx.dir.readFileAlloc(io, test_out_file, allocator, .limited(9999));
             try expectEqualStrings(test_content, content);
@@ -2068,7 +2101,11 @@ test "'.' and '..' in Dir functions" {
             created_file.close(io);
             try ctx.dir.access(io, file_path, .{});
 
-            try ctx.dir.copyFile(file_path, ctx.dir, copy_path, io, .{});
+            _ = try expectAtomicOwnedValue(
+                void,
+                try ctx.dir.copyFile(file_path, ctx.dir, copy_path, io, .{}),
+                io,
+            );
             try ctx.dir.rename(copy_path, ctx.dir, rename_path, io);
             const renamed_file = try ctx.dir.openFile(io, rename_path, .{});
             renamed_file.close(io);
@@ -2076,7 +2113,11 @@ test "'.' and '..' in Dir functions" {
 
             try ctx.dir.writeFile(io, .{ .sub_path = update_path, .data = "something" });
             var dir = ctx.dir;
-            const prev_status = try dir.updateFile(io, file_path, dir, update_path, .{});
+            const prev_status = try expectAtomicOwnedValue(
+                Dir.PrevStatus,
+                try dir.updateFile(io, file_path, dir, update_path, .{}),
+                io,
+            );
             try expectEqual(Dir.PrevStatus.stale, prev_status);
 
             try ctx.dir.deleteDir(io, subdir_path);
@@ -2110,7 +2151,11 @@ test "'.' and '..' in absolute functions" {
     try Dir.accessAbsolute(io, created_file_path, .{});
 
     const copied_file_path = try Dir.path.join(allocator, &.{ subdir_path, "../copy" });
-    try Dir.copyFileAbsolute(created_file_path, copied_file_path, io, .{});
+    _ = try expectAtomicOwnedValue(
+        void,
+        try Dir.copyFileAbsolute(created_file_path, copied_file_path, io, .{}),
+        io,
+    );
     const renamed_file_path = try Dir.path.join(allocator, &.{ subdir_path, "../rename" });
     try Dir.renameAbsolute(copied_file_path, renamed_file_path, io);
     const renamed_file = try Dir.openFileAbsolute(io, renamed_file_path, .{});

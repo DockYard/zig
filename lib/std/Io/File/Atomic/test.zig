@@ -1,8 +1,7 @@
-// This module is the executable red specification for the backend-owned Windows
+// This module is the executable specification for the backend-owned Windows
 // atomic transaction implemented in task #543. `ModelSubject` calibrates the
-// oracle and mutants without changing production behavior. Until that task,
-// Atomic.zig intentionally adds only this test import, and the unique production
-// binding marker at the end of this file intentionally remains the sole red.
+// oracle and mutants, while `WindowsProductionSubject` qualifies the shared
+// production state machine against the same deterministic contract.
 
 const std = @import("std");
 const Atomic = std.Io.File.Atomic;
@@ -71,6 +70,7 @@ const ProviderDescriptor = struct {
     kind: ProviderKind,
     serial: u64,
     forces_archive_on_publication: bool,
+    rename_ex_supported: bool = true,
 };
 
 const AttributePostcondition = struct {
@@ -96,6 +96,7 @@ const CapabilityScenario = enum {
     ntfs_replace_supported,
     ntfs_link_supported,
     fast_fat_replace_refused,
+    ntfs_rename_ex_refused,
 };
 
 const CapabilityExpectation = struct {
@@ -274,6 +275,13 @@ const fast_fat_provider: ProviderDescriptor = .{
     .forces_archive_on_publication = true,
 };
 
+const ntfs_without_rename_ex_provider: ProviderDescriptor = .{
+    .kind = .ntfs,
+    .serial = 0x4E54_4653,
+    .forces_archive_on_publication = false,
+    .rename_ex_supported = false,
+};
+
 const ContractRequirements = struct {
     metadata_plan: MetadataPlan = default_metadata_plan,
     destination: DestinationCoordinate = .destination,
@@ -338,6 +346,21 @@ fn capabilityExpectation(scenario: CapabilityScenario) CapabilityExpectation {
                 },
                 .required_timestamp_postcondition = .{ .token = 0x2026_0824 },
                 .required_creation_only = 0,
+            },
+            .supported = false,
+        },
+        .ntfs_rename_ex_refused => .{
+            .key = .{
+                .provider = ntfs_without_rename_ex_provider,
+                .mechanism = .rename_ex,
+                .mode = .replace,
+                .required_attribute_postcondition = .{
+                    .set = attribute_system,
+                    .clear = attribute_readonly | attribute_archive,
+                    .preserve = attribute_encrypted,
+                },
+                .required_timestamp_postcondition = .{ .token = 0x2026_0824 },
+                .required_creation_only = attribute_encrypted,
             },
             .supported = false,
         },
@@ -438,14 +461,16 @@ const StateOracle = struct {
             return error.TerminalStateOperation;
         }
         if (oracle.extended_disposition_armed_for) |armed_file_object| {
-            if (event.tag != .close_publication_abort or event.file_object != armed_file_object) {
-                return error.OperationAfterExtendedDisposition;
-            }
+            const closes_armed_authority =
+                (event.tag == .close_publication_abort or event.tag == .close_staging_anchor) and
+                event.file_object == armed_file_object;
+            if (!closes_armed_authority) return error.OperationAfterExtendedDisposition;
         }
         if (oracle.legacy_disposition_armed_for) |armed_file_object| {
-            if (event.tag != .close_publication_abort or event.file_object != armed_file_object) {
-                return error.OperationAfterLegacyDisposition;
-            }
+            const closes_armed_authority =
+                (event.tag == .close_publication_abort or event.tag == .close_staging_anchor) and
+                event.file_object == armed_file_object;
+            if (!closes_armed_authority) return error.OperationAfterLegacyDisposition;
         }
         if (oracle.namespace_published and event.class == .fallible_semantic) {
             return error.FallibleSemanticOperationAfterPublication;
@@ -530,9 +555,14 @@ const StateOracle = struct {
             .validate_role_identity => try oracle.validateRoleIdentity(),
             .transition_writing => {
                 if (oracle.staging_anchor_open) return error.StagingAnchorStillOpen;
+                if (oracle.capability_evaluated and !oracle.capability_supported) {
+                    return error.CapabilityRefusalBypassed;
+                }
                 if (oracle.phase != .initializing or
                     !oracle.creation_requirements_verified or
-                    !oracle.role_identity_validated)
+                    !oracle.role_identity_validated or
+                    !oracle.capability_evaluated or
+                    !oracle.capability_supported)
                 {
                     return error.InvalidPhaseTransition;
                 }
@@ -541,10 +571,7 @@ const StateOracle = struct {
                 if (oracle.cancellation_protected) return error.AlreadyCancellationProtected;
             },
             .transition_ready_to_publish => {
-                if (oracle.phase != .writing or
-                    !oracle.cancellation_protected or
-                    oracle.writer_open)
-                {
+                if (oracle.phase != .writing or oracle.writer_open) {
                     return error.InvalidPhaseTransition;
                 }
                 if (!oracle.writer_flushed) return error.WriterFlushNotObserved;
@@ -552,10 +579,7 @@ const StateOracle = struct {
             .set_final_basic_information => {
                 try oracle.validateRoleEvent(event, .metadata, oracle.metadata_file_object, true);
                 const update = event.basic_update orelse return error.MissingMetadataUpdate;
-                if (oracle.phase != .ready_to_publish or
-                    !oracle.cancellation_protected or
-                    oracle.writer_open)
-                {
+                if (oracle.phase != .ready_to_publish or oracle.writer_open) {
                     return error.WriterFileObjectStillOpen;
                 }
                 if (!update.combined) return error.MetadataNotCombined;
@@ -576,7 +600,9 @@ const StateOracle = struct {
                     oracle.publication_file_object,
                     true,
                 );
-                if (!oracle.final_metadata_verified) return error.FinalMetadataNotVerified;
+                if (oracle.phase != .initializing or !oracle.role_identity_validated) {
+                    return error.RoleIdentityNotValidated;
+                }
             },
             .evaluate_capability => try oracle.validateCapabilityDecision(event),
             .publish_namespace => {
@@ -637,16 +663,36 @@ const StateOracle = struct {
                     return error.RollbackBasicInformationUpdateMismatch;
                 }
             },
-            .abort_arm_disposition_ex => try oracle.validateAbortRoleEvent(
-                event,
-                .publication_abort,
-                oracle.publication_file_object,
-            ),
-            .abort_arm_disposition_legacy => {
+            .abort_arm_disposition_ex => {
+                const authority_role: Role = if (oracle.phase == .initializing and
+                    !oracle.publication_open)
+                    .staging_anchor
+                else
+                    .publication_abort;
                 try oracle.validateAbortRoleEvent(
                     event,
-                    .publication_abort,
-                    oracle.publication_file_object,
+                    authority_role,
+                    switch (authority_role) {
+                        .staging_anchor => oracle.staging_file_object,
+                        .publication_abort => oracle.publication_file_object,
+                        else => unreachable,
+                    },
+                );
+            },
+            .abort_arm_disposition_legacy => {
+                const authority_role: Role = if (oracle.phase == .initializing and
+                    !oracle.publication_open)
+                    .staging_anchor
+                else
+                    .publication_abort;
+                try oracle.validateAbortRoleEvent(
+                    event,
+                    authority_role,
+                    switch (authority_role) {
+                        .staging_anchor => oracle.staging_file_object,
+                        .publication_abort => oracle.publication_file_object,
+                        else => unreachable,
+                    },
                 );
                 if (!oracle.extended_disposition_refused) {
                     return error.ExtendedDispositionRefusalMissing;
@@ -702,7 +748,21 @@ const StateOracle = struct {
             .query_publication_internal_identity => oracle.queried_publication_identity = event.identity,
             .query_writer_internal_identity => oracle.queried_writer_identity = event.identity,
             .validate_role_identity => oracle.role_identity_validated = true,
-            .close_staging_anchor => oracle.staging_anchor_open = false,
+            .close_staging_anchor => {
+                oracle.staging_anchor_open = false;
+                if (oracle.extended_disposition_armed_for) |armed_file_object| {
+                    if (event.file_object == armed_file_object) {
+                        oracle.extended_disposition_armed_for = null;
+                        oracle.staging_exists = false;
+                    }
+                }
+                if (oracle.legacy_disposition_armed_for) |armed_file_object| {
+                    if (event.file_object == armed_file_object) {
+                        oracle.legacy_disposition_armed_for = null;
+                        oracle.staging_exists = false;
+                    }
+                }
+            },
             .close_writer => oracle.writer_open = false,
             .close_metadata => oracle.metadata_open = false,
             .flush_writer => oracle.writer_flushed = true,
@@ -809,7 +869,6 @@ const StateOracle = struct {
 
     fn validateFinalMetadata(oracle: *const StateOracle, event: Event) !void {
         if (oracle.phase != .ready_to_publish or
-            !oracle.cancellation_protected or
             oracle.final_metadata_set_count != 1 or
             oracle.final_metadata_verified)
         {
@@ -837,12 +896,11 @@ const StateOracle = struct {
     }
 
     fn validateCapabilityDecision(oracle: *const StateOracle, event: Event) !void {
-        if (oracle.phase != .ready_to_publish or
-            !oracle.cancellation_protected or
-            !oracle.final_metadata_verified or
+        if (oracle.phase != .initializing or
+            !oracle.role_identity_validated or
             oracle.capability_evaluated)
         {
-            return error.FinalMetadataNotVerified;
+            return error.RoleIdentityNotValidated;
         }
         const provider = oracle.provider orelse return error.ProviderNotQueried;
         const key = event.capability_key orelse return error.MissingCapabilityKey;
@@ -863,7 +921,9 @@ const StateOracle = struct {
         try oracle.validateRoleEvent(event, expected_role, expected_file_object, true);
         if (oracle.writer_open) return error.WriterFileObjectStillOpen;
         if (!oracle.cancellation_protected or
-            (oracle.phase != .writing and oracle.phase != .ready_to_publish) or
+            (oracle.phase != .initializing and
+                oracle.phase != .writing and
+                oracle.phase != .ready_to_publish) or
             oracle.namespace_published or
             !oracle.staging_exists)
         {
@@ -1008,7 +1068,32 @@ const NativeConfiguration = struct {
     fail_at: ?FailurePoint = null,
 };
 
+const ContractFileIdentity = FileIdentity;
+const ContractMetadataPlan = MetadataPlan;
+const ContractDestinationCoordinate = DestinationCoordinate;
+const ContractPublicationMechanism = PublicationMechanism;
+const ContractPublicationMode = PublicationMode;
+const ContractCapabilityKey = CapabilityKey;
+const contract_default_metadata_plan = default_metadata_plan;
+const contract_attribute_readonly = attribute_readonly;
+const contract_attribute_archive = attribute_archive;
+const contract_rollback_readonly_update = rollback_readonly_update;
+
 const ScriptedWindowsNativeOps = struct {
+    pub const AtomicHandle = HandleId;
+    pub const AtomicFileIdentity = ContractFileIdentity;
+    pub const AtomicBasicInformation = BasicInformation;
+    pub const AtomicMetadataPlan = ContractMetadataPlan;
+    pub const AtomicDestinationCoordinate = ContractDestinationCoordinate;
+    pub const AtomicPublicationMechanism = ContractPublicationMechanism;
+    pub const AtomicPublicationMode = ContractPublicationMode;
+    pub const AtomicCapabilityKey = ContractCapabilityKey;
+    pub const AtomicCancellationToken = void;
+    pub const atomic_default_metadata_plan = contract_default_metadata_plan;
+    pub const atomic_attribute_readonly = contract_attribute_readonly;
+    pub const atomic_attribute_archive = contract_attribute_archive;
+    pub const atomic_rollback_readonly_update = contract_rollback_readonly_update;
+
     expected: []const Event,
     expected_index: usize = 0,
     actual: [256]Event = undefined,
@@ -1091,7 +1176,7 @@ const ScriptedWindowsNativeOps = struct {
         try native_ops.state.observeSuccess(actual);
     }
 
-    fn createStagingIdentity(
+    pub fn createStagingIdentity(
         native_ops: *ScriptedWindowsNativeOps,
         request: OpenRequest,
     ) !HandleId {
@@ -1141,7 +1226,7 @@ const ScriptedWindowsNativeOps = struct {
         return handle;
     }
 
-    fn reopenFile(native_ops: *ScriptedWindowsNativeOps, request: OpenRequest) !HandleId {
+    pub fn reopenFile(native_ops: *ScriptedWindowsNativeOps, request: OpenRequest) !HandleId {
         const handle: HandleId = @enumFromInt(native_ops.next_handle_value);
         const file_object: FileObjectId = @enumFromInt(native_ops.next_file_object_value);
         const tag: OperationTag = switch (request.role) {
@@ -1226,7 +1311,7 @@ const ScriptedWindowsNativeOps = struct {
         return handle;
     }
 
-    fn queryCreationRequirements(native_ops: *ScriptedWindowsNativeOps, handle: HandleId) !u32 {
+    pub fn queryCreationRequirements(native_ops: *ScriptedWindowsNativeOps, handle: HandleId) !u32 {
         const record = native_ops.findHandle(handle) orelse return error.UnknownHandle;
         try native_ops.consume(.{
             .tag = .query_creation_requirements_prewrite,
@@ -1240,7 +1325,7 @@ const ScriptedWindowsNativeOps = struct {
         return native_ops.configuration.creation_attributes;
     }
 
-    fn recordCreationRequirementsVerified(
+    pub fn recordCreationRequirementsVerified(
         native_ops: *ScriptedWindowsNativeOps,
         required_attributes: u32,
     ) !void {
@@ -1251,7 +1336,7 @@ const ScriptedWindowsNativeOps = struct {
         });
     }
 
-    fn queryIdentity(native_ops: *ScriptedWindowsNativeOps, handle: HandleId) !FileIdentity {
+    pub fn queryIdentity(native_ops: *ScriptedWindowsNativeOps, handle: HandleId) !FileIdentity {
         const record = native_ops.findHandle(handle) orelse return error.UnknownHandle;
         const tag: OperationTag = switch (record.role) {
             .staging_anchor => .query_staging_internal_identity,
@@ -1270,7 +1355,7 @@ const ScriptedWindowsNativeOps = struct {
         return record.identity;
     }
 
-    fn recordRoleIdentityValidated(
+    pub fn recordRoleIdentityValidated(
         native_ops: *ScriptedWindowsNativeOps,
         identity: FileIdentity,
     ) !void {
@@ -1281,7 +1366,7 @@ const ScriptedWindowsNativeOps = struct {
         });
     }
 
-    fn closeHandle(native_ops: *ScriptedWindowsNativeOps, handle: HandleId) !void {
+    pub fn closeHandle(native_ops: *ScriptedWindowsNativeOps, handle: HandleId) !void {
         const record = native_ops.findHandle(handle) orelse return error.UnknownHandle;
         if (!record.open) return error.HandleAlreadyClosed;
         const tag: OperationTag = switch (record.role) {
@@ -1301,7 +1386,7 @@ const ScriptedWindowsNativeOps = struct {
         record.open = false;
     }
 
-    fn transition(native_ops: *ScriptedWindowsNativeOps, phase: Phase) !void {
+    pub fn transition(native_ops: *ScriptedWindowsNativeOps, phase: Phase) !void {
         const tag: OperationTag = switch (phase) {
             .initializing => .transition_writing,
             .writing => .transition_writing,
@@ -1312,7 +1397,7 @@ const ScriptedWindowsNativeOps = struct {
         try native_ops.consume(.{ .tag = tag, .class = .local_state });
     }
 
-    fn flushWriter(native_ops: *ScriptedWindowsNativeOps, handle: HandleId) !void {
+    pub fn flushWriter(native_ops: *ScriptedWindowsNativeOps, handle: HandleId) !void {
         const record = native_ops.findHandle(handle) orelse return error.UnknownHandle;
         if (record.role != .writer or !record.open) return error.WriterUnavailable;
         try native_ops.consume(.{
@@ -1325,21 +1410,27 @@ const ScriptedWindowsNativeOps = struct {
         });
     }
 
-    fn enterCancellationProtection(native_ops: *ScriptedWindowsNativeOps) !void {
+    pub fn enterCancellationProtection(
+        native_ops: *ScriptedWindowsNativeOps,
+    ) !AtomicCancellationToken {
         try native_ops.consume(.{
             .tag = .enter_cancellation_protection,
             .class = .local_state,
         });
     }
 
-    fn restoreCancellationProtection(native_ops: *ScriptedWindowsNativeOps) !void {
-        try native_ops.consume(.{
+    pub fn restoreCancellationProtection(
+        native_ops: *ScriptedWindowsNativeOps,
+        token: AtomicCancellationToken,
+    ) void {
+        _ = token;
+        native_ops.consume(.{
             .tag = .restore_cancellation_protection,
             .class = .infallible_cleanup,
-        });
+        }) catch unreachable;
     }
 
-    fn setFinalBasicInformation(
+    pub fn setFinalBasicInformation(
         native_ops: *ScriptedWindowsNativeOps,
         handle: HandleId,
         update: BasicInformationUpdate,
@@ -1362,7 +1453,7 @@ const ScriptedWindowsNativeOps = struct {
         }
     }
 
-    fn queryFinalBasicInformation(
+    pub fn queryFinalBasicInformation(
         native_ops: *ScriptedWindowsNativeOps,
         handle: HandleId,
     ) !BasicInformation {
@@ -1379,7 +1470,7 @@ const ScriptedWindowsNativeOps = struct {
         return native_ops.configuration.observed_final_basic;
     }
 
-    fn recordFinalBasicInformationVerified(
+    pub fn recordFinalBasicInformationVerified(
         native_ops: *ScriptedWindowsNativeOps,
         observed: BasicInformation,
     ) !void {
@@ -1390,7 +1481,7 @@ const ScriptedWindowsNativeOps = struct {
         });
     }
 
-    fn queryProviderDescriptor(
+    pub fn queryProviderDescriptor(
         native_ops: *ScriptedWindowsNativeOps,
         handle: HandleId,
     ) !ProviderDescriptor {
@@ -1407,7 +1498,7 @@ const ScriptedWindowsNativeOps = struct {
         return native_ops.configuration.provider;
     }
 
-    fn recordCapabilityDecision(
+    pub fn recordCapabilityDecision(
         native_ops: *ScriptedWindowsNativeOps,
         capability_key: CapabilityKey,
         supported: bool,
@@ -1420,7 +1511,7 @@ const ScriptedWindowsNativeOps = struct {
         });
     }
 
-    fn publishNamespace(
+    pub fn publishNamespace(
         native_ops: *ScriptedWindowsNativeOps,
         handle: HandleId,
         destination: DestinationCoordinate,
@@ -1441,7 +1532,7 @@ const ScriptedWindowsNativeOps = struct {
         });
     }
 
-    fn abortQueryBasicInformation(
+    pub fn abortQueryBasicInformation(
         native_ops: *ScriptedWindowsNativeOps,
         handle: HandleId,
     ) !BasicInformation {
@@ -1463,11 +1554,13 @@ const ScriptedWindowsNativeOps = struct {
         return basic;
     }
 
-    fn abortClearReadOnly(
+    pub fn abortClearReadOnly(
         native_ops: *ScriptedWindowsNativeOps,
         handle: HandleId,
+        observed: BasicInformation,
         update: BasicInformationUpdate,
     ) !void {
+        _ = observed;
         const record = native_ops.findHandle(handle) orelse return error.UnknownHandle;
         try native_ops.consume(.{
             .tag = .abort_clear_staging_readonly,
@@ -1481,24 +1574,24 @@ const ScriptedWindowsNativeOps = struct {
         native_ops.native_staging_readonly = false;
     }
 
-    fn armDispositionEx(native_ops: *ScriptedWindowsNativeOps, handle: HandleId) !void {
+    pub fn armDispositionEx(native_ops: *ScriptedWindowsNativeOps, handle: HandleId) !void {
         const record = native_ops.findHandle(handle) orelse return error.UnknownHandle;
         try native_ops.consume(.{
             .tag = .abort_arm_disposition_ex,
             .class = .fallible_semantic,
-            .role = .publication_abort,
+            .role = record.role,
             .handle = record.handle,
             .file_object = record.file_object,
             .identity = record.identity,
         });
     }
 
-    fn armLegacyDisposition(native_ops: *ScriptedWindowsNativeOps, handle: HandleId) !void {
+    pub fn armLegacyDisposition(native_ops: *ScriptedWindowsNativeOps, handle: HandleId) !void {
         const record = native_ops.findHandle(handle) orelse return error.UnknownHandle;
         try native_ops.consume(.{
             .tag = .abort_arm_disposition_legacy,
             .class = .fallible_semantic,
-            .role = .publication_abort,
+            .role = record.role,
             .handle = record.handle,
             .file_object = record.file_object,
             .identity = record.identity,
@@ -1673,7 +1766,12 @@ fn closeEvent(tag: OperationTag, role: Role, handle: HandleId, file_object: File
     };
 }
 
-fn setupTrace(metadata_plan: MetadataPlan) [13]Event {
+fn setupTrace(
+    metadata_plan: MetadataPlan,
+    provider: ProviderDescriptor,
+    capability_key: CapabilityKey,
+    supported: bool,
+) [15]Event {
     return .{
         openEvent(
             .create_staging_identity,
@@ -1747,24 +1845,52 @@ fn setupTrace(metadata_plan: MetadataPlan) [13]Event {
             .class = .local_state,
             .identity = staging_identity,
         },
+        .{
+            .tag = .query_provider_descriptor,
+            .class = .fallible_semantic,
+            .role = .publication_abort,
+            .handle = publication_handle,
+            .file_object = publication_file_object,
+            .identity = staging_identity,
+            .provider = provider,
+        },
+        .{
+            .tag = .evaluate_capability,
+            .class = .local_state,
+            .capability_key = capability_key,
+            .capability_supported = supported,
+        },
         closeEvent(.close_staging_anchor, .staging_anchor, staging_handle, staging_file_object),
         .{ .tag = .transition_writing, .class = .local_state },
     };
 }
 
-const setup_trace = setupTrace(default_metadata_plan);
-const fast_fat_setup_trace = setupTrace(fast_fat_metadata_plan);
+const setup_trace = setupTrace(
+    default_metadata_plan,
+    ntfs_provider,
+    capabilityExpectation(.ntfs_replace_supported).key,
+    true,
+);
+const setup_link_trace = setupTrace(
+    default_metadata_plan,
+    ntfs_provider,
+    capabilityExpectation(.ntfs_link_supported).key,
+    true,
+);
+const fast_fat_setup_trace = setupTrace(
+    fast_fat_metadata_plan,
+    fast_fat_provider,
+    capabilityExpectation(.fast_fat_replace_refused).key,
+    false,
+);
 
 fn finalizeTrace(
     metadata_plan: MetadataPlan,
     observed_final_basic: BasicInformation,
-    provider: ProviderDescriptor,
     mode: PublicationMode,
-    capability_key: CapabilityKey,
-    supported: bool,
     comptime include_publication: bool,
-) [if (include_publication) 14 else 10]Event {
-    var trace: [if (include_publication) 14 else 10]Event = undefined;
+) [if (include_publication) 12 else 6]Event {
+    var trace: [if (include_publication) 12 else 6]Event = undefined;
     trace[0] = .{
         .tag = .flush_writer,
         .class = .fallible_semantic,
@@ -1773,10 +1899,9 @@ fn finalizeTrace(
         .file_object = writer_file_object,
         .identity = staging_identity,
     };
-    trace[1] = .{ .tag = .enter_cancellation_protection, .class = .local_state };
-    trace[2] = closeEvent(.close_writer, .writer, writer_handle, writer_file_object);
-    trace[3] = .{ .tag = .transition_ready_to_publish, .class = .local_state };
-    trace[4] = .{
+    trace[1] = closeEvent(.close_writer, .writer, writer_handle, writer_file_object);
+    trace[2] = .{ .tag = .transition_ready_to_publish, .class = .local_state };
+    trace[3] = .{
         .tag = .set_final_basic_information,
         .class = .fallible_semantic,
         .role = .metadata,
@@ -1790,7 +1915,7 @@ fn finalizeTrace(
             .combined = true,
         },
     };
-    trace[5] = .{
+    trace[4] = .{
         .tag = .query_final_basic_information,
         .class = .fallible_semantic,
         .role = .metadata,
@@ -1799,28 +1924,14 @@ fn finalizeTrace(
         .identity = staging_identity,
         .basic_information = observed_final_basic,
     };
-    trace[6] = .{
+    trace[5] = .{
         .tag = .verify_final_basic_information,
         .class = .local_state,
         .basic_information = observed_final_basic,
     };
-    trace[7] = .{
-        .tag = .query_provider_descriptor,
-        .class = .fallible_semantic,
-        .role = .publication_abort,
-        .handle = publication_handle,
-        .file_object = publication_file_object,
-        .identity = staging_identity,
-        .provider = provider,
-    };
-    trace[8] = .{
-        .tag = .evaluate_capability,
-        .class = .local_state,
-        .capability_key = capability_key,
-        .capability_supported = supported,
-    };
     if (include_publication) {
-        trace[9] = .{
+        trace[6] = .{ .tag = .enter_cancellation_protection, .class = .local_state };
+        trace[7] = .{
             .tag = .publish_namespace,
             .class = .fallible_semantic,
             .role = .publication_abort,
@@ -1831,84 +1942,43 @@ fn finalizeTrace(
             .mechanism = .rename_ex,
             .mode = mode,
         };
-        trace[10] = .{ .tag = .transition_published, .class = .local_state };
-        trace[11] = closeEvent(.close_metadata, .metadata, metadata_handle, metadata_file_object);
-        trace[12] = closeEvent(
+        trace[8] = .{ .tag = .transition_published, .class = .local_state };
+        trace[9] = closeEvent(.close_metadata, .metadata, metadata_handle, metadata_file_object);
+        trace[10] = closeEvent(
             .close_publication_abort,
             .publication_abort,
             publication_handle,
             publication_file_object,
         );
-        trace[13] = .{ .tag = .restore_cancellation_protection, .class = .infallible_cleanup };
+        trace[11] = .{ .tag = .restore_cancellation_protection, .class = .infallible_cleanup };
         return trace;
     }
-    trace[9] = .{ .tag = .restore_cancellation_protection, .class = .infallible_cleanup };
     return trace;
 }
 
 const finalize_replace_trace = finalizeTrace(
     default_metadata_plan,
     default_final_basic,
-    ntfs_provider,
     .replace,
-    .{
-        .provider = ntfs_provider,
-        .mechanism = .rename_ex,
-        .mode = .replace,
-        .required_attribute_postcondition = .{
-            .set = attribute_system,
-            .clear = attribute_readonly | attribute_archive,
-            .preserve = attribute_encrypted,
-        },
-        .required_timestamp_postcondition = .{ .token = 0x2026_0824 },
-        .required_creation_only = attribute_encrypted,
-    },
-    true,
     true,
 );
 const finalize_link_trace = finalizeTrace(
     default_metadata_plan,
     default_final_basic,
-    ntfs_provider,
     .link,
-    .{
-        .provider = ntfs_provider,
-        .mechanism = .rename_ex,
-        .mode = .link,
-        .required_attribute_postcondition = .{
-            .set = attribute_system,
-            .clear = attribute_readonly | attribute_archive,
-            .preserve = attribute_encrypted,
-        },
-        .required_timestamp_postcondition = .{ .token = 0x2026_0824 },
-        .required_creation_only = attribute_encrypted,
-    },
-    true,
     true,
 );
-const finalize_unsupported_trace = finalizeTrace(
-    fast_fat_metadata_plan,
-    fast_fat_final_basic,
-    fast_fat_provider,
-    .replace,
-    .{
-        .provider = fast_fat_provider,
-        .mechanism = .rename_ex,
-        .mode = .replace,
-        .required_attribute_postcondition = .{
-            .set = attribute_system,
-            .clear = attribute_readonly | attribute_archive,
-            .preserve = 0,
-        },
-        .required_timestamp_postcondition = .{ .token = 0x2026_0824 },
-        .required_creation_only = 0,
-    },
-    false,
+const rename_ex_unsupported_setup_trace = setupTrace(
+    default_metadata_plan,
+    ntfs_without_rename_ex_provider,
+    capabilityExpectation(.ntfs_rename_ex_refused).key,
     false,
 );
+const rename_ex_unsupported_trace = rename_ex_unsupported_setup_trace[0..13].*;
 const success_replace_trace = setup_trace ++ finalize_replace_trace;
-const success_link_trace = setup_trace ++ finalize_link_trace;
-const unsupported_trace = fast_fat_setup_trace ++ finalize_unsupported_trace;
+const success_link_trace = setup_link_trace ++ finalize_link_trace;
+const unsupported_trace = fast_fat_setup_trace[0..13].*;
+const unsupported_bypass_trace = fast_fat_setup_trace;
 
 const abort_extended_trace = setup_trace ++ [_]Event{
     .{ .tag = .enter_cancellation_protection, .class = .local_state },
@@ -2465,16 +2535,12 @@ fn ModelSubject(comptime mutation: Mutation) type {
             destination: DestinationCoordinate = .destination,
             mechanism: PublicationMechanism = .rename_ex,
             mode: PublicationMode = .replace,
-        };
-
-        pub const FinalizeOptions = struct {
-            mode: PublicationMode,
             mutation: Mutation = .none,
         };
 
-        const AbortProgress = enum {
+        const AbortProgress = union(enum) {
             prepare_rollback,
-            clear_readonly,
+            clear_readonly: BasicInformation,
             try_disposition_ex,
             arm_legacy_disposition,
         };
@@ -2487,7 +2553,7 @@ fn ModelSubject(comptime mutation: Mutation) type {
             metadata: ?HandleId = null,
             publication_abort: ?HandleId = null,
             writer: ?HandleId = null,
-            identity: ?FileIdentity = null,
+            accepted_capability: ?CapabilityKey = null,
             final_metadata_applied: bool = false,
             final_metadata_verified: bool = false,
             abort_progress: AbortProgress = .prepare_rollback,
@@ -2591,7 +2657,51 @@ fn ModelSubject(comptime mutation: Mutation) type {
                 return error.FileIdentityMismatch;
             }
             try native_ops.recordRoleIdentityValidated(staging_role_identity);
-            transaction.identity = staging_role_identity;
+
+            const provider_query_handle = if (mutation == .provider_query_wrong_authority)
+                transaction.metadata.?
+            else
+                transaction.publication_abort.?;
+            const provider = try native_ops.queryProviderDescriptor(provider_query_handle);
+            const capability_key: CapabilityKey = .{
+                .provider = provider,
+                .mechanism = transaction.options.mechanism,
+                .mode = transaction.options.mode,
+                .required_attribute_postcondition = .{
+                    .set = transaction.options.metadata_plan.final_set,
+                    .clear = transaction.options.metadata_plan.final_clear,
+                    .preserve = transaction.options.metadata_plan.required_create_only,
+                },
+                .required_timestamp_postcondition = .{
+                    .token = transaction.options.metadata_plan.timestamp_token,
+                },
+                .required_creation_only = transaction.options.metadata_plan.required_create_only,
+            };
+            const supported = capabilitySupported(capability_key);
+            var reported_key = capability_key;
+            var reported_supported = supported;
+            switch (transaction.options.mutation) {
+                .capability_wrong_provider => reported_key.provider.serial ^= 1,
+                .capability_wrong_mechanism => reported_key.mechanism = .hard_link_unnamed,
+                .capability_wrong_mode => reported_key.mode = .link,
+                .capability_wrong_attributes => {
+                    reported_key.required_attribute_postcondition.set |= attribute_archive;
+                },
+                .capability_wrong_timestamp => {
+                    reported_key.required_timestamp_postcondition.token += 1;
+                },
+                .capability_wrong_creation_only => {
+                    reported_key.required_creation_only |= attribute_system;
+                },
+                .capability_support_lie => reported_supported = !supported,
+                else => {},
+            }
+            try native_ops.recordCapabilityDecision(reported_key, reported_supported);
+            if (!reported_supported and mutation != .fallback_after_capability_refusal) {
+                return error.UnsupportedAtomicMetadataPostcondition;
+            }
+            transaction.accepted_capability = capability_key;
+
             if (mutation != .leave_staging_anchor_open) {
                 try native_ops.closeHandle(transaction.staging_anchor.?);
             }
@@ -2599,7 +2709,7 @@ fn ModelSubject(comptime mutation: Mutation) type {
             transaction.current_phase = .writing;
         }
 
-        pub fn finalize(transaction: *Transaction, options: FinalizeOptions) !void {
+        pub fn finalize(transaction: *Transaction) !void {
             const native_ops = transaction.native_ops;
             if (transaction.current_phase == .writing) {
                 native_ops.flushWriter(transaction.writer.?) catch |failure| {
@@ -2617,12 +2727,6 @@ fn ModelSubject(comptime mutation: Mutation) type {
                     .create_attributes = 0,
                 });
             }
-
-            try native_ops.enterCancellationProtection();
-            var cancellation_restored = false;
-            defer if (!cancellation_restored) {
-                native_ops.restoreCancellationProtection() catch unreachable;
-            };
 
             if (transaction.current_phase == .writing) {
                 if (mutation == .metadata_before_writer_close) {
@@ -2663,64 +2767,25 @@ fn ModelSubject(comptime mutation: Mutation) type {
                     return error.FinalMetadataVerificationFailed;
                 }
                 var verification_claim = observed;
-                if (options.mutation == .forge_final_metadata_verification) {
+                if (transaction.options.mutation == .forge_final_metadata_verification) {
                     verification_claim.timestamp_token += 1;
                 }
                 try native_ops.recordFinalBasicInformationVerified(verification_claim);
                 transaction.final_metadata_verified = true;
             }
 
-            const provider_query_handle = if (mutation == .provider_query_wrong_authority)
-                transaction.metadata.?
-            else
-                transaction.publication_abort.?;
-            const provider = try native_ops.queryProviderDescriptor(provider_query_handle);
-            const capability_key: CapabilityKey = .{
-                .provider = provider,
-                .mechanism = transaction.options.mechanism,
-                .mode = options.mode,
-                .required_attribute_postcondition = .{
-                    .set = transaction.options.metadata_plan.final_set,
-                    .clear = transaction.options.metadata_plan.final_clear,
-                    .preserve = transaction.options.metadata_plan.required_create_only,
-                },
-                .required_timestamp_postcondition = .{
-                    .token = transaction.options.metadata_plan.timestamp_token,
-                },
-                .required_creation_only = transaction.options.metadata_plan.required_create_only,
-            };
-            const supported = capabilitySupported(capability_key);
-            var reported_key = capability_key;
-            var reported_supported = supported;
-            switch (options.mutation) {
-                .capability_wrong_provider => reported_key.provider.serial ^= 1,
-                .capability_wrong_mechanism => reported_key.mechanism = .hard_link_unnamed,
-                .capability_wrong_mode => reported_key.mode = .link,
-                .capability_wrong_attributes => {
-                    reported_key.required_attribute_postcondition.set |= attribute_archive;
-                },
-                .capability_wrong_timestamp => {
-                    reported_key.required_timestamp_postcondition.token += 1;
-                },
-                .capability_wrong_creation_only => {
-                    reported_key.required_creation_only |= attribute_system;
-                },
-                .capability_support_lie => reported_supported = !supported,
-                else => {},
-            }
-            try native_ops.recordCapabilityDecision(reported_key, reported_supported);
-            if (!reported_supported and mutation != .fallback_after_capability_refusal) {
+            const capability_key = transaction.accepted_capability orelse
                 return error.UnsupportedAtomicMetadataPostcondition;
-            }
-
+            const cancellation_token = try native_ops.enterCancellationProtection();
+            defer native_ops.restoreCancellationProtection(cancellation_token);
             try native_ops.publishNamespace(
                 transaction.publication_abort.?,
                 transaction.options.destination,
-                if (options.mutation == .publish_wrong_mechanism)
+                if (transaction.options.mutation == .publish_wrong_mechanism)
                     .hard_link_unnamed
                 else
-                    transaction.options.mechanism,
-                if (options.mutation == .publish_wrong_mode) .link else options.mode,
+                    capability_key.mechanism,
+                if (transaction.options.mutation == .publish_wrong_mode) .link else capability_key.mode,
             );
             if (mutation == .committed_unfinalized) {
                 transaction.current_phase = .committed_unfinalized;
@@ -2731,8 +2796,6 @@ fn ModelSubject(comptime mutation: Mutation) type {
             transaction.metadata = null;
             try native_ops.closeHandle(transaction.publication_abort.?);
             transaction.publication_abort = null;
-            try native_ops.restoreCancellationProtection();
-            cancellation_restored = true;
 
             if (mutation == .metadata_after_publication) {
                 try native_ops.recordForbiddenPostpublicationMetadata();
@@ -2745,8 +2808,8 @@ fn ModelSubject(comptime mutation: Mutation) type {
                     try transaction.native_ops.recordForbiddenRepeatedAbortWork();
                 }
                 if (mutation == .repeated_abort_cleanup) {
-                    try transaction.native_ops.enterCancellationProtection();
-                    try transaction.native_ops.restoreCancellationProtection();
+                    const token = try transaction.native_ops.enterCancellationProtection();
+                    transaction.native_ops.restoreCancellationProtection(token);
                 }
                 return;
             }
@@ -2762,12 +2825,13 @@ fn ModelSubject(comptime mutation: Mutation) type {
 
         fn abortOnce(transaction: *Transaction) !void {
             const native_ops = transaction.native_ops;
-            if (mutation != .abort_without_cancellation_protection) {
-                try native_ops.enterCancellationProtection();
-            }
-            var cancellation_restored = mutation == .abort_without_cancellation_protection;
-            defer if (!cancellation_restored) {
-                native_ops.restoreCancellationProtection() catch unreachable;
+            const cancellation_token: ?ScriptedWindowsNativeOps.AtomicCancellationToken =
+                if (mutation == .abort_without_cancellation_protection)
+                    null
+                else
+                    try native_ops.enterCancellationProtection();
+            defer if (cancellation_token) |token| {
+                native_ops.restoreCancellationProtection(token);
             };
 
             if (transaction.writer) |writer| {
@@ -2776,7 +2840,7 @@ fn ModelSubject(comptime mutation: Mutation) type {
             }
 
             if (mutation == .predict_extended_disposition_from_hint and
-                transaction.abort_progress == .prepare_rollback and
+                std.meta.activeTag(transaction.abort_progress) == .prepare_rollback and
                 native_ops.configuration.extended_disposition_support_hint)
             {
                 const metadata = transaction.metadata orelse
@@ -2786,7 +2850,7 @@ fn ModelSubject(comptime mutation: Mutation) type {
                 try native_ops.armDispositionEx(transaction.publication_abort.?);
             }
 
-            if (transaction.abort_progress == .prepare_rollback) {
+            if (std.meta.activeTag(transaction.abort_progress) == .prepare_rollback) {
                 const rollback_query_handle = if (mutation == .rollback_wrong_authority)
                     transaction.publication_abort.?
                 else
@@ -2795,22 +2859,30 @@ fn ModelSubject(comptime mutation: Mutation) type {
                     if (mutation == .swallowed_invalid_abort_work) {
                         const metadata = transaction.metadata orelse
                             return error.AbortMetadataAuthorityUnavailable;
-                        native_ops.abortClearReadOnly(metadata, rollback_readonly_update) catch {};
+                        native_ops.abortClearReadOnly(
+                            metadata,
+                            .{ .attributes = attribute_readonly, .timestamp_token = 0 },
+                            rollback_readonly_update,
+                        ) catch {};
                         return failure;
                     }
                     if (mutation != .clear_readonly_after_query_failure) return failure;
                     const metadata = transaction.metadata orelse
                         return error.AbortMetadataAuthorityUnavailable;
-                    try native_ops.abortClearReadOnly(metadata, rollback_readonly_update);
+                    try native_ops.abortClearReadOnly(
+                        metadata,
+                        .{ .attributes = attribute_readonly, .timestamp_token = 0 },
+                        rollback_readonly_update,
+                    );
                     return failure;
                 };
                 if (observed.attributes & attribute_readonly != 0 and mutation != .skip_readonly_clear) {
-                    transaction.abort_progress = .clear_readonly;
+                    transaction.abort_progress = .{ .clear_readonly = observed };
                 }
             }
 
             if (mutation == .repeated_rollback_query_after_clear_failure and
-                transaction.abort_progress == .clear_readonly and
+                std.meta.activeTag(transaction.abort_progress) == .clear_readonly and
                 native_ops.failure_hit)
             {
                 const metadata = transaction.metadata orelse
@@ -2818,18 +2890,22 @@ fn ModelSubject(comptime mutation: Mutation) type {
                 _ = try native_ops.abortQueryBasicInformation(metadata);
             }
 
-            if (transaction.abort_progress == .clear_readonly) {
+            if (std.meta.activeTag(transaction.abort_progress) == .clear_readonly) {
                 var update = rollback_readonly_update;
                 if (mutation == .rollback_wrong_update) {
                     update.clear_attributes |= attribute_archive;
                 }
                 const metadata = transaction.metadata orelse
                     return error.AbortMetadataAuthorityUnavailable;
-                try native_ops.abortClearReadOnly(metadata, update);
+                const observed = switch (transaction.abort_progress) {
+                    .clear_readonly => |snapshot| snapshot,
+                    else => unreachable,
+                };
+                try native_ops.abortClearReadOnly(metadata, observed, update);
             }
 
-            if (transaction.abort_progress == .prepare_rollback or
-                transaction.abort_progress == .clear_readonly)
+            if (std.meta.activeTag(transaction.abort_progress) == .prepare_rollback or
+                std.meta.activeTag(transaction.abort_progress) == .clear_readonly)
             {
                 if (mutation == .legacy_disposition_too_early) {
                     native_ops.armDispositionEx(transaction.publication_abort.?) catch |failure| switch (failure) {
@@ -2845,7 +2921,7 @@ fn ModelSubject(comptime mutation: Mutation) type {
                 transaction.abort_progress = .try_disposition_ex;
             }
 
-            if (transaction.abort_progress == .try_disposition_ex) {
+            if (std.meta.activeTag(transaction.abort_progress) == .try_disposition_ex) {
                 if (mutation == .legacy_without_extended_refusal) {
                     transaction.abort_progress = .arm_legacy_disposition;
                 } else {
@@ -2858,7 +2934,7 @@ fn ModelSubject(comptime mutation: Mutation) type {
                 }
             }
 
-            if (transaction.abort_progress == .arm_legacy_disposition) {
+            if (std.meta.activeTag(transaction.abort_progress) == .arm_legacy_disposition) {
                 try native_ops.armLegacyDisposition(transaction.publication_abort.?);
                 if (mutation == .work_after_legacy_disposition) {
                     const violation = native_ops.recordForbiddenWorkAfterLegacyDisposition();
@@ -2867,8 +2943,6 @@ fn ModelSubject(comptime mutation: Mutation) type {
                         transaction.publication_abort = null;
                         try native_ops.transition(.aborted);
                         transaction.current_phase = .aborted;
-                        try native_ops.restoreCancellationProtection();
-                        cancellation_restored = true;
                         return failure;
                     }
                 }
@@ -2878,8 +2952,6 @@ fn ModelSubject(comptime mutation: Mutation) type {
             transaction.publication_abort = null;
             try native_ops.transition(.aborted);
             transaction.current_phase = .aborted;
-            try native_ops.restoreCancellationProtection();
-            cancellation_restored = true;
         }
 
         fn capabilitySupported(key: CapabilityKey) bool {
@@ -2894,6 +2966,7 @@ fn ModelSubject(comptime mutation: Mutation) type {
 }
 
 const ConformingTestSubject = ModelSubject(.none);
+const WindowsProductionSubject = @import("windows.zig").Transaction(ScriptedWindowsNativeOps);
 
 const ScriptBuffer = struct {
     events: [128]Event = undefined,
@@ -2930,9 +3003,6 @@ fn failureScript(failure_point: FailurePoint) ScriptBuffer {
         script.appendOne(event);
         if (failurePointForTag(event.tag) == failure_point) {
             const cancellation_was_entered = switch (failure_point) {
-                .set_final_basic_information,
-                .query_final_basic_information,
-                .query_provider_descriptor,
                 .publish_namespace,
                 .abort_query_basic_information,
                 .abort_clear_staging_readonly,
@@ -2953,6 +3023,109 @@ fn failureScript(failure_point: FailurePoint) ScriptBuffer {
     return script;
 }
 
+fn setupFailureUnwindScript(failure_point: FailurePoint) ScriptBuffer {
+    std.debug.assert(isSetupFailure(failure_point));
+    var script = failureScript(failure_point);
+    script.appendOne(.{ .tag = .enter_cancellation_protection, .class = .local_state });
+
+    const abort_query: Event = .{
+        .tag = .abort_query_basic_information,
+        .class = .fallible_semantic,
+        .role = .metadata,
+        .handle = metadata_handle,
+        .file_object = metadata_file_object,
+        .identity = staging_identity,
+        .basic_information = .{
+            .attributes = default_metadata_plan.staging_create,
+            .timestamp_token = 0,
+        },
+    };
+    const arm_staging: Event = .{
+        .tag = .abort_arm_disposition_ex,
+        .class = .fallible_semantic,
+        .role = .staging_anchor,
+        .handle = staging_handle,
+        .file_object = staging_file_object,
+        .identity = staging_identity,
+    };
+    const arm_publication: Event = .{
+        .tag = .abort_arm_disposition_ex,
+        .class = .fallible_semantic,
+        .role = .publication_abort,
+        .handle = publication_handle,
+        .file_object = publication_file_object,
+        .identity = staging_identity,
+    };
+
+    switch (failure_point) {
+        .create_staging_identity => {},
+        .query_creation_requirements_prewrite, .reopen_metadata => {
+            script.appendOne(arm_staging);
+            script.appendOne(closeEvent(
+                .close_staging_anchor,
+                .staging_anchor,
+                staging_handle,
+                staging_file_object,
+            ));
+        },
+        .reopen_publication_abort => {
+            script.appendOne(abort_query);
+            script.appendOne(closeEvent(.close_metadata, .metadata, metadata_handle, metadata_file_object));
+            script.appendOne(arm_staging);
+            script.appendOne(closeEvent(
+                .close_staging_anchor,
+                .staging_anchor,
+                staging_handle,
+                staging_file_object,
+            ));
+        },
+        .reopen_writer => {
+            script.appendOne(abort_query);
+            script.appendOne(closeEvent(.close_metadata, .metadata, metadata_handle, metadata_file_object));
+            script.appendOne(closeEvent(
+                .close_staging_anchor,
+                .staging_anchor,
+                staging_handle,
+                staging_file_object,
+            ));
+            script.appendOne(arm_publication);
+            script.appendOne(closeEvent(
+                .close_publication_abort,
+                .publication_abort,
+                publication_handle,
+                publication_file_object,
+            ));
+        },
+        .query_staging_internal_identity,
+        .query_metadata_internal_identity,
+        .query_publication_internal_identity,
+        .query_writer_internal_identity,
+        .query_provider_descriptor,
+        => {
+            script.appendOne(closeEvent(.close_writer, .writer, writer_handle, writer_file_object));
+            script.appendOne(abort_query);
+            script.appendOne(closeEvent(.close_metadata, .metadata, metadata_handle, metadata_file_object));
+            script.appendOne(closeEvent(
+                .close_staging_anchor,
+                .staging_anchor,
+                staging_handle,
+                staging_file_object,
+            ));
+            script.appendOne(arm_publication);
+            script.appendOne(closeEvent(
+                .close_publication_abort,
+                .publication_abort,
+                publication_handle,
+                publication_file_object,
+            ));
+        },
+        else => unreachable,
+    }
+    script.appendOne(.{ .tag = .transition_aborted, .class = .local_state });
+    script.appendOne(.{ .tag = .restore_cancellation_protection, .class = .infallible_cleanup });
+    return script;
+}
+
 fn abortRetryScript(failure_point: FailurePoint) ScriptBuffer {
     var script = failureScript(failure_point);
     script.appendOne(.{ .tag = .enter_cancellation_protection, .class = .local_state });
@@ -2970,6 +3143,18 @@ fn abortRetryScript(failure_point: FailurePoint) ScriptBuffer {
 fn AtomicContract(comptime Subject: type) type {
     return struct {
         const Contract = @This();
+
+        fn finalizeSubject(
+            transaction: anytype,
+            finalize_mutation: Mutation,
+        ) !void {
+            if (comptime @hasField(Subject.InitOptions, "mutation")) {
+                transaction.options.mutation = finalize_mutation;
+            } else {
+                std.debug.assert(finalize_mutation == .none);
+            }
+            return Subject.finalize(transaction);
+        }
 
         fn validateSubjectShape() !void {
             if (std.meta.stringToEnum(Subject.SubjectPhase, "committed_unfinalized") != null) {
@@ -3009,7 +3194,7 @@ fn AtomicContract(comptime Subject: type) type {
             });
             var transaction = Subject.init(&native_ops, .{ .mode = mode });
             try Subject.setup(&transaction);
-            try Subject.finalize(&transaction, .{ .mode = mode });
+            try Contract.finalizeSubject(&transaction, .none);
             try native_ops.expectExhausted();
             try testing.expectEqual(.published, Subject.phase(&transaction));
             try testing.expect(native_ops.state.namespace_published);
@@ -3047,14 +3232,13 @@ fn AtomicContract(comptime Subject: type) type {
                 .mechanism = requirements.mechanism,
                 .mode = requirements.mode,
             });
-            try Subject.setup(&transaction);
             try testing.expectError(
                 error.UnsupportedAtomicMetadataPostcondition,
-                Subject.finalize(&transaction, .{ .mode = .replace }),
+                Subject.setup(&transaction),
             );
             try native_ops.expectExhausted();
-            try testing.expectEqual(.ready_to_publish, Subject.phase(&transaction));
-            try testing.expectEqual(.ready_to_publish, native_ops.state.phase);
+            try testing.expectEqual(.initializing, Subject.phase(&transaction));
+            try testing.expectEqual(.initializing, native_ops.state.phase);
             try testing.expect(!native_ops.state.namespace_published);
             try testing.expect(native_ops.state.staging_exists);
             try testing.expectEqual(@as(usize, 0), native_ops.state.publication_count);
@@ -3127,7 +3311,7 @@ fn AtomicContract(comptime Subject: type) type {
                     const operation_result = if (isAbortFailure(failure_point))
                         Subject.abort(&transaction)
                     else
-                        Subject.finalize(&transaction, .{ .mode = .replace });
+                        Contract.finalizeSubject(&transaction, .none);
                     try testing.expectError(error.InjectedFailure, operation_result);
                     if (isAbortFailure(failure_point)) {
                         try testing.expectEqual(.writing, Subject.phase(&transaction));
@@ -3138,23 +3322,23 @@ fn AtomicContract(comptime Subject: type) type {
                             .abort_query_basic_information => {
                                 try testing.expect(transaction.metadata != null);
                                 try testing.expect(native_ops.state.metadata_open);
-                                try testing.expectEqual(.prepare_rollback, transaction.abort_progress);
+                                try testing.expectEqual(.prepare_rollback, std.meta.activeTag(transaction.abort_progress));
                             },
                             .abort_clear_staging_readonly => {
                                 try testing.expect(transaction.metadata != null);
                                 try testing.expect(native_ops.state.metadata_open);
-                                try testing.expectEqual(.clear_readonly, transaction.abort_progress);
+                                try testing.expectEqual(.clear_readonly, std.meta.activeTag(transaction.abort_progress));
                                 try testing.expect(native_ops.state.abort_basic_information != null);
                             },
                             .abort_arm_disposition_ex => {
                                 try testing.expect(transaction.metadata == null);
                                 try testing.expect(!native_ops.state.metadata_open);
-                                try testing.expectEqual(.try_disposition_ex, transaction.abort_progress);
+                                try testing.expectEqual(.try_disposition_ex, std.meta.activeTag(transaction.abort_progress));
                             },
                             .abort_arm_disposition_legacy => {
                                 try testing.expect(transaction.metadata == null);
                                 try testing.expect(!native_ops.state.metadata_open);
-                                try testing.expectEqual(.arm_legacy_disposition, transaction.abort_progress);
+                                try testing.expectEqual(.arm_legacy_disposition, std.meta.activeTag(transaction.abort_progress));
                                 try testing.expect(native_ops.state.extended_disposition_refused);
                             },
                             else => unreachable,
@@ -3212,22 +3396,22 @@ fn AtomicContract(comptime Subject: type) type {
             try testing.expect(native_ops.state.publication_open);
             switch (failure_point) {
                 .abort_query_basic_information => {
-                    try testing.expectEqual(.prepare_rollback, transaction.abort_progress);
+                    try testing.expectEqual(.prepare_rollback, std.meta.activeTag(transaction.abort_progress));
                     try testing.expect(transaction.metadata != null);
                     try testing.expect(native_ops.state.abort_basic_information == null);
                 },
                 .abort_clear_staging_readonly => {
-                    try testing.expectEqual(.clear_readonly, transaction.abort_progress);
+                    try testing.expectEqual(.clear_readonly, std.meta.activeTag(transaction.abort_progress));
                     try testing.expect(transaction.metadata != null);
                     try testing.expect(native_ops.state.abort_basic_information != null);
                 },
                 .abort_arm_disposition_ex => {
-                    try testing.expectEqual(.try_disposition_ex, transaction.abort_progress);
+                    try testing.expectEqual(.try_disposition_ex, std.meta.activeTag(transaction.abort_progress));
                     try testing.expect(transaction.metadata == null);
                     try testing.expect(!native_ops.state.extended_disposition_refused);
                 },
                 .abort_arm_disposition_legacy => {
-                    try testing.expectEqual(.arm_legacy_disposition, transaction.abort_progress);
+                    try testing.expectEqual(.arm_legacy_disposition, std.meta.activeTag(transaction.abort_progress));
                     try testing.expect(transaction.metadata == null);
                     try testing.expect(native_ops.state.extended_disposition_refused);
                 },
@@ -3283,6 +3467,7 @@ fn isSetupFailure(failure_point: FailurePoint) bool {
         .query_metadata_internal_identity,
         .query_publication_internal_identity,
         .query_writer_internal_identity,
+        .query_provider_descriptor,
         => true,
         else => false,
     };
@@ -3343,8 +3528,8 @@ fn setupOnlyMutationScript(comptime mutation: Mutation) ScriptBuffer {
             }
         },
         .leave_staging_anchor_open => {
-            script.append(setup_trace[0..11]);
-            script.appendOne(setup_trace[12]);
+            script.append(setup_trace[0..13]);
+            script.appendOne(setup_trace[14]);
         },
         .skip_creation_verification => {
             script.append(setup_trace[0..2]);
@@ -3372,12 +3557,10 @@ fn mutationBeforeMetadataScript(close_writer: bool) ScriptBuffer {
         .file_object = writer_file_object,
         .identity = staging_identity,
     });
-    script.appendOne(.{ .tag = .enter_cancellation_protection, .class = .local_state });
     if (close_writer) {
         script.appendOne(closeEvent(.close_writer, .writer, writer_handle, writer_file_object));
         script.appendOne(.{ .tag = .transition_ready_to_publish, .class = .local_state });
     }
-    script.appendOne(.{ .tag = .restore_cancellation_protection, .class = .infallible_cleanup });
     return script;
 }
 
@@ -3396,19 +3579,25 @@ fn eventMutationScript(
     try testing.expectEqual(@as(usize, 1), matching_events);
 
     var script: ScriptBuffer = .{};
+    var cancellation_was_entered = false;
     for (base_trace) |event| {
         if (event.tag == target_tag) {
             script.appendOne(replacement);
             if (stop_after_attempt) {
-                script.appendOne(.{
-                    .tag = .restore_cancellation_protection,
-                    .class = .infallible_cleanup,
-                });
+                if (cancellation_was_entered) {
+                    script.appendOne(.{
+                        .tag = .restore_cancellation_protection,
+                        .class = .infallible_cleanup,
+                    });
+                }
                 break;
             }
             continue;
         }
         script.appendOne(event);
+        if (event.tag == .enter_cancellation_protection) {
+            cancellation_was_entered = true;
+        }
     }
     return script;
 }
@@ -3434,13 +3623,21 @@ fn runFinalizationMutationScenario(
         .destination = scenario.requirements.destination,
         .mechanism = scenario.requirements.mechanism,
         .mode = scenario.requirements.mode,
-    });
-
-    try Subject.setup(&transaction);
-    const finalization = Subject.finalize(&transaction, .{
-        .mode = scenario.requirements.mode,
         .mutation = scenario.mutation,
     });
+
+    const setup_result = Subject.setup(&transaction);
+    if (scenario.replacement.tag == .evaluate_capability) {
+        try testing.expectError(scenario.expected_error, setup_result);
+        try native_ops.expectExhausted();
+        try testing.expectEqual(.initializing, Subject.phase(&transaction));
+        try testing.expect(!transaction.final_metadata_verified);
+        try testing.expect(!native_ops.state.namespace_published);
+        return;
+    }
+
+    try setup_result;
+    const finalization = Subject.finalize(&transaction);
     try testing.expectError(scenario.expected_error, finalization);
     try native_ops.expectExhausted();
     try testing.expectEqual(.ready_to_publish, Subject.phase(&transaction));
@@ -3454,14 +3651,8 @@ fn runFinalizationMutationScenario(
         scenario.expected_metadata_verified,
         transaction.final_metadata_verified,
     );
-    try testing.expectEqual(
-        scenario.mutation != .forge_final_metadata_verification,
-        native_ops.state.provider != null,
-    );
-    try testing.expectEqual(
-        scenario.expected_capability_evaluated,
-        native_ops.state.capability_evaluated,
-    );
+    try testing.expect(native_ops.state.provider != null);
+    try testing.expect(native_ops.state.capability_evaluated);
     try testing.expect(!native_ops.state.namespace_published);
     try testing.expectEqual(@as(usize, 0), native_ops.state.publication_count);
     try testing.expect(native_ops.state.staging_exists);
@@ -3561,7 +3752,7 @@ fn expectMutationError(
         ),
         .fallback_after_capability_refusal => blk: {
             var result: ScriptBuffer = .{};
-            result.append(&unsupported_trace);
+            result.append(&unsupported_bypass_trace);
             break :blk result;
         },
         .metadata_after_publication => blk: {
@@ -3598,6 +3789,7 @@ fn expectMutationError(
         .destination = requirements.destination,
         .mechanism = requirements.mechanism,
         .mode = requirements.mode,
+        .mutation = mutation,
     });
 
     if (mutation == .duplicate_handle_instead_of_reopen or
@@ -3608,7 +3800,9 @@ fn expectMutationError(
         mutation == .accept_mismatched_role_identity or
         mutation == .leave_staging_anchor_open or
         mutation == .skip_creation_verification or
-        mutation == .verify_incomplete_creation_requirements)
+        mutation == .verify_incomplete_creation_requirements or
+        mutation == .provider_query_wrong_authority or
+        mutation == .fallback_after_capability_refusal)
     {
         try testing.expectError(expected_error, Subject.setup(&transaction));
         try native_ops.expectExhausted();
@@ -3616,7 +3810,7 @@ fn expectMutationError(
     }
 
     try Subject.setup(&transaction);
-    const finalization = Subject.finalize(&transaction, .{ .mode = requirements.mode });
+    const finalization = Subject.finalize(&transaction);
     try testing.expectError(expected_error, finalization);
     try native_ops.expectExhausted();
 }
@@ -3725,7 +3919,7 @@ noinline fn runAbortMutationGroupA() !usize {
         );
         try testing.expect(native_ops.state.abort_basic_information == null);
         try testing.expect(native_ops.state.metadata_open);
-        try testing.expectEqual(.prepare_rollback, transaction.abort_progress);
+        try testing.expectEqual(.prepare_rollback, std.meta.activeTag(transaction.abort_progress));
         executed += 1;
     }
 
@@ -3803,10 +3997,10 @@ noinline fn runAbortMutationGroupB() !usize {
         var transaction = Subject.init(&native_ops, .{});
         try Subject.setup(&transaction);
         try testing.expectError(error.InjectedFailure, Subject.abort(&transaction));
-        try testing.expectEqual(.clear_readonly, transaction.abort_progress);
+        try testing.expectEqual(.clear_readonly, std.meta.activeTag(transaction.abort_progress));
         try testing.expectError(error.RollbackQueryRepeated, Subject.abort(&transaction));
         try native_ops.expectExhausted();
-        try testing.expectEqual(.clear_readonly, transaction.abort_progress);
+        try testing.expectEqual(.clear_readonly, std.meta.activeTag(transaction.abort_progress));
         try testing.expect(native_ops.state.metadata_open);
         try testing.expect(native_ops.state.abort_basic_information != null);
         executed += 1;
@@ -4028,17 +4222,13 @@ noinline fn runAbortMutationGroupC() !usize {
     {
         const Subject = ModelSubject(.ignore_injected_failure);
         var script: ScriptBuffer = .{};
-        script.append(success_replace_trace[0 .. setup_trace.len + 4]);
-        script.appendOne(.{
-            .tag = .restore_cancellation_protection,
-            .class = .infallible_cleanup,
-        });
+        script.append(success_replace_trace[0 .. setup_trace.len + 3]);
         var native_ops = ScriptedWindowsNativeOps.init(script.slice(), .{
             .fail_at = .flush_writer,
         });
         var transaction = Subject.init(&native_ops, .{});
         try Subject.setup(&transaction);
-        const finalization = Subject.finalize(&transaction, .{ .mode = .replace });
+        const finalization = Subject.finalize(&transaction);
         try testing.expectError(error.WriterFlushNotObserved, finalization);
         try native_ops.expectExhausted();
         try testing.expect(native_ops.failure_hit);
@@ -4413,7 +4603,7 @@ test "File.Atomic Windows trace diagnostics do not replace semantic outcomes" {
         .class = .fallible_semantic,
     }};
     var native_ops = ScriptedWindowsNativeOps.init(&diagnostic_trace, .{});
-    try native_ops.enterCancellationProtection();
+    _ = try native_ops.enterCancellationProtection();
     try testing.expect(native_ops.state.cancellation_protected);
     try testing.expectError(error.UnexpectedOperation, native_ops.expectExhausted());
 }
@@ -5181,19 +5371,570 @@ test "File.Atomic Windows contract reaches every independent failure point" {
     );
 }
 
-const ProductionBindingMarker = struct {
-    expected_error: anyerror,
+test "File.Atomic Windows capability is accepted before writing and cached" {
+    if (!@hasField(WindowsProductionSubject, "accepted_capability")) {
+        return error.AtomicCapabilityNotCached;
+    }
+
+    var capability_index: ?usize = null;
+    var writing_index: ?usize = null;
+    for (setup_trace, 0..) |event, index| switch (event.tag) {
+        .evaluate_capability => capability_index = index,
+        .transition_writing => writing_index = index,
+        else => {},
+    };
+    if (capability_index == null or writing_index == null or
+        capability_index.? >= writing_index.?)
+    {
+        return error.AtomicCapabilityNotPreflighted;
+    }
+    for (finalize_replace_trace) |event| {
+        if (event.tag == .query_provider_descriptor or event.tag == .evaluate_capability) {
+            return error.AtomicCapabilityRepeatedDuringFinalize;
+        }
+    }
+}
+
+test "File.Atomic Windows production transaction owns rollback snapshot authority" {
+    const AbortProgressType = @FieldType(WindowsProductionSubject, "abort_progress");
+    if (@typeInfo(AbortProgressType) != .@"union") {
+        return error.RollbackSnapshotNotOwnedByTransaction;
+    }
+}
+
+test "File.Atomic Windows production transaction has one mode authority and no dead identity" {
+    if (comptime @hasDecl(WindowsProductionSubject, "FinalizeOptions")) {
+        if (@hasField(WindowsProductionSubject.FinalizeOptions, "mode")) {
+            return error.DuplicatedAtomicPublicationModeAuthority;
+        }
+    }
+    if (@hasField(WindowsProductionSubject, "identity")) {
+        return error.DeadAtomicIdentityState;
+    }
+}
+
+test "File.Atomic Windows production subject refuses providers without RenameEx postconditions" {
+    const requirements: ContractRequirements = .{
+        .capability_scenario = .ntfs_rename_ex_refused,
+    };
+    var native_ops = ScriptedWindowsNativeOps.initWithRequirements(
+        &rename_ex_unsupported_trace,
+        .{ .provider = ntfs_without_rename_ex_provider },
+        requirements,
+    );
+    var transaction = WindowsProductionSubject.init(&native_ops, .{
+        .metadata_plan = requirements.metadata_plan,
+        .destination = requirements.destination,
+        .mechanism = requirements.mechanism,
+        .mode = requirements.mode,
+    });
+    try testing.expectError(
+        error.UnsupportedAtomicMetadataPostcondition,
+        transaction.setup(),
+    );
+    try native_ops.expectExhausted();
+    try testing.expectEqual(.initializing, transaction.phase());
+    try testing.expect(!native_ops.state.namespace_published);
+    try testing.expect(!native_ops.state.cancellation_protected);
+}
+
+test "File.Atomic Windows production subject unwinds every partial setup failure" {
+    for (independent_failure_manifest) |failure_point| {
+        if (!isSetupFailure(failure_point)) continue;
+
+        var script = setupFailureUnwindScript(failure_point);
+        var native_ops = ScriptedWindowsNativeOps.init(script.slice(), .{
+            .fail_at = failure_point,
+        });
+        var transaction = WindowsProductionSubject.init(&native_ops, .{});
+        try testing.expectError(error.InjectedFailure, transaction.setup());
+        try transaction.abort();
+        try native_ops.expectExhausted();
+        try testing.expectEqual(.aborted, transaction.phase());
+        try testing.expect(transaction.staging_anchor == null);
+        try testing.expect(transaction.metadata == null);
+        try testing.expect(transaction.publication_abort == null);
+        try testing.expect(transaction.writer == null);
+        try testing.expect(!native_ops.state.staging_exists);
+        try testing.expect(!native_ops.state.cancellation_protected);
+    }
+}
+
+test "File.Atomic Windows native ABI exposes role reopen and provider query types" {
+    if (!@hasDecl(std.os.windows.kernel32, "ReOpenFile")) {
+        return error.WindowsReOpenFileUnavailable;
+    }
+    if (!@hasDecl(std.os.windows.FILE, "FS_ATTRIBUTE")) {
+        return error.WindowsFileSystemAttributesUnavailable;
+    }
+    if (!@hasDecl(std.os.windows.FILE, "FS_ATTRIBUTE_INFORMATION")) {
+        return error.WindowsFileSystemAttributeInformationUnavailable;
+    }
+
+    const provider_attributes: std.os.windows.FILE.FS_ATTRIBUTE = .{
+        .SUPPORTS_POSIX_UNLINK_RENAME = true,
+        .SUPPORTS_ENCRYPTION = true,
+        .READ_ONLY_VOLUME = true,
+        .SUPPORTS_HARD_LINKS = true,
+    };
+    try testing.expectEqual(
+        @as(u32, 0x004a_0400),
+        @as(u32, @bitCast(provider_attributes)),
+    );
+    try testing.expectEqual(
+        @as(usize, 12),
+        @offsetOf(std.os.windows.FILE.FS_ATTRIBUTE_INFORMATION, "FileSystemName"),
+    );
+}
+
+test "File.Atomic portable ownership is allocated before the staging file exists" {
+    if (comptime @hasDecl(Atomic, "preparePortable") and
+        @hasDecl(Atomic, "PortableInit"))
+    {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var failing_allocator = testing.FailingAllocator.init(testing.allocator, .{
+            .fail_index = 0,
+        });
+        try testing.expectError(
+            error.OutOfMemory,
+            Atomic.preparePortable(
+                failing_allocator.allocator(),
+                io,
+                "destination",
+                .replace,
+            ),
+        );
+
+        var prepared = try Atomic.preparePortable(
+            testing.allocator,
+            io,
+            "destination",
+            .replace,
+        );
+        prepared.deinit();
+        const finish_return = @typeInfo(@TypeOf(Atomic.PortableInit.finish)).@"fn".return_type.?;
+        try testing.expect(finish_return == Atomic);
+    } else {
+        return error.PortablePreallocationUnavailable;
+    }
+}
+
+const AtomicOpsProbe = struct {
+    permissions: ?std.Io.File.Permissions = null,
+    timestamps: ?std.Io.File.SetTimestampsOptions = null,
+    link_failures_remaining: usize = 0,
+    replace_failures_remaining: usize = 0,
+    abort_failures_remaining: usize = 0,
+    link_count: usize = 0,
+    replace_count: usize = 0,
+    abort_count: usize = 0,
+    destroy_count: usize = 0,
+
+    const ops: Atomic.Ops = .{
+        .set_permissions = setPermissions,
+        .set_timestamps = setTimestamps,
+        .link = link,
+        .replace = replace,
+        .abort = abort,
+        .destroy_terminal = destroyTerminal,
+    };
+
+    fn setPermissions(
+        context: *anyopaque,
+        io: std.Io,
+        permissions: std.Io.File.Permissions,
+    ) Atomic.SetPermissionsError!void {
+        _ = io;
+        const probe: *AtomicOpsProbe = @ptrCast(@alignCast(context));
+        probe.permissions = permissions;
+    }
+
+    fn setTimestamps(
+        context: *anyopaque,
+        io: std.Io,
+        options: std.Io.File.SetTimestampsOptions,
+    ) Atomic.SetTimestampsError!void {
+        _ = io;
+        const probe: *AtomicOpsProbe = @ptrCast(@alignCast(context));
+        probe.timestamps = options;
+    }
+
+    fn link(context: *anyopaque, io: std.Io) Atomic.LinkError!void {
+        _ = io;
+        const probe: *AtomicOpsProbe = @ptrCast(@alignCast(context));
+        probe.link_count += 1;
+        if (probe.link_failures_remaining > 0) {
+            probe.link_failures_remaining -= 1;
+            return error.PathAlreadyExists;
+        }
+    }
+
+    fn replace(context: *anyopaque, io: std.Io) Atomic.ReplaceError!void {
+        _ = io;
+        const probe: *AtomicOpsProbe = @ptrCast(@alignCast(context));
+        probe.replace_count += 1;
+        if (probe.replace_failures_remaining > 0) {
+            probe.replace_failures_remaining -= 1;
+            return error.AccessDenied;
+        }
+    }
+
+    fn abort(context: *anyopaque, io: std.Io) Atomic.AbortError!void {
+        _ = io;
+        const probe: *AtomicOpsProbe = @ptrCast(@alignCast(context));
+        probe.abort_count += 1;
+        if (probe.abort_failures_remaining > 0) {
+            probe.abort_failures_remaining -= 1;
+            return error.AccessDenied;
+        }
+    }
+
+    fn destroyTerminal(context: *anyopaque, io: std.Io) void {
+        _ = io;
+        const probe: *AtomicOpsProbe = @ptrCast(@alignCast(context));
+        probe.destroy_count += 1;
+    }
 };
 
-const production_binding_manifest = [_]ProductionBindingMarker{.{
-    .expected_error = error.BackendOwnedWindowsAtomicTransactionSubjectUnavailable,
-}};
+test "File.Atomic Windows production exposes metadata authority through the transaction" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var probe: AtomicOpsProbe = .{};
+    var atomic = Atomic.initBackend(std.Io.File.stdout(), .{
+        .context = &probe,
+        .ops = &AtomicOpsProbe.ops,
+        .io = io,
+    });
+    const permissions: std.Io.File.Permissions = .default_file;
+    const timestamps: std.Io.File.SetTimestampsOptions = .{
+        .access_timestamp = .{ .new = .{ .nanoseconds = 123 } },
+        .modify_timestamp = .{ .new = .{ .nanoseconds = 456 } },
+    };
 
-test "File.Atomic Windows contract declares exactly one intentional production-binding red" {
-    try testing.expectEqual(@as(usize, 1), production_binding_manifest.len);
+    try atomic.setPermissions(io, permissions);
+    try atomic.setTimestamps(io, timestamps);
+    try testing.expectEqual(permissions, probe.permissions.?);
+    try testing.expect(std.meta.eql(timestamps, probe.timestamps.?));
+
+    const abort_result = atomic.abort(io, error.Canceled);
+    const aborted = switch (abort_result) {
+        .aborted => |aborted| aborted,
+        .abort_failed => return error.UnexpectedAbortFailure,
+    };
+    var terminal = aborted.terminal;
+    terminal.deinit(io);
+}
+
+test "File.Atomic AbortResult releases success and preserves failed ownership" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var successful_probe: AtomicOpsProbe = .{};
+    var successful_atomic = Atomic.initBackend(std.Io.File.stdout(), .{
+        .context = &successful_probe,
+        .ops = &AtomicOpsProbe.ops,
+        .io = io,
+    });
+    var successful_abort = successful_atomic.abort(io, error.Canceled);
+    try testing.expect(successful_abort.takeFailure(io) == null);
+    try testing.expectEqual(@as(usize, 1), successful_probe.abort_count);
+    try testing.expectEqual(@as(usize, 1), successful_probe.destroy_count);
+
+    var retry_probe: AtomicOpsProbe = .{ .abort_failures_remaining = 1 };
+    var retry_atomic = Atomic.initBackend(std.Io.File.stdout(), .{
+        .context = &retry_probe,
+        .ops = &AtomicOpsProbe.ops,
+        .io = io,
+    });
+    var failed_abort = retry_atomic.abort(io, error.Canceled);
+    var failure = failed_abort.takeFailure(io) orelse
+        return error.AbortFailureOwnershipDiscarded;
+    try testing.expectEqual(error.Canceled, failure.cause);
+    try testing.expectEqual(error.AccessDenied, failure.last_abort_error);
+    try testing.expectEqual(@as(usize, 1), retry_probe.abort_count);
+    try testing.expectEqual(@as(usize, 0), retry_probe.destroy_count);
+
+    var retried_abort = failure.retry(io);
+    try testing.expect(retried_abort.takeFailure(io) == null);
+    try testing.expectEqual(@as(usize, 2), retry_probe.abort_count);
+    try testing.expectEqual(@as(usize, 1), retry_probe.destroy_count);
+}
+
+test "File.Atomic AbortFailureSlot retries without discarding ownership" {
+    if (comptime @hasDecl(Atomic, "AbortFailureSlot")) {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var probe: AtomicOpsProbe = .{ .abort_failures_remaining = 2 };
+        var atomic = Atomic.initBackend(std.Io.File.stdout(), .{
+            .context = &probe,
+            .ops = &AtomicOpsProbe.ops,
+            .io = io,
+        });
+        var abort_result = atomic.abort(io, error.Canceled);
+        var failure = abort_result.takeFailure(io) orelse
+            return error.ExpectedAbortFailure;
+
+        var slot: Atomic.AbortFailureSlot = .{};
+        slot.store(&failure);
+        try testing.expectEqual(error.Canceled, slot.cause().?);
+        try testing.expectEqual(error.AccessDenied, slot.lastError().?);
+        try testing.expect(!slot.retry(io));
+        try testing.expectEqual(error.Canceled, slot.cause().?);
+        try testing.expectEqual(error.AccessDenied, slot.lastError().?);
+        try testing.expect(slot.retry(io));
+        try testing.expect(slot.cause() == null);
+        try testing.expect(slot.lastError() == null);
+        try testing.expectEqual(@as(usize, 3), probe.abort_count);
+        try testing.expectEqual(@as(usize, 1), probe.destroy_count);
+    } else {
+        return error.AtomicAbortFailureSlotUnavailable;
+    }
+}
+
+test "File.Atomic AbortFailureLedger drains preallocated concurrent owners" {
+    if (comptime @hasDecl(Atomic, "AbortFailureLedger") and
+        @hasDecl(Atomic, "AbortFailureNode"))
+    {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var ledger: Atomic.AbortFailureLedger = .{};
+
+        var first_probe: AtomicOpsProbe = .{ .abort_failures_remaining = 1 };
+        var first_atomic = Atomic.initBackend(std.Io.File.stdout(), .{
+            .context = &first_probe,
+            .ops = &AtomicOpsProbe.ops,
+            .io = io,
+        });
+        var first_abort = first_atomic.abort(io, error.Canceled);
+        var first_failure = first_abort.takeFailure(io) orelse
+            return error.ExpectedAbortFailure;
+        const first_node = try testing.allocator.create(Atomic.AbortFailureNode);
+        first_node.* = .{};
+        ledger.retain(first_node, &first_failure);
+
+        var second_probe: AtomicOpsProbe = .{ .abort_failures_remaining = 2 };
+        var second_atomic = Atomic.initBackend(std.Io.File.stdout(), .{
+            .context = &second_probe,
+            .ops = &AtomicOpsProbe.ops,
+            .io = io,
+        });
+        var second_abort = second_atomic.abort(io, error.Canceled);
+        var second_failure = second_abort.takeFailure(io) orelse
+            return error.ExpectedAbortFailure;
+        const second_node = try testing.allocator.create(Atomic.AbortFailureNode);
+        second_node.* = .{};
+        ledger.retain(second_node, &second_failure);
+
+        try testing.expect(!ledger.retryAll(io, testing.allocator));
+        try testing.expectEqual(error.Canceled, ledger.firstCause().?);
+        try testing.expectEqual(error.AccessDenied, ledger.firstError().?);
+        try testing.expect(ledger.retryAll(io, testing.allocator));
+        try testing.expect(ledger.firstCause() == null);
+        try testing.expect(ledger.firstError() == null);
+        ledger.deinit();
+        try testing.expectEqual(@as(usize, 2), first_probe.abort_count);
+        try testing.expectEqual(@as(usize, 1), first_probe.destroy_count);
+        try testing.expectEqual(@as(usize, 3), second_probe.abort_count);
+        try testing.expectEqual(@as(usize, 1), second_probe.destroy_count);
+    } else {
+        return error.AtomicAbortFailureLedgerUnavailable;
+    }
+}
+
+test "File.Atomic publication failure is an owned retry-or-abort token" {
+    const LinkReturn = @typeInfo(@TypeOf(Atomic.link)).@"fn".return_type.?;
+    const ReplaceReturn = @typeInfo(@TypeOf(Atomic.replace)).@"fn".return_type.?;
+    const link_is_error_union = switch (@typeInfo(LinkReturn)) {
+        .error_union => true,
+        else => false,
+    };
+    const replace_is_error_union = switch (@typeInfo(ReplaceReturn)) {
+        .error_union => true,
+        else => false,
+    };
+    if (comptime link_is_error_union or replace_is_error_union) {
+        return error.AtomicPublicationFailureCanDiscardOwnership;
+    } else {
+        const io = std.Io.Threaded.global_single_threaded.io();
+
+        var link_probe: AtomicOpsProbe = .{ .link_failures_remaining = 1 };
+        var link_atomic = Atomic.initBackend(std.Io.File.stdout(), .{
+            .context = &link_probe,
+            .ops = &AtomicOpsProbe.ops,
+            .io = io,
+        });
+        const link_result = link_atomic.link(io);
+        var link_failure = switch (link_result) {
+            .published => |published| {
+                var terminal = published;
+                terminal.deinit(io);
+                return error.ExpectedOwnedPublicationFailure;
+            },
+            .publication_failed => |failure| failure,
+        };
+        try testing.expectEqual(error.PathAlreadyExists, link_failure.cause);
+        if (comptime @hasField(@TypeOf(link_failure), "file") or
+            @hasDecl(@TypeOf(link_failure), "setPermissions") or
+            @hasDecl(@TypeOf(link_failure), "setTimestamps"))
+        {
+            return error.PublicationFailureExposesStaleWriterAuthority;
+        }
+        try testing.expectEqual(@as(usize, 1), link_probe.link_count);
+        try testing.expectEqual(@as(usize, 0), link_probe.destroy_count);
+
+        const retried_link = link_failure.retry(io);
+        switch (retried_link) {
+            .published => |published| {
+                var terminal = published;
+                terminal.deinit(io);
+            },
+            .publication_failed => return error.PublicationRetryDidNotSucceed,
+        }
+        try testing.expectEqual(@as(usize, 2), link_probe.link_count);
+        try testing.expectEqual(@as(usize, 1), link_probe.destroy_count);
+
+        var replace_probe: AtomicOpsProbe = .{ .replace_failures_remaining = 1 };
+        var replace_atomic = Atomic.initBackend(std.Io.File.stdout(), .{
+            .context = &replace_probe,
+            .ops = &AtomicOpsProbe.ops,
+            .io = io,
+        });
+        const replace_result = replace_atomic.replace(io);
+        var replace_failure = switch (replace_result) {
+            .published => |published| {
+                var terminal = published;
+                terminal.deinit(io);
+                return error.ExpectedOwnedPublicationFailure;
+            },
+            .publication_failed => |failure| failure,
+        };
+        try testing.expectEqual(error.AccessDenied, replace_failure.cause);
+        const abort_result = replace_failure.abort(io);
+        switch (abort_result) {
+            .aborted => |aborted| {
+                try testing.expectEqual(error.AccessDenied, aborted.cause);
+                var terminal = aborted.terminal;
+                terminal.deinit(io);
+            },
+            .abort_failed => return error.UnexpectedAbortFailure,
+        }
+        try testing.expectEqual(@as(usize, 1), replace_probe.replace_count);
+        try testing.expectEqual(@as(usize, 1), replace_probe.abort_count);
+        try testing.expectEqual(@as(usize, 1), replace_probe.destroy_count);
+    }
+}
+
+test "File.Atomic Windows metadata plan updates rekey cached capability transactionally" {
+    const initial_plan: MetadataPlan = .{
+        .staging_create = 0,
+        .required_create_only = 0,
+        .final_set = attribute_system | attribute_archive,
+        .final_clear = attribute_readonly,
+        .timestamp_token = default_metadata_plan.timestamp_token,
+    };
+    const initial_key: CapabilityKey = .{
+        .provider = fast_fat_provider,
+        .mechanism = .rename_ex,
+        .mode = .replace,
+        .required_attribute_postcondition = .{
+            .set = initial_plan.final_set,
+            .clear = initial_plan.final_clear,
+            .preserve = initial_plan.required_create_only,
+        },
+        .required_timestamp_postcondition = .{ .token = initial_plan.timestamp_token },
+        .required_creation_only = initial_plan.required_create_only,
+    };
+    var native_ops = ScriptedWindowsNativeOps.init(&.{}, .{});
+    var transaction = WindowsProductionSubject.init(&native_ops, .{
+        .metadata_plan = initial_plan,
+    });
+    transaction.current_phase = .writing;
+    transaction.accepted_capability = initial_key;
+
+    const refused_plan: MetadataPlan = .{
+        .staging_create = initial_plan.staging_create,
+        .required_create_only = initial_plan.required_create_only,
+        .final_set = attribute_system,
+        .final_clear = attribute_readonly | attribute_archive,
+        .timestamp_token = initial_plan.timestamp_token,
+    };
+    try testing.expectError(
+        error.UnsupportedAtomicMetadataPostcondition,
+        transaction.updateMetadataPlan(refused_plan),
+    );
+    try testing.expect(std.meta.eql(initial_plan, transaction.options.metadata_plan));
+    try testing.expect(std.meta.eql(initial_key, transaction.accepted_capability.?));
+
+    const supported_plan: MetadataPlan = .{
+        .staging_create = initial_plan.staging_create,
+        .required_create_only = initial_plan.required_create_only,
+        .final_set = attribute_system | attribute_archive | attribute_readonly,
+        .final_clear = 0,
+        .timestamp_token = initial_plan.timestamp_token + 1,
+    };
+    try transaction.updateMetadataPlan(supported_plan);
+    try testing.expect(std.meta.eql(supported_plan, transaction.options.metadata_plan));
+    const updated_key = transaction.accepted_capability.?;
+    try testing.expectEqual(supported_plan.final_set, updated_key.required_attribute_postcondition.set);
+    try testing.expectEqual(supported_plan.final_clear, updated_key.required_attribute_postcondition.clear);
+    try testing.expectEqual(
+        supported_plan.timestamp_token,
+        updated_key.required_timestamp_postcondition.token,
+    );
+}
+
+test "File.Atomic Windows publication failure invalidates metadata verification" {
+    var script = failureScript(.publish_namespace);
+    var native_ops = ScriptedWindowsNativeOps.init(script.slice(), .{
+        .fail_at = .publish_namespace,
+    });
+    var transaction = WindowsProductionSubject.init(&native_ops, .{});
+    try transaction.setup();
+    try testing.expectError(error.InjectedFailure, transaction.finalize());
+    try native_ops.expectStoppedAtFailure();
+    try testing.expect(!transaction.final_metadata_applied);
+    try testing.expect(!transaction.final_metadata_verified);
+}
+
+test "File.Atomic production exposes explicit owned lifecycle" {
+    inline for (.{
+        "Owner",
+        "Terminal",
+        "AbortFailure",
+        "AbortResult",
+        "AbortFailureSlot",
+        "AbortFailureNode",
+        "AbortFailureLedger",
+        "OwnedResult",
+        "PublishFailure",
+        "PublishResult",
+        "Ops",
+        "initBackend",
+    }) |declaration_name| {
+        if (!@hasDecl(Atomic, declaration_name)) {
+            return error.AtomicOwnedLifecycleUnavailable;
+        }
+    }
 }
 
 test "File.Atomic Windows production subject satisfies backend-owned transaction contract" {
     _ = Atomic;
-    return production_binding_manifest[0].expected_error;
+    try testing.expectEqual(
+        6 + independent_failure_manifest.len,
+        try runProductionQualificationMatrix(),
+    );
+}
+
+fn runProductionQualificationMatrix() !usize {
+    var executed: usize = 0;
+    try AtomicContract(WindowsProductionSubject).identityAndAuthority();
+    executed += 1;
+    try AtomicContract(WindowsProductionSubject).finalizationAndPublication(.replace);
+    executed += 1;
+    try AtomicContract(WindowsProductionSubject).finalizationAndPublication(.link);
+    executed += 1;
+    try AtomicContract(WindowsProductionSubject).capabilityRefusal();
+    executed += 1;
+    try AtomicContract(WindowsProductionSubject).extendedAbort();
+    executed += 1;
+    try AtomicContract(WindowsProductionSubject).legacyRollback();
+    executed += 1;
+    executed += try AtomicContract(WindowsProductionSubject).everyFailurePoint();
+    return executed;
 }

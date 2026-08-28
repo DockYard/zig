@@ -342,16 +342,26 @@ fn operate(write_file: *WriteFile, open_dir_cache: []const Io.Dir, root_path: st
             },
             .copy => |file_source| {
                 const source_path = file_source.getPath2(b, step);
-                const prev_status = Io.Dir.updateFile(.cwd(), io, source_path, cache_dir, file.sub_path, .{}) catch |err| {
+                try step.prepareAtomicAbortSlot();
+                const update_result = Io.Dir.updateFile(
+                    .cwd(),
+                    io,
+                    source_path,
+                    cache_dir,
+                    file.sub_path,
+                    .{},
+                ) catch |err| {
                     return step.fail("unable to update file from '{s}' to '{f}{c}{s}': {t}", .{
                         source_path, root_path, Dir.path.sep, file.sub_path, err,
                     });
                 };
-                // At this point we already will mark the step as a cache miss.
-                // But this is kind of a partial cache hit since individual
-                // file copies may be avoided. Oh well, this information is
-                // discarded.
-                _ = prev_status;
+                switch (update_result) {
+                    .value => {},
+                    .abort_failed => |owned_failure| {
+                        var failure = owned_failure;
+                        return step.retainAtomicAbortFailure(&failure);
+                    },
+                }
             },
         }
     }
@@ -378,7 +388,8 @@ fn operate(write_file: *WriteFile, open_dir_cache: []const Io.Dir, root_path: st
             switch (entry.kind) {
                 .directory => try cache_dir.createDirPath(io, dest_path),
                 .file => {
-                    const prev_status = Io.Dir.updateFile(
+                    try step.prepareAtomicAbortSlot();
+                    const update_result = Io.Dir.updateFile(
                         src_entry_path.root_dir.handle,
                         io,
                         src_entry_path.sub_path,
@@ -390,7 +401,13 @@ fn operate(write_file: *WriteFile, open_dir_cache: []const Io.Dir, root_path: st
                             src_entry_path, root_path, Dir.path.sep, dest_path, err,
                         });
                     };
-                    _ = prev_status;
+                    switch (update_result) {
+                        .value => {},
+                        .abort_failed => |owned_failure| {
+                            var failure = owned_failure;
+                            return step.retainAtomicAbortFailure(&failure);
+                        },
+                    }
                 },
                 else => continue,
             }

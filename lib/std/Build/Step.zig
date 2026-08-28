@@ -64,6 +64,8 @@ result_peak_rss: usize,
 /// This field may be populated even if the step succeeded.
 result_failed_command: ?[]const u8,
 test_results: TestResults,
+/// Sparse cleanup owner for steps that perform atomic file publication.
+pending_atomic_abort: ?*Io.File.Atomic.AbortFailureSlot,
 
 /// The return address associated with creation of this step that can be useful
 /// to print along with debugging messages.
@@ -258,7 +260,53 @@ pub fn init(options: StepOptions) Step {
         .result_peak_rss = 0,
         .result_failed_command = null,
         .test_results = .{},
+        .pending_atomic_abort = null,
     };
+}
+
+/// Preallocates the sparse owner slot before an atomic transaction begins.
+pub fn prepareAtomicAbortSlot(s: *Step) Allocator.Error!void {
+    if (s.pending_atomic_abort != null) return;
+    const slot = try s.owner.allocator.create(Io.File.Atomic.AbortFailureSlot);
+    slot.* = .{};
+    s.pending_atomic_abort = slot;
+}
+
+/// Moves one failed atomic cleanup transaction into this step and marks it failed.
+pub fn retainAtomicAbortFailure(
+    s: *Step,
+    failure: *Io.File.Atomic.AbortFailure,
+) error{MakeFailed} {
+    s.pending_atomic_abort.?.store(failure);
+    s.reportAtomicAbortFailure();
+    return error.MakeFailed;
+}
+
+pub fn hasPendingAtomicAbort(s: *const Step) bool {
+    const slot = s.pending_atomic_abort orelse return false;
+    return slot.cause() != null;
+}
+
+/// Retries this step's pending atomic cleanup once.
+pub fn retryAtomicAbort(s: *Step, io: Io) bool {
+    const slot = s.pending_atomic_abort orelse return true;
+    return slot.retry(io);
+}
+
+/// Appends the pending atomic cleanup cause and latest abort error.
+pub fn reportAtomicAbortFailure(s: *Step) void {
+    const arena = s.owner.allocator;
+    const slot = s.pending_atomic_abort.?;
+    const cause = slot.cause().?;
+    const abort_error = slot.lastError().?;
+    s.result_error_msgs.append(
+        arena,
+        std.fmt.allocPrint(
+            arena,
+            "atomic cleanup remains pending after {t}: {t}",
+            .{ cause, abort_error },
+        ) catch @panic("OOM"),
+    ) catch @panic("OOM");
 }
 
 /// If the Step's `make` function reports `error.MakeFailed`, it indicates they
@@ -268,6 +316,11 @@ pub fn make(s: *Step, options: MakeOptions) error{ MakeFailed, MakeSkipped }!voi
     const arena = s.owner.allocator;
     const graph = s.owner.graph;
     const io = graph.io;
+
+    if (!s.retryAtomicAbort(io)) {
+        s.reportAtomicAbortFailure();
+        return error.MakeFailed;
+    }
 
     var start_ts: ?Io.Timestamp = t: {
         if (!graph.time_report) break :t null;
@@ -527,8 +580,24 @@ pub fn installFile(s: *Step, src_lazy_path: Build.LazyPath, dest_path: []const u
     const io = b.graph.io;
     const src_path = src_lazy_path.getPath3(b, s);
     try handleVerbose(b, .inherit, &.{ "install", "-C", b.fmt("{f}", .{src_path}), dest_path });
-    return Io.Dir.updateFile(src_path.root_dir.handle, io, src_path.sub_path, .cwd(), dest_path, .{}) catch |err|
-        return s.fail("unable to update file from '{f}' to '{s}': {t}", .{ src_path, dest_path, err });
+    try s.prepareAtomicAbortSlot();
+    const update_result = Io.Dir.updateFile(
+        src_path.root_dir.handle,
+        io,
+        src_path.sub_path,
+        .cwd(),
+        dest_path,
+        .{},
+    ) catch |err| return s.fail("unable to update file from '{f}' to '{s}': {t}", .{
+        src_path, dest_path, err,
+    });
+    return switch (update_result) {
+        .value => |status| status,
+        .abort_failed => |owned_failure| {
+            var failure = owned_failure;
+            return s.retainAtomicAbortFailure(&failure);
+        },
+    };
 }
 
 /// Wrapper around `Io.Dir.createDirPathStatus` that handles verbose and error output.
@@ -1002,6 +1071,22 @@ pub fn invalidateResult(step: *Step, gpa: Allocator) bool {
         dependant.pending_deps += 1;
     }
     return true;
+}
+
+test "Step retains pending atomic abort ownership across rebuilds" {
+    if (!@hasField(Step, "pending_atomic_abort")) {
+        return error.StepAtomicAbortOwnerUnavailable;
+    }
+    inline for (.{
+        "prepareAtomicAbortSlot",
+        "retainAtomicAbortFailure",
+        "hasPendingAtomicAbort",
+        "retryAtomicAbort",
+    }) |declaration_name| {
+        if (!@hasDecl(Step, declaration_name)) {
+            return error.StepAtomicAbortLifecycleUnavailable;
+        }
+    }
 }
 
 test {

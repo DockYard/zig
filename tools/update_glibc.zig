@@ -12,6 +12,7 @@ const Dir = std.Io.Dir;
 const mem = std.mem;
 const log = std.log;
 const fatal = std.process.fatal;
+const AtomicFileRoot = @import("atomic_file_support.zig").Root;
 
 const exempt_files = [_][]const u8{
     // This file is maintained by a separate project and does not come from glibc.
@@ -41,6 +42,8 @@ const exempt_extensions = [_][]const u8{
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const io = init.io;
+    var atomic_files: AtomicFileRoot = .init(io);
+    defer atomic_files.deinit();
     const args = try init.minimal.args.toSlice(arena);
 
     const glibc_src_path = args[1];
@@ -71,7 +74,7 @@ pub fn main(init: std.process.Init) !void {
                 if (mem.endsWith(u8, entry.path, ext)) continue :walk;
             }
 
-            glibc_src_dir.copyFile(entry.path, dest_dir, entry.path, io, .{}) catch |err| {
+            atomic_files.copyFile(glibc_src_dir, entry.path, dest_dir, entry.path, .{}) catch |err| {
                 log.warn("unable to copy '{s}/{s}' to '{s}/{s}': {t}", .{
                     glibc_src_path, entry.path, dest_dir_path, entry.path, err,
                 });
@@ -86,7 +89,7 @@ pub fn main(init: std.process.Init) !void {
     // because they are already in generic-glibc/*.
 
     var include_dir = dest_dir.openDir(io, "include", .{ .iterate = true }) catch |err| {
-        fatal("unable to open directory '{s}/include': {t}", .{ dest_dir_path, err });
+        atomic_files.fatal("unable to open directory '{s}/include': {t}", .{ dest_dir_path, err });
     };
     defer include_dir.close(io);
 
@@ -117,7 +120,10 @@ pub fn main(init: std.process.Init) !void {
             .limited(max_file_size),
         ) catch |err| switch (err) {
             error.FileNotFound => continue,
-            else => |e| fatal("unable to load '{s}/include/{s}': {t}", .{ generic_glibc_path, entry.path, e }),
+            else => |e| atomic_files.fatal(
+                "unable to load '{s}/include/{s}': {t}",
+                .{ generic_glibc_path, entry.path, e },
+            ),
         };
         const glibc_include_contents = include_dir.readFileAlloc(
             io,
@@ -125,7 +131,10 @@ pub fn main(init: std.process.Init) !void {
             arena,
             .limited(max_file_size),
         ) catch |err| {
-            fatal("unable to load '{s}/include/{s}': {t}", .{ dest_dir_path, entry.path, err });
+            atomic_files.fatal(
+                "unable to load '{s}/include/{s}': {t}",
+                .{ dest_dir_path, entry.path, err },
+            );
         };
 
         const whitespace = " \r\n\t";

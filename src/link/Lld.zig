@@ -411,12 +411,11 @@ fn coffLink(lld: *Lld, arena: Allocator) !void {
             // regarding eliding redundant object -> object transformations.
             return error.NoObjectsToLink;
         };
-        try Io.Dir.copyFile(
+        try comp.copyFile(
             the_object_path.root_dir.handle,
             the_object_path.sub_path,
             directory.handle,
             base.emit.sub_path,
-            io,
             .{},
         );
     } else {
@@ -768,7 +767,6 @@ fn findLib(arena: Allocator, io: Io, name: []const u8, lib_directories: []const 
 fn elfLink(lld: *Lld, arena: Allocator) !void {
     const comp = lld.base.comp;
     const gpa = comp.gpa;
-    const io = comp.io;
     const diags = &comp.link_diags;
     const base = &lld.base;
     const elf = &lld.ofmt.elf;
@@ -830,12 +828,11 @@ fn elfLink(lld: *Lld, arena: Allocator) !void {
             // regarding eliding redundant object -> object transformations.
             return error.NoObjectsToLink;
         };
-        try Io.Dir.copyFile(
+        try comp.copyFile(
             the_object_path.root_dir.handle,
             the_object_path.sub_path,
             directory.handle,
             base.emit.sub_path,
-            io,
             .{},
         );
     } else {
@@ -1402,12 +1399,11 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
             // regarding eliding redundant object -> object transformations.
             return error.NoObjectsToLink;
         };
-        try Io.Dir.copyFile(
+        try comp.copyFile(
             the_object_path.root_dir.handle,
             the_object_path.sub_path,
             directory.handle,
             base.emit.sub_path,
-            io,
             .{},
         );
     } else {

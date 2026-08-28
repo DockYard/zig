@@ -2531,7 +2531,7 @@ fn dirCreateFileAtomic(
     dir: Dir,
     dest_path: []const u8,
     options: Dir.CreateFileAtomicOptions,
-) Dir.CreateFileAtomicError!File.Atomic {
+) Dir.CreateFileAtomicError!File.Atomic.OwnedResult(File.Atomic) {
     const ev: *Evented = @ptrCast(@alignCast(userdata));
     if (Dir.path.dirname(dest_path)) |dirname| {
         const new_dir = if (options.make_path)
@@ -2552,9 +2552,21 @@ fn dirCreateFileAtomic(
             }
         else
             try dirOpenDir(ev, dir, dirname, .{});
-        return ev.atomicFileInit(Dir.path.basename(dest_path), options.permissions, new_dir, true);
+        return ev.atomicFileInit(
+            Dir.path.basename(dest_path),
+            options.permissions,
+            new_dir,
+            true,
+            if (options.replace) .replace else .link,
+        );
     }
-    return ev.atomicFileInit(dest_path, options.permissions, dir, false);
+    return ev.atomicFileInit(
+        dest_path,
+        options.permissions,
+        dir,
+        false,
+        if (options.replace) .replace else .link,
+    );
 }
 
 fn atomicFileInit(
@@ -2563,7 +2575,24 @@ fn atomicFileInit(
     permissions: File.Permissions,
     dir: Dir,
     close_dir_on_deinit: bool,
-) Dir.CreateFileAtomicError!File.Atomic {
+    mode: File.Atomic.PublicationMode,
+) Dir.CreateFileAtomicError!File.Atomic.OwnedResult(File.Atomic) {
+    const transaction_dir = if (close_dir_on_deinit)
+        dir
+    else
+        try dirOpenDir(ev, dir, ".", .{});
+    var transaction_dir_owned = true;
+    errdefer if (transaction_dir_owned) transaction_dir.close(io(ev));
+
+    var preparation = try File.Atomic.preparePortable(
+        ev.allocator(),
+        io(ev),
+        dest_basename,
+        mode,
+    );
+    var preparation_owned = true;
+    errdefer if (preparation_owned) preparation.deinit();
+
     while (true) {
         var random_integer: u64 = undefined;
         random(ev, @ptrCast(&random_integer));
@@ -2583,15 +2612,14 @@ fn atomicFileInit(
 
             else => |e| return e,
         };
-        return .{
-            .file = file,
-            .file_basename_hex = random_integer,
-            .dest_sub_path = dest_basename,
-            .file_open = true,
-            .file_exists = true,
-            .close_dir_on_deinit = close_dir_on_deinit,
-            .dir = dir,
-        };
+        transaction_dir_owned = false;
+        preparation_owned = false;
+        return .{ .value = preparation.finish(
+            file,
+            transaction_dir,
+            random_integer,
+            true,
+        ) };
     }
 }
 

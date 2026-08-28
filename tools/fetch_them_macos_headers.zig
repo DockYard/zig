@@ -8,6 +8,7 @@ const fatal = std.process.fatal;
 const info = std.log.info;
 const Allocator = std.mem.Allocator;
 const OsTag = std.Target.Os.Tag;
+const AtomicFileRoot = @import("atomic_file_support.zig").Root;
 
 const Arch = enum {
     aarch64,
@@ -64,6 +65,8 @@ const usage =
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
+    var atomic_files: AtomicFileRoot = .init(io);
+    defer atomic_files.deinit();
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
 
@@ -107,19 +110,28 @@ pub fn main(init: std.process.Init) !void {
             .arch = arch,
             .os_ver = os_ver,
         };
-        try fetchTarget(arena, io, argv.items, sysroot_path, target, version, tmp_dir);
+        try fetchTarget(
+            arena,
+            &atomic_files,
+            argv.items,
+            sysroot_path,
+            target,
+            version,
+            tmp_dir,
+        );
     }
 }
 
 fn fetchTarget(
     arena: Allocator,
-    io: Io,
+    atomic_files: *AtomicFileRoot,
     args: []const []const u8,
     sysroot: []const u8,
     target: Target,
     ver: Version,
     tmp_dir: Io.Dir,
 ) !void {
+    const io = atomic_files.io;
     const tmp_filename = "macos-headers";
     const headers_list_filename = "macos-headers.o.d";
     const tmp_path = try tmp_dir.realPathFileAlloc(io, ".", arena);
@@ -203,7 +215,13 @@ fn fetchTarget(
             var orig_subdir = try Dir.cwd().openDir(io, abs_dirname, .{});
             defer orig_subdir.close(io);
 
-            try orig_subdir.copyFile(basename, maybe_dir.value_ptr.*, basename, io, .{});
+            try atomic_files.copyFile(
+                orig_subdir,
+                basename,
+                maybe_dir.value_ptr.*,
+                basename,
+                .{},
+            );
         }
     }
 

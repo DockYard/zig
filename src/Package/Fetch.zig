@@ -116,6 +116,8 @@ pub const JobQueue = struct {
     /// field contains references to all of them.
     /// Protected by `mutex`.
     all_fetches: std.ArrayList(*Fetch) = .empty,
+    /// Atomic cleanup owners retained by concurrent fetch jobs. Protected by `mutex`.
+    atomic_abort_failures: Io.File.Atomic.AbortFailureLedger = .{},
     prog_node: std.Progress.Node,
 
     http_client: *std.http.Client,
@@ -189,9 +191,43 @@ pub const JobQueue = struct {
         };
     };
 
+    fn allocateAtomicAbortNode(jq: *JobQueue) Allocator.Error!*Io.File.Atomic.AbortFailureNode {
+        const node = try jq.http_client.allocator.create(Io.File.Atomic.AbortFailureNode);
+        node.* = .{};
+        return node;
+    }
+
+    fn releaseAtomicAbortNode(jq: *JobQueue, node: *Io.File.Atomic.AbortFailureNode) void {
+        assert(node.failure == null);
+        jq.http_client.allocator.destroy(node);
+    }
+
+    fn retainAtomicAbortFailure(
+        jq: *JobQueue,
+        node: *Io.File.Atomic.AbortFailureNode,
+        failure: *Io.File.Atomic.AbortFailure,
+    ) error{AtomicAbortPending} {
+        jq.mutex.lockUncancelable(jq.io);
+        defer jq.mutex.unlock(jq.io);
+        jq.atomic_abort_failures.retain(node, failure);
+        return error.AtomicAbortPending;
+    }
+
+    fn retryAtomicAbortFailures(jq: *JobQueue) bool {
+        jq.mutex.lockUncancelable(jq.io);
+        defer jq.mutex.unlock(jq.io);
+        return jq.atomic_abort_failures.retryAll(jq.io, jq.http_client.allocator);
+    }
+
     pub fn deinit(jq: *JobQueue) void {
         const io = jq.io;
         jq.group.cancel(io);
+        for (0..16) |_| {
+            if (jq.retryAtomicAbortFailures()) break;
+        } else {
+            @panic("fetch queue destroyed with unresolved atomic cleanup ownership");
+        }
+        jq.atomic_abort_failures.deinit();
         if (jq.all_fetches.items.len == 0) return;
         const gpa = jq.all_fetches.items[0].arena.child_allocator;
         jq.table.deinit(gpa);
@@ -417,17 +453,77 @@ pub const JobQueue = struct {
 
         prog_node.setEstimatedTotalItems(scanned_files.items.len);
 
-        var atomic_file = try dest_path.root_dir.handle.createFileAtomic(io, dest_path.sub_path, .{
-            .make_path = true,
-            .replace = true,
-        });
-        defer atomic_file.deinit(io);
+        if (!jq.retryAtomicAbortFailures()) return error.AtomicAbortPending;
+        const abort_node = try jq.allocateAtomicAbortNode();
+        var abort_node_owned = true;
+        defer if (abort_node_owned) jq.releaseAtomicAbortNode(abort_node);
 
+        var atomic_file = switch (try dest_path.root_dir.handle.createFileAtomic(
+            io,
+            dest_path.sub_path,
+            .{ .make_path = true, .replace = true },
+        )) {
+            .value => |file| file,
+            .abort_failed => |owned_failure| {
+                var failure = owned_failure;
+                abort_node_owned = false;
+                return jq.retainAtomicAbortFailure(abort_node, &failure);
+            },
+        };
+
+        jq.writeRecompressedArchive(
+            &atomic_file,
+            pkg_dir,
+            scanned_files.items,
+            pkg_hash_slice,
+            prog_node,
+        ) catch |cause| {
+            var abort_result = atomic_file.abort(io, cause);
+            if (abort_result.takeFailure(io)) |owned_failure| {
+                var failure = owned_failure;
+                abort_node_owned = false;
+                return jq.retainAtomicAbortFailure(abort_node, &failure);
+            }
+            return cause;
+        };
+        switch (atomic_file.replace(io)) {
+            .published => |published| {
+                var terminal = published;
+                terminal.deinit(io);
+            },
+            .publication_failed => |owned_publication_failure| {
+                var publication_failure = owned_publication_failure;
+                const cause = publication_failure.cause;
+                var abort_result = publication_failure.abort(io);
+                if (abort_result.takeFailure(io)) |owned_failure| {
+                    var failure = owned_failure;
+                    abort_node_owned = false;
+                    return jq.retainAtomicAbortFailure(abort_node, &failure);
+                }
+                return cause;
+            },
+        }
+    }
+
+    fn writeRecompressedArchive(
+        jq: *JobQueue,
+        atomic_file: *Io.File.Atomic,
+        pkg_dir: Io.Dir,
+        scanned_files: []const ScannedFile,
+        pkg_hash_slice: []const u8,
+        prog_node: std.Progress.Node,
+    ) !void {
+        const io = jq.io;
         var file_write_buffer: [4096]u8 = undefined;
         var file_writer = atomic_file.file.writer(io, &file_write_buffer);
 
         var compress_buffer: [std.compress.flate.max_window_len]u8 = undefined;
-        var compress = std.compress.flate.Compress.init(&file_writer.interface, &compress_buffer, .gzip, .level_9) catch |err| switch (err) {
+        var compress = std.compress.flate.Compress.init(
+            &file_writer.interface,
+            &compress_buffer,
+            .gzip,
+            .level_9,
+        ) catch |err| switch (err) {
             error.WriteFailed => return file_writer.err.?,
         };
 
@@ -437,7 +533,7 @@ pub const JobQueue = struct {
         var file_read_buffer: [4096]u8 = undefined;
         var link_buf: [fs.max_path_bytes]u8 = undefined;
 
-        for (scanned_files.items) |scanned_file| {
+        for (scanned_files) |scanned_file| {
             const entry_path = scanned_file.ptr[0..scanned_file.len];
             if (scanned_file.symlink) {
                 const link_name = link_buf[0..try pkg_dir.readLink(io, entry_path, &link_buf)];
@@ -458,13 +554,11 @@ pub const JobQueue = struct {
             prog_node.completeOne();
         }
 
-        // intentionally omitting the pointless trailer
-        //try archiver.finish();
+        // Intentionally omit the pointless tar trailer.
         compress.finish() catch |err| switch (err) {
             error.WriteFailed => return file_writer.err.?,
         };
         try file_writer.flush();
-        try atomic_file.replace(io);
     }
 };
 
@@ -1605,9 +1699,42 @@ fn unpackGitPack(f: *Fetch, out_dir: Io.Dir, resource: *Resource.Git) anyerror!U
     return res;
 }
 
+fn copyFileRetainingAbort(
+    f: *Fetch,
+    abort_node: *Io.File.Atomic.AbortFailureNode,
+    abort_node_owned: *bool,
+    source_dir: Io.Dir,
+    destination_dir: Io.Dir,
+    sub_path: []const u8,
+) anyerror!void {
+    const jq = f.job_queue;
+    const io = jq.io;
+    const copy_result = try source_dir.copyFile(
+        sub_path,
+        destination_dir,
+        sub_path,
+        io,
+        .{},
+    );
+    switch (copy_result) {
+        .value => {},
+        .abort_failed => |owned_failure| {
+            var failure = owned_failure;
+            abort_node_owned.* = false;
+            return jq.retainAtomicAbortFailure(abort_node, &failure);
+        },
+    }
+}
+
 fn recursiveDirectoryCopy(f: *Fetch, dir: Io.Dir, tmp_dir: Io.Dir) anyerror!void {
     const gpa = f.arena.child_allocator;
-    const io = f.job_queue.io;
+    const jq = f.job_queue;
+    const io = jq.io;
+    if (!jq.retryAtomicAbortFailures()) return error.AtomicAbortPending;
+    const abort_node = try jq.allocateAtomicAbortNode();
+    var abort_node_owned = true;
+    defer if (abort_node_owned) jq.releaseAtomicAbortNode(abort_node);
+
     // Recursive directory copy.
     var it = try dir.walk(gpa);
     defer it.deinit();
@@ -1615,10 +1742,24 @@ fn recursiveDirectoryCopy(f: *Fetch, dir: Io.Dir, tmp_dir: Io.Dir) anyerror!void
         switch (entry.kind) {
             .directory => {}, // omit empty directories
             .file => {
-                dir.copyFile(entry.path, tmp_dir, entry.path, io, .{}) catch |err| switch (err) {
+                copyFileRetainingAbort(
+                    f,
+                    abort_node,
+                    &abort_node_owned,
+                    dir,
+                    tmp_dir,
+                    entry.path,
+                ) catch |err| switch (err) {
                     error.FileNotFound => {
                         if (fs.path.dirname(entry.path)) |dirname| try tmp_dir.createDirPath(io, dirname);
-                        try dir.copyFile(entry.path, tmp_dir, entry.path, io, .{});
+                        try copyFileRetainingAbort(
+                            f,
+                            abort_node,
+                            &abort_node_owned,
+                            dir,
+                            tmp_dir,
+                            entry.path,
+                        );
                     },
                     else => |e| return e,
                 };

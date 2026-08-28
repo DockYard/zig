@@ -8,6 +8,14 @@ const utf16Literal = std.unicode.utf8ToUtf16LeStringLiteral;
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
+    var pending_atomic_abort: Io.File.Atomic.AbortFailureSlot = .{};
+    defer {
+        for (0..16) |_| {
+            if (pending_atomic_abort.retry(io)) break;
+        } else {
+            @panic("windows_spawn test left atomic cleanup ownership unresolved");
+        }
+    }
     const process_cwd_path = try std.process.currentPathAlloc(io, init.arena.allocator());
 
     var it = try init.minimal.args.iterateAllocator(gpa);
@@ -43,7 +51,10 @@ pub fn main(init: std.process.Init) !void {
     std.debug.assert(SetEnvironmentVariableW(utf16Literal("PATH"), tmp_absolute_path_w).toBool());
 
     // Move hello.exe into the tmp dir which is now added to the path
-    try Io.Dir.cwd().copyFile(hello_exe_cache_path, tmp_dir, "hello.exe", io, .{});
+    _ = try pending_atomic_abort.takeValue(
+        void,
+        try Io.Dir.cwd().copyFile(hello_exe_cache_path, tmp_dir, "hello.exe", io, .{}),
+    );
 
     // with extension should find the .exe (case insensitive)
     try testExec(gpa, io, "HeLLo.exe", "hello from exe\n");

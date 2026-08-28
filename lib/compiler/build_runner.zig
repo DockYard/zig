@@ -542,6 +542,9 @@ pub fn main(init: process.Init.Minimal) !void {
         },
         else => |e| return e,
     };
+    defer if (@atomicLoad(bool, &run.atomic_abort_pending, .monotonic)) {
+        drainStepAtomicAbortFailures(io, run.step_stack.keys(), true);
+    };
 
     var w: Watch = w: {
         if (!watch) break :w undefined;
@@ -678,6 +681,7 @@ const Run = struct {
     error_style: ErrorStyle,
     multiline_errors: MultilineErrors,
     summary: Summary,
+    atomic_abort_pending: bool = false,
 };
 
 fn prepare(
@@ -746,6 +750,24 @@ fn prepare(
     }
 }
 
+fn drainStepAtomicAbortFailures(io: Io, steps: []const *Step, final_attempt: bool) void {
+    const max_attempts: usize = if (final_attempt) 16 else 1;
+    for (0..max_attempts) |_| {
+        var unresolved = false;
+        for (steps) |step| {
+            if (!step.retryAtomicAbort(io)) {
+                unresolved = true;
+                if (step.state != .failure) {
+                    step.reportAtomicAbortFailure();
+                    @atomicStore(Step.State, &step.state, .failure, .monotonic);
+                }
+            }
+        }
+        if (!unresolved) return;
+    }
+    if (final_attempt) fatal("atomic file cleanup remains unresolved", .{});
+}
+
 fn runStepNames(
     b: *std.Build,
     step_names: []const []const u8,
@@ -797,11 +819,13 @@ fn runStepNames(
     var failure_count: usize = 0;
     var pending_count: usize = 0;
     var total_compile_errors: usize = 0;
+    var atomic_abort_unresolved = false;
 
     var cleanup_task = io.async(cleanTmpFiles, .{ io, step_stack.keys() });
     defer cleanup_task.await(io);
 
     for (step_stack.keys()) |s| {
+        if (!s.retryAtomicAbort(io)) atomic_abort_unresolved = true;
         test_pass_count += s.test_results.passCount();
         test_skip_count += s.test_results.skip_count;
         test_fail_count += s.test_results.fail_count;
@@ -825,6 +849,11 @@ fn runStepNames(
                 }
             },
         }
+    }
+    @atomicStore(bool, &run.atomic_abort_pending, atomic_abort_unresolved, .monotonic);
+    if (!run.watch and atomic_abort_unresolved) {
+        drainStepAtomicAbortFailures(io, step_stack.keys(), true);
+        @atomicStore(bool, &run.atomic_abort_pending, false, .monotonic);
     }
 
     if (fuzz) |mode| blk: {
@@ -1356,6 +1385,9 @@ fn makeStep(
         };
 
         @atomicStore(Step.State, &s.state, new_state, .monotonic);
+        if (s.hasPendingAtomicAbort()) {
+            @atomicStore(bool, &run.atomic_abort_pending, true, .monotonic);
+        }
 
         switch (new_state) {
             .precheck_unstarted => unreachable,

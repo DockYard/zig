@@ -7,6 +7,226 @@ const Io = std.Io;
 const testing = std.testing;
 const assert = std.debug.assert;
 const windows = std.os.windows;
+const expectAtomicOwnedValue = @import("../File/Atomic/test_support.zig").expectOwnedValue;
+
+test "file stat preserves Windows read-only attributes" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{
+        .argv0 = .empty,
+        .environ = .empty,
+    });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var file = try tmp.dir.createFile(io, "read-only.txt", .{ .read = true });
+    defer file.close(io);
+
+    const writable_permissions = (try file.stat(io)).permissions.setReadOnly(false);
+    defer file.setPermissions(io, writable_permissions) catch {};
+    const expected_permissions = writable_permissions.setReadOnly(true);
+    try file.setPermissions(io, expected_permissions);
+
+    const read_only_stat = try file.stat(io);
+    try testing.expect(read_only_stat.permissions.readOnly());
+    try testing.expectEqualDeep(
+        expected_permissions.toAttributes(),
+        read_only_stat.permissions.toAttributes(),
+    );
+}
+
+test "createFile applies requested Windows attributes" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{
+        .argv0 = .empty,
+        .environ = .empty,
+    });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const requested_permissions = Io.File.Permissions.fromAttributes(.{ .HIDDEN = true });
+    var file = try tmp.dir.createFile(io, "hidden.txt", .{
+        .read = true,
+        .permissions = requested_permissions,
+    });
+    defer file.close(io);
+
+    const attributes = (try file.stat(io)).permissions.toAttributes();
+    try testing.expect(attributes.HIDDEN);
+    try testing.expect(!attributes.NORMAL);
+}
+
+test "file setPermissions filters non-settable Windows attributes" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{
+        .argv0 = .empty,
+        .environ = .empty,
+    });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var file = try tmp.dir.createFile(io, "filtered.txt", .{ .read = true });
+    defer file.close(io);
+
+    const observed_permissions = Io.File.Permissions.fromAttributes(.{
+        .HIDDEN = true,
+        .DIRECTORY = true,
+        .NORMAL = true,
+        .REPARSE_POINT = true,
+        .COMPRESSED = true,
+        .NOT_CONTENT_INDEXED = true,
+        .ENCRYPTED = true,
+        .Reserved23 = 0b11_1111,
+    });
+    try file.setPermissions(io, observed_permissions);
+
+    const expected: windows.FILE.ATTRIBUTE = .{
+        .HIDDEN = true,
+        .NOT_CONTENT_INDEXED = true,
+    };
+    try testing.expectEqualDeep(
+        expected,
+        (try file.stat(io)).permissions.toAttributes(),
+    );
+}
+
+test "copyFile preserves transferable Windows attributes after writing" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{
+        .argv0 = .empty,
+        .environ = .empty,
+    });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const expected_attributes: windows.FILE.ATTRIBUTE = .{
+        .READONLY = true,
+        .HIDDEN = true,
+        .NOT_CONTENT_INDEXED = true,
+    };
+    var source = try tmp.dir.createFile(io, "source.txt", .{ .read = true });
+    defer source.close(io);
+    try source.writeStreamingAll(io, "source contents");
+    try source.setPermissions(io, .fromAttributes(expected_attributes));
+    try testing.expectEqualDeep(
+        expected_attributes,
+        (try source.stat(io)).permissions.toAttributes(),
+    );
+
+    _ = try expectAtomicOwnedValue(
+        void,
+        try tmp.dir.copyFile("source.txt", tmp.dir, "copy.txt", io, .{}),
+        io,
+    );
+    var copy = try tmp.dir.openFile(io, "copy.txt", .{});
+    defer copy.close(io);
+    try testing.expectEqualDeep(
+        expected_attributes,
+        (try copy.stat(io)).permissions.toAttributes(),
+    );
+}
+
+test "updateFile converges on transferable Windows attributes" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{
+        .argv0 = .empty,
+        .environ = .empty,
+    });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var source = try tmp.dir.createFile(io, "source.txt", .{ .read = true });
+    defer source.close(io);
+    try source.writeStreamingAll(io, "source contents");
+
+    const expected_attributes: windows.FILE.ATTRIBUTE = .{
+        .READONLY = true,
+        .HIDDEN = true,
+        .NOT_CONTENT_INDEXED = true,
+    };
+    const options: Io.Dir.CopyFileOptions = .{
+        .permissions = .fromAttributes(expected_attributes),
+    };
+    try testing.expectEqual(
+        Io.Dir.PrevStatus.stale,
+        try expectAtomicOwnedValue(
+            Io.Dir.PrevStatus,
+            try tmp.dir.updateFile(
+                io,
+                "source.txt",
+                tmp.dir,
+                "destination.txt",
+                options,
+            ),
+            io,
+        ),
+    );
+
+    {
+        var destination = try tmp.dir.openFile(io, "destination.txt", .{});
+        defer destination.close(io);
+        try testing.expectEqualDeep(
+            expected_attributes,
+            (try destination.stat(io)).permissions.toAttributes(),
+        );
+    }
+
+    try testing.expectEqual(
+        Io.Dir.PrevStatus.fresh,
+        try expectAtomicOwnedValue(
+            Io.Dir.PrevStatus,
+            try tmp.dir.updateFile(
+                io,
+                "source.txt",
+                tmp.dir,
+                "destination.txt",
+                options,
+            ),
+            io,
+        ),
+    );
+
+    try source.writeStreamingAll(io, " changed");
+    try testing.expectEqual(
+        Io.Dir.PrevStatus.stale,
+        try expectAtomicOwnedValue(
+            Io.Dir.PrevStatus,
+            try tmp.dir.updateFile(
+                io,
+                "source.txt",
+                tmp.dir,
+                "destination.txt",
+                options,
+            ),
+            io,
+        ),
+    );
+    var updated_destination = try tmp.dir.openFile(io, "destination.txt", .{});
+    defer updated_destination.close(io);
+    try testing.expectEqualDeep(
+        expected_attributes,
+        (try updated_destination.stat(io)).permissions.toAttributes(),
+    );
+}
 
 test "concurrent vs main prevents deadlock via oversubscription" {
     var threaded: Io.Threaded = .init(std.testing.allocator, .{

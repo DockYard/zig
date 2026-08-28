@@ -626,7 +626,13 @@ pub const File = struct {
                             emit.sub_path, random_integer,
                         });
                         defer gpa.free(tmp_sub_path);
-                        try emit.root_dir.handle.copyFile(emit.sub_path, emit.root_dir.handle, tmp_sub_path, io, .{});
+                        try comp.copyFile(
+                            emit.root_dir.handle,
+                            emit.sub_path,
+                            emit.root_dir.handle,
+                            tmp_sub_path,
+                            .{},
+                        );
                         try emit.root_dir.handle.rename(tmp_sub_path, emit.root_dir.handle, emit.sub_path, io);
                         switch (builtin.os.tag) {
                             .linux => std.posix.ptrace(std.os.linux.PTRACE.ATTACH, pid, 0, 0) catch |err| {
@@ -935,7 +941,6 @@ pub const File = struct {
     /// `arena` has the lifetime of the call to `Compilation.update`.
     pub fn flush(base: *File, arena: Allocator, tid: Zcu.PerThread.Id, prog_node: std.Progress.Node) FlushError!void {
         const comp = base.comp;
-        const io = comp.io;
         if (comp.clang_preprocessor_mode == .yes or comp.clang_preprocessor_mode == .pch) {
             dev.check(.clang_command);
             const emit = base.emit;
@@ -946,12 +951,11 @@ pub const File = struct {
             assert(comp.c_object_table.count() == 1);
             const the_key = comp.c_object_table.keys()[0];
             const cached_pp_file_path = the_key.status.success.object_path;
-            Io.Dir.copyFile(
+            comp.copyFile(
                 cached_pp_file_path.root_dir.handle,
                 cached_pp_file_path.sub_path,
                 emit.root_dir.handle,
                 emit.sub_path,
-                io,
                 .{},
             ) catch |err| {
                 const diags = &base.comp.link_diags;

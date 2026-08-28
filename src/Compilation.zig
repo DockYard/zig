@@ -159,6 +159,10 @@ failed_win32_resources: if (dev.env.supports(.win32_resource)) std.AutoArrayHash
 /// Miscellaneous things that can fail.
 misc_failures: std.AutoArrayHashMapUnmanaged(MiscTask, MiscError) = .empty,
 
+/// Retains atomic cleanup owners produced by concurrent compilation jobs.
+atomic_abort_mutex: std.Io.Mutex = .init,
+atomic_abort_failures: std.Io.File.Atomic.AbortFailureLedger = .{},
+
 /// When this is `true` it means invoking clang as a sub-process is expected to inherit
 /// stdin, stdout, stderr, and if it returns non success, to forward the exit code.
 /// Otherwise we attempt to parse the error messages and expose them via the Compilation API.
@@ -1367,6 +1371,7 @@ pub const MiscTask = enum {
     link_depfile,
     docs_copy,
     docs_wasm,
+    atomic_cleanup,
 
     @"musl crt1.o",
     @"musl rcrt1.o",
@@ -2732,9 +2737,77 @@ fn printVerboseLlvmCpuFeatures(
     try w.print("  features: {s}\n", .{cf});
 }
 
+pub fn allocateAtomicAbortNode(comp: *Compilation) Allocator.Error!*std.Io.File.Atomic.AbortFailureNode {
+    const node = try comp.gpa.create(std.Io.File.Atomic.AbortFailureNode);
+    node.* = .{};
+    return node;
+}
+
+pub fn releaseAtomicAbortNode(
+    comp: *Compilation,
+    node: *std.Io.File.Atomic.AbortFailureNode,
+) void {
+    assert(node.failure == null);
+    comp.gpa.destroy(node);
+}
+
+pub fn retainAtomicAbortFailure(
+    comp: *Compilation,
+    node: *std.Io.File.Atomic.AbortFailureNode,
+    failure: *std.Io.File.Atomic.AbortFailure,
+) error{AtomicAbortPending} {
+    comp.atomic_abort_mutex.lockUncancelable(comp.io);
+    defer comp.atomic_abort_mutex.unlock(comp.io);
+    comp.atomic_abort_failures.retain(node, failure);
+    return error.AtomicAbortPending;
+}
+
+pub fn retryAtomicAbortFailures(comp: *Compilation) bool {
+    comp.atomic_abort_mutex.lockUncancelable(comp.io);
+    defer comp.atomic_abort_mutex.unlock(comp.io);
+    return comp.atomic_abort_failures.retryAll(comp.io, comp.gpa);
+}
+
+pub fn copyFile(
+    comp: *Compilation,
+    source_dir: Io.Dir,
+    source_path: []const u8,
+    destination_dir: Io.Dir,
+    destination_path: []const u8,
+    options: Io.Dir.CopyFileOptions,
+) !void {
+    if (!comp.retryAtomicAbortFailures()) return error.AtomicAbortPending;
+    const abort_node = try comp.allocateAtomicAbortNode();
+    var abort_node_owned = true;
+    defer if (abort_node_owned) comp.releaseAtomicAbortNode(abort_node);
+
+    const copy_result = try source_dir.copyFile(
+        source_path,
+        destination_dir,
+        destination_path,
+        comp.io,
+        options,
+    );
+    switch (copy_result) {
+        .value => {},
+        .abort_failed => |owned_failure| {
+            var failure = owned_failure;
+            abort_node_owned = false;
+            return comp.retainAtomicAbortFailure(abort_node, &failure);
+        },
+    }
+}
+
 pub fn destroy(comp: *Compilation) void {
     const gpa = comp.gpa;
     const io = comp.io;
+
+    for (0..16) |_| {
+        if (comp.retryAtomicAbortFailures()) break;
+    } else {
+        @panic("compilation destroyed with unresolved atomic cleanup ownership");
+    }
+    comp.atomic_abort_failures.deinit();
 
     if (comp.bin_file) |lf| lf.destroy();
     if (comp.zcu) |zcu| zcu.deinit();
@@ -3633,7 +3706,6 @@ fn emitFromCObject(
     new_ext: []const u8,
     unresolved_emit_path: []const u8,
 ) Allocator.Error!void {
-    const io = comp.io;
     // The dirname and stem (i.e. everything but the extension), of the sub path of the C object.
     // We'll append `new_ext` to it to get the path to the right thing (asm, LLVM IR, etc).
     const c_obj_dir_and_stem: []const u8 = p: {
@@ -3647,14 +3719,15 @@ fn emitFromCObject(
     };
     const emit_path = comp.resolveEmitPath(unresolved_emit_path);
 
-    Io.Dir.copyFile(
+    comp.copyFile(
         src_path.root_dir.handle,
         src_path.sub_path,
         emit_path.root_dir.handle,
         emit_path.sub_path,
-        io,
         .{},
-    ) catch |err| log.err("unable to copy '{f}' to '{f}': {t}", .{ src_path, emit_path, err });
+    ) catch |err| log.err("unable to copy '{f}' to '{f}': {t}", .{
+        src_path, emit_path, err,
+    });
 }
 
 /// Having the file open for writing is problematic as far as executing the
@@ -3938,14 +4011,53 @@ pub fn saveState(comp: *Compilation) !void {
 
     // Using an atomic file prevents a crash or power failure from corrupting
     // the previous incremental compilation state.
-    var af = try lf.emit.root_dir.handle.createFileAtomic(io, basename, .{ .replace = true });
-    defer af.deinit(io);
+    if (!comp.retryAtomicAbortFailures()) return error.AtomicAbortPending;
+    const abort_node = try comp.allocateAtomicAbortNode();
+    var abort_node_owned = true;
+    defer if (abort_node_owned) comp.releaseAtomicAbortNode(abort_node);
+
+    var af = switch (try lf.emit.root_dir.handle.createFileAtomic(io, basename, .{ .replace = true })) {
+        .value => |atomic_file| atomic_file,
+        .abort_failed => |owned_failure| {
+            var failure = owned_failure;
+            abort_node_owned = false;
+            return comp.retainAtomicAbortFailure(abort_node, &failure);
+        },
+    };
 
     var write_buffer: [1024]u8 = undefined;
     var file_writer = af.file.writer(io, &write_buffer);
-    try file_writer.interface.writeVecAll(bufs.items);
-    try file_writer.interface.flush();
-    try af.replace(io);
+    const write_failure: ?anyerror = write: {
+        file_writer.interface.writeVecAll(bufs.items) catch |cause| break :write cause;
+        file_writer.interface.flush() catch |cause| break :write cause;
+        break :write null;
+    };
+    if (write_failure) |cause| {
+        var abort_result = af.abort(io, cause);
+        if (abort_result.takeFailure(io)) |owned_failure| {
+            var failure = owned_failure;
+            abort_node_owned = false;
+            return comp.retainAtomicAbortFailure(abort_node, &failure);
+        }
+        return cause;
+    }
+    switch (af.replace(io)) {
+        .published => |published| {
+            var terminal = published;
+            terminal.deinit(io);
+        },
+        .publication_failed => |owned_publication_failure| {
+            var publication_failure = owned_publication_failure;
+            const cause = publication_failure.cause;
+            var abort_result = publication_failure.abort(io);
+            if (abort_result.takeFailure(io)) |owned_failure| {
+                var failure = owned_failure;
+                abort_node_owned = false;
+                return comp.retainAtomicAbortFailure(abort_node, &failure);
+            }
+            return cause;
+        },
+    }
 }
 
 fn addBuf(list: *std.array_list.Managed([]const u8), buf: []const u8) void {
@@ -4567,6 +4679,17 @@ fn performAllTheWork(
     // Main thread work is all done, now just wait for all async work.
     try misc_group.await(io);
     comp.link_queue.wait(io);
+    if (!comp.retryAtomicAbortFailures()) {
+        comp.atomic_abort_mutex.lockUncancelable(io);
+        const cause = comp.atomic_abort_failures.firstCause().?;
+        const abort_error = comp.atomic_abort_failures.firstError().?;
+        comp.atomic_abort_mutex.unlock(io);
+        comp.lockAndSetMiscFailure(
+            .atomic_cleanup,
+            "atomic cleanup remains pending after {t}: {t}",
+            .{ cause, abort_error },
+        );
+    }
 }
 
 fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node) void {
@@ -4795,18 +4918,55 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
 
 fn createDepFile(comp: *Compilation, dep_file: []const u8, bin_file: Cache.Path) anyerror!void {
     const io = comp.io;
+    if (!comp.retryAtomicAbortFailures()) return error.AtomicAbortPending;
+    const abort_node = try comp.allocateAtomicAbortNode();
+    var abort_node_owned = true;
+    defer if (abort_node_owned) comp.releaseAtomicAbortNode(abort_node);
 
-    var af = try Io.Dir.cwd().createFileAtomic(io, dep_file, .{ .replace = true });
-    defer af.deinit(io);
+    var af = switch (try Io.Dir.cwd().createFileAtomic(io, dep_file, .{ .replace = true })) {
+        .value => |atomic_file| atomic_file,
+        .abort_failed => |owned_failure| {
+            var failure = owned_failure;
+            abort_node_owned = false;
+            return comp.retainAtomicAbortFailure(abort_node, &failure);
+        },
+    };
 
     var buf: [4096]u8 = undefined;
     var file_writer = af.file.writer(io, &buf);
-
-    comp.writeDepFile(bin_file, &file_writer.interface) catch |err| switch (err) {
-        error.WriteFailed => return file_writer.err.?,
+    const write_failure: ?anyerror = write: {
+        comp.writeDepFile(bin_file, &file_writer.interface) catch |err| switch (err) {
+            error.WriteFailed => break :write file_writer.err.?,
+        };
+        file_writer.flush() catch |cause| break :write cause;
+        break :write null;
     };
-    try file_writer.flush();
-    try af.replace(io);
+    if (write_failure) |cause| {
+        var abort_result = af.abort(io, cause);
+        if (abort_result.takeFailure(io)) |owned_failure| {
+            var failure = owned_failure;
+            abort_node_owned = false;
+            return comp.retainAtomicAbortFailure(abort_node, &failure);
+        }
+        return cause;
+    }
+    switch (af.replace(io)) {
+        .published => |published| {
+            var terminal = published;
+            terminal.deinit(io);
+        },
+        .publication_failed => |owned_publication_failure| {
+            var publication_failure = owned_publication_failure;
+            const cause = publication_failure.cause;
+            var abort_result = publication_failure.abort(io);
+            if (abort_result.takeFailure(io)) |owned_failure| {
+                var failure = owned_failure;
+                abort_node_owned = false;
+                return comp.retainAtomicAbortFailure(abort_node, &failure);
+            }
+            return cause;
+        },
+    }
 }
 
 fn writeDepFile(
@@ -4856,8 +5016,17 @@ fn docsCopyFallible(comp: *Compilation) anyerror!void {
 
     for (&[_][]const u8{ "docs/main.js", "docs/index.html" }) |sub_path| {
         const basename = fs.path.basename(sub_path);
-        comp.dirs.zig_lib.handle.copyFile(sub_path, out_dir, basename, io, .{}) catch |err|
-            return comp.lockAndSetMiscFailure(.docs_copy, "unable to copy {s}: {t}", .{ sub_path, err });
+        comp.copyFile(
+            comp.dirs.zig_lib.handle,
+            sub_path,
+            out_dir,
+            basename,
+            .{},
+        ) catch |err| return comp.lockAndSetMiscFailure(
+            .docs_copy,
+            "unable to copy {s}: {t}",
+            .{ sub_path, err },
+        );
     }
 
     var tar_file = out_dir.createFile(io, "sources.tar", .{}) catch |err| {
@@ -5106,12 +5275,11 @@ fn workerDocsWasmFallible(comp: *Compilation, prog_node: std.Progress.Node) SubU
     };
     defer out_dir.close(io);
 
-    Io.Dir.copyFile(
+    comp.copyFile(
         crt_file.full_object_path.root_dir.handle,
         crt_file.full_object_path.sub_path,
         out_dir,
         "main.wasm",
-        io,
         .{},
     ) catch |err| {
         comp.lockAndSetMiscFailure(.docs_copy, "unable to copy '{f}' to '{f}': {t}", .{
