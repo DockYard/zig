@@ -1097,8 +1097,44 @@ test "Build.Watch setup publication is transactional" {
     }
 }
 
+test {
+    _ = FsEvents;
+}
+
+const WatchTestStep = struct {
+    step: Step,
+
+    fn init(gpa: Allocator, watch_path: Cache.Path, basename: []const u8) !WatchTestStep {
+        var files: Step.Inputs.Files = .empty;
+        errdefer files.deinit(gpa);
+        try files.append(gpa, basename);
+
+        var step: Step = undefined;
+        step.dependants = .empty;
+        step.inputs = .init;
+        errdefer step.inputs.table.deinit(gpa);
+        try step.inputs.table.put(gpa, watch_path, files);
+        step.state = .success;
+        step.pending_deps = 0;
+        step.result_error_msgs = .empty;
+        step.result_error_bundle = .empty;
+        step.result_stderr = "";
+        step.result_cached = false;
+        step.result_duration_ns = null;
+        step.result_peak_rss = 0;
+        step.result_failed_command = null;
+        step.test_results = .{};
+        return .{ .step = step };
+    }
+
+    fn deinit(test_step: *WatchTestStep, gpa: Allocator) void {
+        test_step.step.inputs.clear(gpa);
+        test_step.step.inputs.table.deinit(gpa);
+    }
+};
+
 test "Build.Watch replays a permission change after update and before wait" {
-    if (!@hasDecl(Watch, "deinit")) {
+    if (!std.meta.hasFn(Watch, "deinit")) {
         return error.WatchTeardownUnavailable;
     }
     if (!have_impl) return error.SkipZigTest;
@@ -1130,33 +1166,213 @@ test "Build.Watch replays a permission change after update and before wait" {
             .handle = tmp.dir,
         },
     };
-
-    var files: Step.Inputs.Files = .empty;
-    try files.append(gpa, file_name);
-    var step: Step = undefined;
-    step.dependants = .empty;
-    step.inputs = .init;
-    try step.inputs.table.put(gpa, watch_path, files);
-    defer {
-        step.inputs.clear(gpa);
-        step.inputs.table.deinit(gpa);
-    }
-    step.state = .success;
-    step.pending_deps = 0;
-    step.result_error_msgs = .empty;
-    step.result_error_bundle = .empty;
-    step.result_stderr = "";
-    step.result_cached = false;
-    step.result_duration_ns = null;
-    step.result_peak_rss = 0;
-    step.result_failed_command = null;
-    step.test_results = .{};
+    var test_step = try WatchTestStep.init(gpa, watch_path, file_name);
+    defer test_step.deinit(gpa);
 
     var watch = try Watch.init(cwd_path);
     defer @field(Watch, "deinit")(&watch, gpa);
-    try watch.update(gpa, &.{&step});
+    try watch.update(gpa, &.{&test_step.step});
     try file.setPermissions(io, original_permissions.setReadOnly(true));
 
     try std.testing.expectEqual(WaitResult.dirty, try watch.wait(gpa, io, .{ .ms = 5_000 }));
-    try std.testing.expectEqual(Step.State.precheck_done, step.state);
+    try std.testing.expectEqual(Step.State.precheck_done, test_step.step.state);
+}
+
+test "Build.Watch kqueue accumulates identity repair for coalesced events" {
+    inline for (.{
+        "KqueueDirectoryEventState",
+        "kqueue_note_delete",
+        "kqueue_note_write",
+        "kqueue_note_attrib",
+        "kqueue_note_rename",
+        "kqueue_note_revoke",
+    }) |declaration_name| {
+        if (!@hasDecl(Watch, declaration_name)) {
+            return error.WatchKqueueDirectoryRebindPlanUnavailable;
+        }
+    }
+
+    const EventState = @field(Watch, "KqueueDirectoryEventState");
+    if (!std.meta.hasFn(EventState, "observe") or !std.meta.hasFn(EventState, "take")) {
+        return error.WatchKqueueDirectoryRebindPlanUnavailable;
+    }
+    const note_delete = @field(Watch, "kqueue_note_delete");
+    const note_write = @field(Watch, "kqueue_note_write");
+    const note_attrib = @field(Watch, "kqueue_note_attrib");
+    const note_rename = @field(Watch, "kqueue_note_rename");
+    const note_revoke = @field(Watch, "kqueue_note_revoke");
+
+    var event_state: EventState = .{};
+    event_state.observe(note_write);
+    const entry_change = event_state.take();
+    const expected_entry_change: @TypeOf(entry_change) = .{
+        .scan_glob = true,
+        .rebind_children = true,
+        .rebind_directory = false,
+    };
+    try std.testing.expectEqualDeep(expected_entry_change, entry_change);
+
+    event_state.observe(note_write | note_rename);
+    const coalesced_change = event_state.take();
+    const expected_coalesced_change: @TypeOf(coalesced_change) = .{
+        .scan_glob = true,
+        .rebind_children = true,
+        .rebind_directory = true,
+    };
+    try std.testing.expectEqualDeep(expected_coalesced_change, coalesced_change);
+
+    inline for (.{ note_delete, note_revoke }) |destructive_flag| {
+        event_state.observe(destructive_flag | note_attrib);
+        const destructive_change = event_state.take();
+        const expected_destructive_change: @TypeOf(destructive_change) = .{
+            .scan_glob = true,
+            .rebind_children = true,
+            .rebind_directory = true,
+        };
+        try std.testing.expectEqualDeep(expected_destructive_change, destructive_change);
+    }
+
+    event_state.observe(note_attrib);
+    const metadata_change = event_state.take();
+    const expected_metadata_change: @TypeOf(metadata_change) = .{
+        .scan_glob = false,
+        .rebind_children = false,
+        .rebind_directory = false,
+    };
+    try std.testing.expectEqualDeep(expected_metadata_change, metadata_change);
+    try std.testing.expectEqualDeep(expected_metadata_change, event_state.take());
+}
+
+test "Build.Watch kqueue marks each directory glob once per event batch" {
+    if (!@hasDecl(Watch, "kqueueShouldMarkGlob")) {
+        return error.WatchKqueueGlobBatchDeduplicationUnavailable;
+    }
+    const shouldMarkGlob = @field(Watch, "kqueueShouldMarkGlob");
+    var last_marked_batch: u64 = 0;
+
+    try std.testing.expect(shouldMarkGlob(&last_marked_batch, 1));
+    try std.testing.expect(!shouldMarkGlob(&last_marked_batch, 1));
+    try std.testing.expect(shouldMarkGlob(&last_marked_batch, 2));
+}
+
+test "Build.Watch kqueue closes owned event descriptors without EV_DELETE" {
+    if (!@hasDecl(Watch, "kqueueReleaseEvent")) {
+        return error.WatchKqueueOwnedEventReleaseUnavailable;
+    }
+
+    const ReleaseProbe = struct {
+        closed_fd: ?i32 = null,
+        deleted_fd: ?i32 = null,
+        deleted_event_id: ?usize = null,
+
+        fn closeEventFd(probe: *@This(), fd: i32) void {
+            probe.closed_fd = fd;
+        }
+
+        fn deleteEventFilter(probe: *@This(), fd: i32, event_id: usize) void {
+            probe.deleted_fd = fd;
+            probe.deleted_event_id = event_id;
+        }
+    };
+
+    var owned_probe: ReleaseProbe = .{};
+    @field(Watch, "kqueueReleaseEvent")(&owned_probe, true, 17, 23);
+    try std.testing.expectEqual(@as(?i32, 17), owned_probe.closed_fd);
+    try std.testing.expectEqual(@as(?i32, null), owned_probe.deleted_fd);
+    try std.testing.expectEqual(@as(?usize, null), owned_probe.deleted_event_id);
+
+    var borrowed_probe: ReleaseProbe = .{};
+    @field(Watch, "kqueueReleaseEvent")(&borrowed_probe, false, 29, 31);
+    try std.testing.expectEqual(@as(?i32, null), borrowed_probe.closed_fd);
+    try std.testing.expectEqual(@as(?i32, 29), borrowed_probe.deleted_fd);
+    try std.testing.expectEqual(@as(?usize, 31), borrowed_probe.deleted_event_id);
+}
+
+fn linuxOpenFdCount(io: Io) !usize {
+    var fd_directory = try Io.Dir.openDirAbsolute(io, "/proc/self/fd", .{ .iterate = true });
+    defer fd_directory.close(io);
+    var iterator = fd_directory.iterateAssumeFirstIteration();
+    var count: usize = 0;
+    while (try iterator.next(io)) |_| count += 1;
+    return count;
+}
+
+test "Build.Watch Linux rolls back and retries every setup allocation failure" {
+    if (!std.meta.hasFn(Watch, "deinit")) {
+        return error.WatchTeardownUnavailable;
+    }
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(io, "watched.txt", .{});
+    file.close(io);
+
+    const tmp_path = try std.fs.path.join(gpa, &.{
+        ".zig-cache",
+        "tmp",
+        &tmp.sub_path,
+    });
+    defer gpa.free(tmp_path);
+    const watch_path: Cache.Path = .{
+        .root_dir = .{
+            .path = tmp_path,
+            .handle = tmp.dir,
+        },
+    };
+    var test_step = try WatchTestStep.init(gpa, watch_path, "watched.txt");
+    defer test_step.deinit(gpa);
+    const baseline_fd_count = linuxOpenFdCount(io) catch return error.SkipZigTest;
+
+    {
+        var preflight_watch = try Watch.init("");
+        defer @field(Watch, "deinit")(&preflight_watch, gpa);
+        preflight_watch.update(gpa, &.{&test_step.step}) catch return error.SkipZigTest;
+    }
+    try std.testing.expectEqual(baseline_fd_count, try linuxOpenFdCount(io));
+
+    const allocation_count = allocation_count: {
+        var counting_allocator_state = std.testing.FailingAllocator.init(gpa, .{});
+        const counting_allocator = counting_allocator_state.allocator();
+        var watch = try Watch.init("");
+        try watch.update(counting_allocator, &.{&test_step.step});
+        @field(Watch, "deinit")(&watch, counting_allocator);
+        try std.testing.expectEqual(
+            counting_allocator_state.allocated_bytes,
+            counting_allocator_state.freed_bytes,
+        );
+        try std.testing.expectEqual(baseline_fd_count, try linuxOpenFdCount(io));
+        break :allocation_count counting_allocator_state.alloc_index;
+    };
+    try std.testing.expect(allocation_count > 0);
+
+    for (0..allocation_count) |fail_index| {
+        var failing_allocator_state = std.testing.FailingAllocator.init(gpa, .{
+            .fail_index = fail_index,
+        });
+        const failing_allocator = failing_allocator_state.allocator();
+        var watch = try Watch.init("");
+        var watch_live = true;
+        defer if (watch_live) @field(Watch, "deinit")(&watch, failing_allocator);
+
+        try std.testing.expectError(
+            error.OutOfMemory,
+            watch.update(failing_allocator, &.{&test_step.step}),
+        );
+        try std.testing.expect(failing_allocator_state.has_induced_failure);
+        try std.testing.expectEqual(baseline_fd_count, try linuxOpenFdCount(io));
+
+        failing_allocator_state.fail_index = std.math.maxInt(usize);
+        try watch.update(failing_allocator, &.{&test_step.step});
+        @field(Watch, "deinit")(&watch, failing_allocator);
+        watch_live = false;
+
+        try std.testing.expectEqual(
+            failing_allocator_state.allocated_bytes,
+            failing_allocator_state.freed_bytes,
+        );
+        try std.testing.expectEqual(baseline_fd_count, try linuxOpenFdCount(io));
+    }
 }
