@@ -986,6 +986,7 @@ test "Build.Watch kqueue watches vnode attribute changes" {
         "kqueue_vnode_fflags",
         "kqueue_child_file_fflags",
         "kqueueNeedsChildWatch",
+        "kqueueGlobNeedsChildScan",
     }) |declaration_name| {
         if (!@hasDecl(Watch, declaration_name)) {
             return error.WatchKqueueAttributeFilterUnavailable;
@@ -996,6 +997,8 @@ test "Build.Watch kqueue watches vnode attribute changes" {
     try std.testing.expect(@field(Watch, "kqueue_child_file_fflags") & note_attrib != 0);
     try std.testing.expect(!@field(Watch, "kqueueNeedsChildWatch")("."));
     try std.testing.expect(@field(Watch, "kqueueNeedsChildWatch")("named.zig"));
+    try std.testing.expect(@field(Watch, "kqueueGlobNeedsChildScan")("."));
+    try std.testing.expect(!@field(Watch, "kqueueGlobNeedsChildScan")("named.zig"));
 }
 
 test "Build.Watch macOS requests unfiltered file events" {
@@ -1081,6 +1084,17 @@ test "Build.Watch stops a fanotify batch after one fail-closed event" {
         .named => return error.WatchFanotifyFallbackMisclassified,
     }
     try std.testing.expect(iterator.next() == null);
+}
+
+test "Build.Watch setup publication is transactional" {
+    inline for (.{
+        "linuxGetOrCreateFanotifyFd",
+        "windowsGetOrCreateDirectory",
+    }) |declaration_name| {
+        if (!@hasDecl(Watch, declaration_name)) {
+            return error.WatchSetupPublicationTransactionUnavailable;
+        }
+    }
 }
 
 test "Build.Watch replays a permission change after update and before wait" {
