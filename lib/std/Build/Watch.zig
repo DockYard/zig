@@ -985,6 +985,7 @@ test "Build.Watch kqueue watches vnode attribute changes" {
     inline for (.{
         "kqueue_vnode_fflags",
         "kqueue_child_file_fflags",
+        "kqueue_note_extend",
         "kqueueNeedsChildWatch",
         "kqueueGlobNeedsChildScan",
     }) |declaration_name| {
@@ -992,7 +993,11 @@ test "Build.Watch kqueue watches vnode attribute changes" {
             return error.WatchKqueueAttributeFilterUnavailable;
         }
     }
+    const note_extend = 0x0000_0004;
     const note_attrib = 0x0000_0008;
+    try std.testing.expectEqual(note_extend, @field(Watch, "kqueue_note_extend"));
+    try std.testing.expect(@field(Watch, "kqueue_vnode_fflags") & note_extend != 0);
+    try std.testing.expect(@field(Watch, "kqueue_child_file_fflags") & note_extend != 0);
     try std.testing.expect(@field(Watch, "kqueue_vnode_fflags") & note_attrib != 0);
     try std.testing.expect(@field(Watch, "kqueue_child_file_fflags") & note_attrib != 0);
     try std.testing.expect(!@field(Watch, "kqueueNeedsChildWatch")("."));
@@ -1183,6 +1188,7 @@ test "Build.Watch kqueue accumulates identity repair for coalesced events" {
         "KqueueDirectoryEventState",
         "kqueue_note_delete",
         "kqueue_note_write",
+        "kqueue_note_extend",
         "kqueue_note_attrib",
         "kqueue_note_rename",
         "kqueue_note_revoke",
@@ -1196,14 +1202,20 @@ test "Build.Watch kqueue accumulates identity repair for coalesced events" {
     if (!std.meta.hasFn(EventState, "observe") or !std.meta.hasFn(EventState, "take")) {
         return error.WatchKqueueDirectoryRebindPlanUnavailable;
     }
+    if (!std.meta.hasFn(EventState, "hasPendingRepair")) {
+        return error.WatchKqueuePendingRepairGateUnavailable;
+    }
     const note_delete = @field(Watch, "kqueue_note_delete");
     const note_write = @field(Watch, "kqueue_note_write");
+    const note_extend = @field(Watch, "kqueue_note_extend");
     const note_attrib = @field(Watch, "kqueue_note_attrib");
     const note_rename = @field(Watch, "kqueue_note_rename");
     const note_revoke = @field(Watch, "kqueue_note_revoke");
 
     var event_state: EventState = .{};
+    try std.testing.expect(!event_state.hasPendingRepair());
     event_state.observe(note_write);
+    try std.testing.expect(event_state.hasPendingRepair());
     const entry_change = event_state.take();
     const expected_entry_change: @TypeOf(entry_change) = .{
         .scan_glob = true,
@@ -1211,6 +1223,10 @@ test "Build.Watch kqueue accumulates identity repair for coalesced events" {
         .rebind_directory = false,
     };
     try std.testing.expectEqualDeep(expected_entry_change, entry_change);
+    try std.testing.expect(!event_state.hasPendingRepair());
+
+    event_state.observe(note_extend);
+    try std.testing.expectEqualDeep(expected_entry_change, event_state.take());
 
     event_state.observe(note_write | note_rename);
     const coalesced_change = event_state.take();
@@ -1233,6 +1249,7 @@ test "Build.Watch kqueue accumulates identity repair for coalesced events" {
     }
 
     event_state.observe(note_attrib);
+    try std.testing.expect(!event_state.hasPendingRepair());
     const metadata_change = event_state.take();
     const expected_metadata_change: @TypeOf(metadata_change) = .{
         .scan_glob = false,
@@ -1241,6 +1258,46 @@ test "Build.Watch kqueue accumulates identity repair for coalesced events" {
     };
     try std.testing.expectEqualDeep(expected_metadata_change, metadata_change);
     try std.testing.expectEqualDeep(expected_metadata_change, event_state.take());
+}
+
+test "Build.Watch kqueue skips absent children without pending namespace work" {
+    if (builtin.os.tag != .dragonfly and
+        builtin.os.tag != .freebsd and
+        builtin.os.tag != .netbsd and
+        builtin.os.tag != .openbsd and
+        builtin.os.tag != .ios and
+        builtin.os.tag != .tvos and
+        builtin.os.tag != .visionos and
+        builtin.os.tag != .watchos)
+    {
+        return error.SkipZigTest;
+    }
+    if (comptime !std.meta.hasFn(Watch, "repair") or !std.meta.hasFn(Watch, "deinit")) {
+        return error.WatchKqueuePendingRepairUnavailable;
+    }
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const original_permissions = (try tmp.dir.stat(io)).permissions;
+    defer tmp.dir.setPermissions(io, original_permissions) catch {};
+
+    const watch_path: Cache.Path = .{
+        .root_dir = .{
+            .path = "",
+            .handle = tmp.dir,
+        },
+    };
+    var test_step = try WatchTestStep.init(gpa, watch_path, "missing.zig");
+    defer test_step.deinit(gpa);
+
+    var watch = try Watch.init("");
+    defer watch.deinit(gpa);
+    try watch.update(gpa, io, &.{&test_step.step});
+
+    try tmp.dir.setPermissions(io, .fromMode(0));
+    try watch.repair(gpa, io, &.{&test_step.step});
 }
 
 test "Build.Watch kqueue marks each directory glob once per event batch" {
