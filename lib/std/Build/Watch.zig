@@ -982,11 +982,20 @@ test "Build.Watch Windows watches attribute changes" {
 }
 
 test "Build.Watch kqueue watches vnode attribute changes" {
-    if (!@hasDecl(Watch, "kqueue_vnode_fflags")) {
-        return error.WatchKqueueAttributeFilterUnavailable;
+    inline for (.{
+        "kqueue_vnode_fflags",
+        "kqueue_child_file_fflags",
+        "kqueueNeedsChildWatch",
+    }) |declaration_name| {
+        if (!@hasDecl(Watch, declaration_name)) {
+            return error.WatchKqueueAttributeFilterUnavailable;
+        }
     }
     const note_attrib = 0x0000_0008;
     try std.testing.expect(@field(Watch, "kqueue_vnode_fflags") & note_attrib != 0);
+    try std.testing.expect(@field(Watch, "kqueue_child_file_fflags") & note_attrib != 0);
+    try std.testing.expect(!@field(Watch, "kqueueNeedsChildWatch")("."));
+    try std.testing.expect(@field(Watch, "kqueueNeedsChildWatch")("named.zig"));
 }
 
 test "Build.Watch macOS requests unfiltered file events" {
@@ -1032,7 +1041,8 @@ test "Build.Watch finds DFID_NAME after unordered fanotify records" {
         .f_handle = .{},
     };
     const handle_data: [*]u8 = &file_handle.f_handle;
-    @memcpy(handle_data[0..handle_bytes], &.{ 0xa5, 0x5a });
+    const expected_handle_data: [handle_bytes]u8 = .{ 0xa5, 0x5a };
+    @memcpy(handle_data[0..handle_bytes], &expected_handle_data);
     const file_name_offset = handle_offset + @sizeOf(std.os.linux.file_handle) + handle_bytes;
     @memcpy(records[file_name_offset..][0..file_name_z.len], file_name_z);
 
@@ -1040,4 +1050,99 @@ test "Build.Watch finds DFID_NAME after unordered fanotify records" {
         return error.WatchFanotifyDfidNameRecordNotFound;
     try std.testing.expectEqualStrings("watched.zig", record.file_name);
     try std.testing.expectEqual(@as(u32, handle_bytes), record.file_handle.handle_bytes);
+}
+
+test "Build.Watch stops a fanotify batch after one fail-closed event" {
+    if (!@hasDecl(Watch, "FanotifyBatchIterator")) {
+        return error.WatchFanotifyBatchTerminationUnavailable;
+    }
+
+    const Metadata = std.os.linux.fanotify.event_metadata;
+    const event_len = @sizeOf(Metadata);
+    var events: [event_len * 2]u8 = @splat(0);
+    inline for (.{ 0, event_len }) |offset| {
+        const metadata: *align(1) Metadata = @ptrCast(&events[offset]);
+        metadata.* = .{
+            .event_len = event_len,
+            .vers = Metadata.VERSION,
+            .reserved = 0,
+            .metadata_len = event_len,
+            .mask = .{},
+            .fd = -1,
+            .pid = 0,
+        };
+    }
+
+    const Iterator = @field(Watch, "FanotifyBatchIterator");
+    var iterator = Iterator.init(&events);
+    const first = iterator.next() orelse return error.WatchFanotifyFallbackMissing;
+    switch (first) {
+        .fallback => {},
+        .named => return error.WatchFanotifyFallbackMisclassified,
+    }
+    try std.testing.expect(iterator.next() == null);
+}
+
+test "Build.Watch replays a permission change after update and before wait" {
+    if (!@hasDecl(Watch, "deinit")) {
+        return error.WatchTeardownUnavailable;
+    }
+    if (!have_impl) return error.SkipZigTest;
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const file_name = "watched-permissions.txt";
+    var file = try tmp.dir.createFile(io, file_name, .{ .read = true });
+    const original_permissions = (try file.stat(io)).permissions;
+    defer {
+        file.setPermissions(io, original_permissions) catch {};
+        file.close(io);
+    }
+
+    const cwd_path = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(cwd_path);
+    const tmp_path = try std.fs.path.join(gpa, &.{
+        ".zig-cache",
+        "tmp",
+        &tmp.sub_path,
+    });
+    defer gpa.free(tmp_path);
+    const watch_path: Cache.Path = .{
+        .root_dir = .{
+            .path = tmp_path,
+            .handle = tmp.dir,
+        },
+    };
+
+    var files: Step.Inputs.Files = .empty;
+    try files.append(gpa, file_name);
+    var step: Step = undefined;
+    step.dependants = .empty;
+    step.inputs = .init;
+    try step.inputs.table.put(gpa, watch_path, files);
+    defer {
+        step.inputs.clear(gpa);
+        step.inputs.table.deinit(gpa);
+    }
+    step.state = .success;
+    step.pending_deps = 0;
+    step.result_error_msgs = .empty;
+    step.result_error_bundle = .empty;
+    step.result_stderr = "";
+    step.result_cached = false;
+    step.result_duration_ns = null;
+    step.result_peak_rss = 0;
+    step.result_failed_command = null;
+    step.test_results = .{};
+
+    var watch = try Watch.init(cwd_path);
+    defer @field(Watch, "deinit")(&watch, gpa);
+    try watch.update(gpa, &.{&step});
+    try file.setPermissions(io, original_permissions.setReadOnly(true));
+
+    try std.testing.expectEqual(WaitResult.dirty, try watch.wait(gpa, io, .{ .ms = 5_000 }));
+    try std.testing.expectEqual(Step.State.precheck_done, step.state);
 }
