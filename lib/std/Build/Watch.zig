@@ -971,7 +971,10 @@ test "Build.Watch Linux watches metadata changes" {
     if (!@hasDecl(Watch, "linux_fan_mask")) {
         return error.WatchLinuxAttributeMaskUnavailable;
     }
-    try std.testing.expect(@field(Watch, "linux_fan_mask").ATTRIB);
+    const mask = @field(Watch, "linux_fan_mask");
+    try std.testing.expect(mask.ATTRIB);
+    try std.testing.expect(mask.DELETE_SELF);
+    try std.testing.expect(mask.MOVE_SELF);
 }
 
 test "Build.Watch Windows watches attribute changes" {
@@ -1065,27 +1068,56 @@ test "Build.Watch stops a fanotify batch after one fail-closed event" {
         return error.WatchFanotifyBatchTerminationUnavailable;
     }
 
-    const Metadata = std.os.linux.fanotify.event_metadata;
-    const event_len = @sizeOf(Metadata);
-    var events: [event_len * 2]u8 = @splat(0);
-    inline for (.{ 0, event_len }) |offset| {
-        const metadata: *align(1) Metadata = @ptrCast(&events[offset]);
-        metadata.* = .{
-            .event_len = event_len,
-            .vers = Metadata.VERSION,
-            .reserved = 0,
-            .metadata_len = event_len,
-            .mask = .{},
-            .fd = -1,
-            .pid = 0,
-        };
-    }
+    const fanotify = std.os.linux.fanotify;
+    const Metadata = fanotify.event_metadata;
+    const Fid = fanotify.event_info_fid;
+    const handle_bytes = 2;
+    const fid_record_len = @offsetOf(Fid, "handle") +
+        @sizeOf(std.os.linux.file_handle) + handle_bytes;
+    const first_event_len = @sizeOf(Metadata) + fid_record_len;
+    const second_event_len = @sizeOf(Metadata);
+    var events: [first_event_len + second_event_len]u8 = @splat(0);
+
+    const first_metadata: *align(1) Metadata = @ptrCast(&events[0]);
+    first_metadata.* = .{
+        .event_len = first_event_len,
+        .vers = Metadata.VERSION,
+        .reserved = 0,
+        .metadata_len = @sizeOf(Metadata),
+        .mask = .{ .MOVE_SELF = true },
+        .fd = -1,
+        .pid = 0,
+    };
+    const fid: *align(1) Fid = @ptrCast(&events[@sizeOf(Metadata)]);
+    fid.hdr = .{
+        .info_type = .FID,
+        .pad = 0,
+        .len = fid_record_len,
+    };
+    fid.fsid = @splat(0);
+    const file_handle: *align(1) std.os.linux.file_handle = @ptrCast(&fid.handle);
+    file_handle.* = .{
+        .handle_bytes = handle_bytes,
+        .handle_type = 1,
+        .f_handle = .{},
+    };
+
+    const second_metadata: *align(1) Metadata = @ptrCast(&events[first_event_len]);
+    second_metadata.* = .{
+        .event_len = second_event_len,
+        .vers = Metadata.VERSION,
+        .reserved = 0,
+        .metadata_len = @sizeOf(Metadata),
+        .mask = .{ .Q_OVERFLOW = true },
+        .fd = -1,
+        .pid = 0,
+    };
 
     const Iterator = @field(Watch, "FanotifyBatchIterator");
     var iterator = Iterator.init(&events);
     const first = iterator.next() orelse return error.WatchFanotifyFallbackMissing;
     switch (first) {
-        .fallback => {},
+        .fallback => |reason| try std.testing.expectEqual(Iterator.Fallback.missing_name, reason),
         .named => return error.WatchFanotifyFallbackMisclassified,
     }
     try std.testing.expect(iterator.next() == null);
@@ -2713,23 +2745,28 @@ test "Build.Watch Linux self events invalidate every directory reaction" {
         }
 
         const Mask = @FieldType(std.os.linux.fanotify.event_metadata, "mask");
-        var self_mask: Mask = .{};
-        self_mask.DELETE_SELF = true;
         var identity_repair_needed = false;
-        try std.testing.expect(@field(Watch, "linuxApplyNamedEvent")(
-            gpa,
-            &reaction_set,
-            &identity_repair_needed,
-            self_mask,
-            ".",
-            false,
-        ));
-        try std.testing.expect(identity_repair_needed);
-        try std.testing.expectEqual(Step.State.precheck_done, glob_step.step.state);
-        try std.testing.expectEqual(Step.State.precheck_done, named_step.step.state);
-        try std.testing.expectEqual(Step.State.precheck_done, unrelated_step.step.state);
+        inline for (.{ "DELETE_SELF", "MOVE_SELF" }) |mask_field| {
+            var self_mask: Mask = .{};
+            @field(self_mask, mask_field) = true;
+            identity_repair_needed = false;
+            try std.testing.expect(@field(Watch, "linuxApplyNamedEvent")(
+                gpa,
+                &reaction_set,
+                &identity_repair_needed,
+                self_mask,
+                ".",
+                false,
+            ));
+            try std.testing.expect(identity_repair_needed);
+            try std.testing.expectEqual(Step.State.precheck_done, glob_step.step.state);
+            try std.testing.expectEqual(Step.State.precheck_done, named_step.step.state);
+            try std.testing.expectEqual(Step.State.precheck_done, unrelated_step.step.state);
+            glob_step.step.state = .success;
+            named_step.step.state = .success;
+            unrelated_step.step.state = .success;
+        }
 
-        glob_step.step.state = .success;
         named_step.step.state = .success;
         unrelated_step.step.state = .success;
         var metadata_mask: Mask = .{};
@@ -2750,6 +2787,280 @@ test "Build.Watch Linux self events invalidate every directory reaction" {
     } else {
         return error.WatchLinuxSelfEventInvalidationUnavailable;
     }
+}
+
+test "Build.Watch Linux identity repair gate is pending-only" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (comptime @hasDecl(Watch, "LinuxIdentityRepairState") and
+        @hasDecl(Os, "DirectoryState") and
+        @hasField(Os, "identity_repair_state"))
+    {
+        const RepairState = @field(Watch, "LinuxIdentityRepairState");
+        try std.testing.expect(@FieldType(Os, "identity_repair_state") == RepairState);
+        try std.testing.expect(!@hasField(Os.DirectoryState, "identity_repair_needed"));
+        var state: RepairState = .{};
+        try std.testing.expect(!state.hasPending());
+        try std.testing.expect(!state.take());
+        state.schedule();
+        state.schedule();
+        try std.testing.expect(state.hasPending());
+        try std.testing.expect(state.take());
+        try std.testing.expect(!state.hasPending());
+        try std.testing.expect(!state.take());
+    } else {
+        return error.WatchLinuxPendingRepairGateUnavailable;
+    }
+}
+
+test "Build.Watch Linux derives handles and marks from one owned directory fd" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (comptime !@hasDecl(Watch, "linuxCreateFanotifyFd") or
+        !@hasDecl(Os, "openDirectoryMarkWithHook") or
+        !@hasDecl(Os, "removeDirectoryMark") or
+        !@hasDecl(Watch, "FanotifyBatchIterator"))
+    {
+        return error.WatchLinuxFdOwnedMarkUnavailable;
+    }
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "watched", .default_dir);
+    var watched_dir = try tmp.dir.openDir(io, "watched", .{});
+    defer watched_dir.close(io);
+
+    const baseline_fd_count = linuxOpenFdCount(io) catch return error.SkipZigTest;
+    const createFanotifyFd = @field(Watch, "linuxCreateFanotifyFd");
+    const fan_fd = createFanotifyFd() catch |err| switch (err) {
+        error.PermissionDenied, error.UnsupportedFlags => return error.SkipZigTest,
+        else => return err,
+    };
+    var fan_fd_live = true;
+    defer if (fan_fd_live) Io.Threaded.closeFd(fan_fd);
+    const watch_path: Cache.Path = .{
+        .root_dir = .{
+            .path = "",
+            .handle = tmp.dir,
+        },
+        .sub_path = "watched",
+    };
+    const SwapContext = struct {
+        dir: Io.Dir,
+        io: Io,
+        called: bool = false,
+
+        fn afterOpen(context: *@This()) !void {
+            try context.dir.rename("watched", context.dir, "renamed", context.io);
+            try context.dir.createDir(context.io, "watched", .default_dir);
+            context.called = true;
+        }
+    };
+    var swap_context: SwapContext = .{ .dir = tmp.dir, .io = io };
+    var mark = Os.openDirectoryMarkWithHook(
+        gpa,
+        watch_path,
+        fan_fd,
+        &swap_context,
+    ) catch |err| switch (err) {
+        error.OperationUnsupported,
+        error.NotAssociatedWithFileSystem,
+        error.PermissionDenied,
+        => return error.SkipZigTest,
+        else => return err,
+    };
+    var mark_live = true;
+    defer if (mark_live) mark.deinit(gpa);
+    try std.testing.expect(swap_context.called);
+
+    var poll_fds = [_]std.posix.pollfd{.{
+        .fd = fan_fd,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    var event_buffer: [4_352]u8 = undefined;
+    var first_file = try watched_dir.createFile(io, "first.zig", .{});
+    first_file.close(io);
+    const Iterator = @field(Watch, "FanotifyBatchIterator");
+    var found_child_event = false;
+    for (0..10) |_| {
+        poll_fds[0].revents = 0;
+        if (try std.posix.poll(&poll_fds, 500) == 0) continue;
+        const event_len = try std.posix.read(fan_fd, &event_buffer);
+        var iterator = Iterator.init(event_buffer[0..event_len]);
+        while (iterator.next()) |event| switch (event) {
+            .named => |named| {
+                if (!std.mem.eql(u8, named.record.file_name, "first.zig")) continue;
+                try std.testing.expect(named.mask.CREATE);
+                const event_handle: Os.DirectoryHandle = .{
+                    .mount_id = mark.directory_handle.mount_id,
+                    .file_handle = .{ .handle = named.record.file_handle },
+                };
+                try std.testing.expect(Os.DirectoryHandle.Adapter.eql(
+                    .{},
+                    mark.directory_handle,
+                    event_handle,
+                    0,
+                ));
+                found_child_event = true;
+            },
+            .fallback => {},
+        };
+        if (found_child_event) break;
+    }
+    try std.testing.expect(found_child_event);
+
+    try Os.removeDirectoryMark(fan_fd, &mark);
+    mark.deinit(gpa);
+    mark_live = false;
+    while (std.posix.read(fan_fd, &event_buffer)) |_| {} else |err| switch (err) {
+        error.WouldBlock => {},
+        else => return err,
+    }
+    var second_file = try watched_dir.createFile(io, "second.zig", .{});
+    second_file.close(io);
+    poll_fds[0].revents = 0;
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&poll_fds, 50));
+
+    Io.Threaded.closeFd(fan_fd);
+    fan_fd_live = false;
+    try std.testing.expectEqual(baseline_fd_count, try linuxOpenFdCount(io));
+}
+
+test "Build.Watch Linux directory replacement rearms the replacement identity" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (comptime !std.meta.hasFn(Watch, "repair") or !std.meta.hasFn(Watch, "deinit")) {
+        return error.WatchLinuxReplacementRearmUnavailable;
+    }
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "watched", .default_dir);
+    {
+        var watched_dir = try tmp.dir.openDir(io, "watched", .{});
+        defer watched_dir.close(io);
+        var original_file = try watched_dir.createFile(io, "input.zig", .{});
+        original_file.close(io);
+    }
+    const baseline_fd_count = linuxOpenFdCount(io) catch return error.SkipZigTest;
+
+    {
+        const watch_path: Cache.Path = .{
+            .root_dir = .{
+                .path = "",
+                .handle = tmp.dir,
+            },
+            .sub_path = "watched",
+        };
+        var test_step = try WatchTestStep.init(gpa, watch_path, "input.zig");
+        defer test_step.deinit(gpa);
+        var watch = try Watch.init("");
+        defer watch.deinit(gpa);
+        watch.update(gpa, io, &.{&test_step.step}) catch |err| switch (err) {
+            error.PermissionDenied, error.OperationUnsupported => return error.SkipZigTest,
+            else => return err,
+        };
+
+        try tmp.dir.rename("watched", tmp.dir, "old-watched", io);
+        try tmp.dir.createDir(io, "watched", .default_dir);
+        var replacement_dir = try tmp.dir.openDir(io, "watched", .{});
+        defer replacement_dir.close(io);
+        var replacement_file = try replacement_dir.createFile(io, "input.zig", .{ .read = true });
+        defer replacement_file.close(io);
+        const replacement_permissions = (try replacement_file.stat(io)).permissions;
+        defer replacement_file.setPermissions(io, replacement_permissions) catch {};
+        var old_dir = try tmp.dir.openDir(io, "old-watched", .{});
+        defer old_dir.close(io);
+        var old_file = try old_dir.openFile(io, "input.zig", .{ .mode = .read_write });
+        defer old_file.close(io);
+        const old_permissions = (try old_file.stat(io)).permissions;
+        defer old_file.setPermissions(io, old_permissions) catch {};
+
+        try std.testing.expectEqual(WaitResult.dirty, try watch.wait(gpa, io, .{ .ms = 5_000 }));
+        try watch.repair(gpa, io, &.{&test_step.step});
+        test_step.step.state = .success;
+        try std.testing.expectEqual(WaitResult.timeout, try watch.wait(gpa, io, .{ .ms = 100 }));
+
+        try old_file.setPermissions(io, old_permissions.setReadOnly(true));
+        try std.testing.expectEqual(WaitResult.timeout, try watch.wait(gpa, io, .{ .ms = 100 }));
+        try std.testing.expectEqual(Step.State.success, test_step.step.state);
+
+        try replacement_file.setPermissions(io, replacement_permissions.setReadOnly(true));
+        try std.testing.expectEqual(WaitResult.dirty, try watch.wait(gpa, io, .{ .ms = 5_000 }));
+        try std.testing.expectEqual(Step.State.precheck_done, test_step.step.state);
+    }
+    try std.testing.expectEqual(baseline_fd_count, try linuxOpenFdCount(io));
+}
+
+test "Build.Watch Linux removes renamed marks before discarding bookkeeping" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (comptime !std.meta.hasFn(Watch, "deinit")) {
+        return error.WatchLinuxRenamedMarkRemovalUnavailable;
+    }
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    inline for (.{ "first", "second" }) |directory_name| {
+        try tmp.dir.createDir(io, directory_name, .default_dir);
+        var directory = try tmp.dir.openDir(io, directory_name, .{});
+        errdefer directory.close(io);
+        var file = try directory.createFile(io, "input.zig", .{});
+        file.close(io);
+        directory.close(io);
+    }
+
+    const baseline_fd_count = linuxOpenFdCount(io) catch return error.SkipZigTest;
+    {
+        const first_path: Cache.Path = .{
+            .root_dir = .{ .path = "", .handle = tmp.dir },
+            .sub_path = "first",
+        };
+        const second_path: Cache.Path = .{
+            .root_dir = .{ .path = "", .handle = tmp.dir },
+            .sub_path = "second",
+        };
+        var first_step = try WatchTestStep.init(gpa, first_path, "input.zig");
+        defer first_step.deinit(gpa);
+        var second_step = try WatchTestStep.init(gpa, second_path, "input.zig");
+        defer second_step.deinit(gpa);
+
+        var watch = try Watch.init("");
+        defer watch.deinit(gpa);
+        watch.update(gpa, io, &.{ &first_step.step, &second_step.step }) catch |err| switch (err) {
+            error.PermissionDenied, error.OperationUnsupported => return error.SkipZigTest,
+            else => return err,
+        };
+
+        try tmp.dir.rename("first", tmp.dir, "moved-first", io);
+        try std.testing.expectEqual(WaitResult.dirty, try watch.wait(gpa, io, .{ .ms = 5_000 }));
+        first_step.step.state = .success;
+        second_step.step.state = .success;
+        try watch.update(gpa, io, &.{&second_step.step});
+
+        var moved_dir = try tmp.dir.openDir(io, "moved-first", .{});
+        defer moved_dir.close(io);
+        var moved_file = try moved_dir.openFile(io, "input.zig", .{ .mode = .read_write });
+        defer moved_file.close(io);
+        const original_permissions = (try moved_file.stat(io)).permissions;
+        defer moved_file.setPermissions(io, original_permissions) catch {};
+        try moved_file.setPermissions(io, original_permissions.setReadOnly(true));
+        try std.testing.expectEqual(WaitResult.timeout, try watch.wait(gpa, io, .{ .ms = 100 }));
+
+        var second_dir = try tmp.dir.openDir(io, "second", .{});
+        defer second_dir.close(io);
+        var second_file_live = try second_dir.openFile(io, "input.zig", .{ .mode = .read_write });
+        defer second_file_live.close(io);
+        const second_permissions = (try second_file_live.stat(io)).permissions;
+        defer second_file_live.setPermissions(io, second_permissions) catch {};
+        try second_file_live.setPermissions(io, second_permissions.setReadOnly(true));
+        try std.testing.expectEqual(WaitResult.dirty, try watch.wait(gpa, io, .{ .ms = 5_000 }));
+        try std.testing.expectEqual(Step.State.precheck_done, second_step.step.state);
+    }
+    try std.testing.expectEqual(baseline_fd_count, try linuxOpenFdCount(io));
 }
 
 test "Build.Watch Linux replacement repair invalidates the complete watcher" {
@@ -2793,10 +3104,11 @@ test "Build.Watch Linux replacement repair invalidates the complete watcher" {
         error.PermissionDenied => return error.SkipZigTest,
         else => return err,
     };
-    try std.testing.expect(watch.os.handle_table.count() > 0);
-    watch.os.handle_table.values()[0].identity_repair_needed = true;
+    watch.os.identity_repair_state.schedule();
+    try std.testing.expect(watch.os.identity_repair_state.hasPending());
 
     try @field(Watch, "repair")(&watch, gpa, io, &steps);
+    try std.testing.expect(!watch.os.identity_repair_state.hasPending());
     try std.testing.expectEqual(Step.State.precheck_done, first_step.step.state);
     try std.testing.expectEqual(Step.State.precheck_done, second_step.step.state);
 }
