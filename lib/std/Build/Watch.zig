@@ -966,3 +966,78 @@ pub const WaitResult = enum {
 pub fn wait(w: *Watch, gpa: Allocator, io: Io, timeout: Timeout) !WaitResult {
     return Os.wait(w, gpa, io, timeout);
 }
+
+test "Build.Watch Linux watches metadata changes" {
+    if (!@hasDecl(Watch, "linux_fan_mask")) {
+        return error.WatchLinuxAttributeMaskUnavailable;
+    }
+    try std.testing.expect(@field(Watch, "linux_fan_mask").ATTRIB);
+}
+
+test "Build.Watch Windows watches attribute changes" {
+    if (!@hasDecl(Watch, "windows_notify_filter")) {
+        return error.WatchWindowsAttributeFilterUnavailable;
+    }
+    try std.testing.expect(@field(Watch, "windows_notify_filter").ATTRIBUTES);
+}
+
+test "Build.Watch kqueue watches vnode attribute changes" {
+    if (!@hasDecl(Watch, "kqueue_vnode_fflags")) {
+        return error.WatchKqueueAttributeFilterUnavailable;
+    }
+    const note_attrib = 0x0000_0008;
+    try std.testing.expect(@field(Watch, "kqueue_vnode_fflags") & note_attrib != 0);
+}
+
+test "Build.Watch macOS requests unfiltered file events" {
+    if (!@hasDecl(FsEvents, "stream_create_flags")) {
+        return error.WatchFsEventsFileEventFilterUnavailable;
+    }
+    try std.testing.expect(@field(FsEvents, "stream_create_flags").file_events);
+}
+
+test "Build.Watch finds DFID_NAME after unordered fanotify records" {
+    if (!@hasDecl(Watch, "findDfidNameRecord")) {
+        return error.WatchFanotifyRecordWalkUnavailable;
+    }
+
+    const fanotify = std.os.linux.fanotify;
+    const Header = fanotify.event_info_header;
+    const Fid = fanotify.event_info_fid;
+    const first_record_len = @sizeOf(Header);
+    const handle_bytes = 2;
+    const file_name_z = "watched.zig\x00";
+    const second_record_len = @offsetOf(Fid, "handle") +
+        @sizeOf(std.os.linux.file_handle) + handle_bytes + file_name_z.len;
+    var records: [first_record_len + second_record_len]u8 = @splat(0);
+
+    const first_header: *align(1) Header = @ptrCast(&records);
+    first_header.* = .{
+        .info_type = .FID,
+        .pad = 0,
+        .len = first_record_len,
+    };
+
+    const second_header: *align(1) Header = @ptrCast(&records[first_record_len]);
+    second_header.* = .{
+        .info_type = .DFID_NAME,
+        .pad = 0,
+        .len = second_record_len,
+    };
+    const handle_offset = first_record_len + @offsetOf(Fid, "handle");
+    const file_handle: *align(1) std.os.linux.file_handle = @ptrCast(&records[handle_offset]);
+    file_handle.* = .{
+        .handle_bytes = handle_bytes,
+        .handle_type = 1,
+        .f_handle = .{},
+    };
+    const handle_data: [*]u8 = &file_handle.f_handle;
+    @memcpy(handle_data[0..handle_bytes], &.{ 0xa5, 0x5a });
+    const file_name_offset = handle_offset + @sizeOf(std.os.linux.file_handle) + handle_bytes;
+    @memcpy(records[file_name_offset..][0..file_name_z.len], file_name_z);
+
+    const record = @field(Watch, "findDfidNameRecord")(&records) orelse
+        return error.WatchFanotifyDfidNameRecordNotFound;
+    try std.testing.expectEqualStrings("watched.zig", record.file_name);
+    try std.testing.expectEqual(@as(u32, handle_bytes), record.file_handle.handle_bytes);
+}
