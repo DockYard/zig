@@ -1138,6 +1138,1253 @@ const WatchTestStep = struct {
     }
 };
 
+const WatchGraphTestBackend = struct {
+    const Root = u3;
+    const Reaction = u16;
+    const ComparisonCounters = struct {
+        basename_hashes: usize = 0,
+        basename_eqls: usize = 0,
+        basename_probes: usize = 0,
+        identity_hashes: usize = 0,
+        identity_eqls: usize = 0,
+        identity_probes: usize = 0,
+    };
+    const Identity = struct {
+        value: u32,
+        observation: usize,
+        counters: *ComparisonCounters,
+    };
+    const IdentityContext = struct {
+        pub fn hash(_: IdentityContext, identity: Identity) u32 {
+            identity.counters.identity_hashes += 1;
+            return @truncate(Hash.hash(0, std.mem.asBytes(&identity.value)));
+        }
+
+        pub fn eql(_: IdentityContext, a: Identity, b: Identity, _: usize) bool {
+            a.counters.identity_eqls += 1;
+            return a.value == b.value;
+        }
+    };
+    const BasenameContext = struct {
+        counters: *ComparisonCounters,
+
+        pub fn hash(context: BasenameContext, basename: []const u8) u32 {
+            context.counters.basename_hashes += 1;
+            return @truncate(Hash.hash(0, basename));
+        }
+
+        pub fn eql(
+            context: BasenameContext,
+            a: []const u8,
+            b: []const u8,
+            _: usize,
+        ) bool {
+            context.counters.basename_eqls += 1;
+            return std.mem.eql(u8, a, b);
+        }
+    };
+    const Candidate = struct {
+        identity: Identity,
+        token: usize,
+    };
+    const Resource = struct {
+        identity: Identity,
+        token: usize,
+    };
+    const Lifecycle = enum {
+        unused,
+        candidate,
+        published,
+        discarded,
+        closed,
+    };
+
+    const Edge = struct {
+        parent_identity: u32,
+        basename: []const u8,
+        child_identity: ?u32,
+    };
+
+    roots: [8]?u32 = @splat(null),
+    edges: std.ArrayList(Edge) = .empty,
+    open_count: usize = 0,
+    discarded_candidate_count: usize = 0,
+    discarded_candidate_identities: [512]u32 = undefined,
+    published_resource_count: usize = 0,
+    closed_resource_count: usize = 0,
+    closed_resource_identities: [512]u32 = undefined,
+    injected_open_error: ?error{ AccessDenied, InjectedOpenFailure } = null,
+    inject_publish_failure: bool = false,
+    fail_publish_attempt: ?usize = null,
+    publish_attempt_count: usize = 0,
+    next_token: usize = 0,
+    lifecycle: [512]Lifecycle = @splat(.unused),
+    token_identity: [512]u32 = undefined,
+    invalidated_reactions: [512]Reaction = undefined,
+    invalidated_reaction_count: usize = 0,
+    comparison_counters: ComparisonCounters = .{},
+
+    fn deinit(backend: *WatchGraphTestBackend, gpa: Allocator) void {
+        for (backend.lifecycle[0..backend.next_token]) |state| switch (state) {
+            .discarded, .closed => {},
+            .candidate, .published, .unused => @panic("Watch graph test backend leaked a resource"),
+        };
+        backend.edges.deinit(gpa);
+        backend.* = undefined;
+    }
+
+    fn semanticIdentity(backend: *WatchGraphTestBackend, identity: u32) Identity {
+        return .{
+            .value = identity,
+            .observation = 0,
+            .counters = &backend.comparison_counters,
+        };
+    }
+
+    fn basenameContext(backend: *WatchGraphTestBackend) BasenameContext {
+        return .{ .counters = &backend.comparison_counters };
+    }
+
+    fn clearComparisonCounters(backend: *WatchGraphTestBackend) void {
+        backend.comparison_counters = .{};
+    }
+
+    fn noteBasenameProbe(backend: *WatchGraphTestBackend) void {
+        backend.comparison_counters.basename_probes += 1;
+    }
+
+    fn noteIdentityProbe(backend: *WatchGraphTestBackend) void {
+        backend.comparison_counters.identity_probes += 1;
+    }
+
+    fn newCandidate(backend: *WatchGraphTestBackend, identity: u32) Candidate {
+        const token = backend.next_token;
+        backend.next_token += 1;
+        backend.lifecycle[token] = .candidate;
+        backend.token_identity[token] = identity;
+        return .{
+            .identity = .{
+                .value = identity,
+                .observation = token,
+                .counters = &backend.comparison_counters,
+            },
+            .token = token,
+        };
+    }
+
+    fn setRoot(backend: *WatchGraphTestBackend, root: Root, identity: ?u32) void {
+        backend.roots[root] = identity;
+    }
+
+    fn setChild(
+        backend: *WatchGraphTestBackend,
+        gpa: Allocator,
+        parent_identity: u32,
+        basename: []const u8,
+        child_identity: ?u32,
+    ) !void {
+        for (backend.edges.items) |*edge| {
+            if (edge.parent_identity == parent_identity and
+                std.mem.eql(u8, edge.basename, basename))
+            {
+                edge.child_identity = child_identity;
+                return;
+            }
+        }
+        try backend.edges.append(gpa, .{
+            .parent_identity = parent_identity,
+            .basename = basename,
+            .child_identity = child_identity,
+        });
+    }
+
+    fn openRoot(
+        backend: *WatchGraphTestBackend,
+        root: Root,
+    ) error{ AccessDenied, InjectedOpenFailure }!?Candidate {
+        backend.open_count += 1;
+        if (backend.injected_open_error) |err| {
+            backend.injected_open_error = null;
+            return err;
+        }
+        return if (backend.roots[root]) |identity| backend.newCandidate(identity) else null;
+    }
+
+    fn openChild(
+        backend: *WatchGraphTestBackend,
+        parent: *const Resource,
+        basename: []const u8,
+    ) error{ AccessDenied, InjectedOpenFailure }!?Candidate {
+        backend.open_count += 1;
+        if (backend.lifecycle[parent.token] != .published) return error.InjectedOpenFailure;
+        if (backend.injected_open_error) |err| {
+            backend.injected_open_error = null;
+            return err;
+        }
+        for (backend.edges.items) |edge| {
+            if (edge.parent_identity == parent.identity.value and
+                std.mem.eql(u8, edge.basename, basename))
+            {
+                return if (edge.child_identity) |identity| backend.newCandidate(identity) else null;
+            }
+        }
+        return error.InjectedOpenFailure;
+    }
+
+    fn candidateIdentity(_: *WatchGraphTestBackend, candidate: Candidate) Identity {
+        return candidate.identity;
+    }
+
+    fn publish(
+        backend: *WatchGraphTestBackend,
+        candidate: Candidate,
+    ) error{InjectedPublishFailure}!Resource {
+        assert(backend.lifecycle[candidate.token] == .candidate);
+        const publish_attempt = backend.publish_attempt_count;
+        backend.publish_attempt_count += 1;
+        if (backend.inject_publish_failure or
+            backend.fail_publish_attempt == publish_attempt)
+        {
+            backend.inject_publish_failure = false;
+            backend.fail_publish_attempt = null;
+            return error.InjectedPublishFailure;
+        }
+        backend.lifecycle[candidate.token] = .published;
+        backend.published_resource_count += 1;
+        return .{
+            .identity = candidate.identity,
+            .token = candidate.token,
+        };
+    }
+
+    fn discardCandidate(backend: *WatchGraphTestBackend, candidate: Candidate) void {
+        assert(backend.lifecycle[candidate.token] == .candidate);
+        backend.lifecycle[candidate.token] = .discarded;
+        backend.discarded_candidate_identities[backend.discarded_candidate_count] = candidate.identity.value;
+        backend.discarded_candidate_count += 1;
+    }
+
+    fn closeResource(backend: *WatchGraphTestBackend, resource: *Resource) void {
+        assert(backend.lifecycle[resource.token] == .published);
+        backend.lifecycle[resource.token] = .closed;
+        backend.closed_resource_identities[backend.closed_resource_count] = resource.identity.value;
+        backend.closed_resource_count += 1;
+    }
+
+    fn wasDiscarded(backend: *const WatchGraphTestBackend, identity: u32) bool {
+        return std.mem.indexOfScalar(
+            u32,
+            backend.discarded_candidate_identities[0..backend.discarded_candidate_count],
+            identity,
+        ) != null;
+    }
+
+    fn wasClosed(backend: *const WatchGraphTestBackend, identity: u32) bool {
+        return std.mem.indexOfScalar(
+            u32,
+            backend.closed_resource_identities[0..backend.closed_resource_count],
+            identity,
+        ) != null;
+    }
+
+    fn invalidateReaction(backend: *WatchGraphTestBackend, reaction: Reaction) void {
+        if (backend.wasReactionInvalidated(reaction)) return;
+        backend.invalidated_reactions[backend.invalidated_reaction_count] = reaction;
+        backend.invalidated_reaction_count += 1;
+    }
+
+    fn clearInvalidatedReactions(backend: *WatchGraphTestBackend) void {
+        backend.invalidated_reaction_count = 0;
+    }
+
+    fn wasReactionInvalidated(
+        backend: *const WatchGraphTestBackend,
+        reaction: Reaction,
+    ) bool {
+        return std.mem.indexOfScalar(
+            Reaction,
+            backend.invalidated_reactions[0..backend.invalidated_reaction_count],
+            reaction,
+        ) != null;
+    }
+
+    fn outstandingCandidateCount(backend: *const WatchGraphTestBackend) usize {
+        var count: usize = 0;
+        for (backend.lifecycle[0..backend.next_token]) |state| {
+            count += @intFromBool(state == .candidate);
+        }
+        return count;
+    }
+
+    fn liveResourceCount(backend: *const WatchGraphTestBackend) usize {
+        var count: usize = 0;
+        for (backend.lifecycle[0..backend.next_token]) |state| {
+            count += @intFromBool(state == .published);
+        }
+        return count;
+    }
+};
+
+test "Build.Watch platform identity backends bind the shared directory graph" {
+    if (comptime @hasDecl(Watch, "DirectoryGraph") and
+        @hasDecl(Watch, "WindowsDirectoryGraphBackend") and
+        @hasDecl(Watch, "KqueueDirectoryGraphBackend") and
+        @hasDecl(Watch, "watchDirectoryGraphBackendFor") and
+        @hasDecl(Watch, "watchDirectoryGraphStateFor"))
+    {
+        const Graph = @field(Watch, "DirectoryGraph");
+        const WindowsBackend = @field(Watch, "WindowsDirectoryGraphBackend");
+        const KqueueBackend = @field(Watch, "KqueueDirectoryGraphBackend");
+        const backendFor = @field(Watch, "watchDirectoryGraphBackendFor");
+        const stateFor = @field(Watch, "watchDirectoryGraphStateFor");
+        inline for (.{ WindowsBackend, KqueueBackend }) |Backend| {
+            try std.testing.expect(Backend != void);
+            try std.testing.expect(@sizeOf(Backend) > 0);
+            try std.testing.expect(Backend.is_production);
+            inline for (.{
+                "openRoot",
+                "openChild",
+                "candidateIdentity",
+                "publish",
+                "discardCandidate",
+                "closeResource",
+                "invalidateReaction",
+                "noteBasenameProbe",
+                "noteIdentityProbe",
+            }) |method_name| {
+                try std.testing.expect(std.meta.hasFn(Backend, method_name));
+            }
+        }
+        try std.testing.expect(backendFor(.windows) == WindowsBackend);
+        const WindowsState = stateFor(.windows);
+        try std.testing.expect(@hasField(WindowsState, "backend"));
+        try std.testing.expect(@hasField(WindowsState, "graph"));
+        try std.testing.expect(@FieldType(WindowsState, "backend") == WindowsBackend);
+        try std.testing.expect(@FieldType(WindowsState, "graph") == Graph(WindowsBackend));
+        inline for (.{
+            .dragonfly,
+            .freebsd,
+            .netbsd,
+            .openbsd,
+            .ios,
+            .tvos,
+            .visionos,
+            .watchos,
+        }) |os_tag| {
+            try std.testing.expect(backendFor(os_tag) == KqueueBackend);
+            const State = stateFor(os_tag);
+            try std.testing.expect(@hasField(State, "backend"));
+            try std.testing.expect(@hasField(State, "graph"));
+            try std.testing.expect(@FieldType(State, "backend") == KqueueBackend);
+            try std.testing.expect(@FieldType(State, "graph") == Graph(KqueueBackend));
+        }
+    } else {
+        return error.WatchDirectoryGraphPlatformAdapterUnavailable;
+    }
+}
+
+test "Build.Watch directory graph scripted backend enforces ownership and errors" {
+    const gpa = std.testing.allocator;
+    var backend: WatchGraphTestBackend = .{};
+    defer backend.deinit(gpa);
+    backend.setRoot(0, 1);
+    try backend.setChild(gpa, 1, "missing", null);
+
+    const first_identity: WatchGraphTestBackend.Identity = .{
+        .value = 7,
+        .observation = 1,
+        .counters = &backend.comparison_counters,
+    };
+    const second_identity: WatchGraphTestBackend.Identity = .{
+        .value = 7,
+        .observation = 2,
+        .counters = &backend.comparison_counters,
+    };
+    try std.testing.expect(WatchGraphTestBackend.IdentityContext.eql(
+        .{},
+        first_identity,
+        second_identity,
+        0,
+    ));
+    try std.testing.expectEqual(
+        WatchGraphTestBackend.IdentityContext.hash(.{}, first_identity),
+        WatchGraphTestBackend.IdentityContext.hash(.{}, second_identity),
+    );
+    const basename_context = backend.basenameContext();
+    try std.testing.expectEqual(
+        basename_context.hash("same"),
+        basename_context.hash("same"),
+    );
+    try std.testing.expect(basename_context.eql("same", "same", 0));
+    try std.testing.expect(backend.comparison_counters.basename_hashes > 0);
+    try std.testing.expect(backend.comparison_counters.basename_eqls > 0);
+    backend.noteBasenameProbe();
+    backend.noteIdentityProbe();
+    try std.testing.expectEqual(@as(usize, 1), backend.comparison_counters.basename_probes);
+    try std.testing.expectEqual(@as(usize, 1), backend.comparison_counters.identity_probes);
+
+    const root_candidate = (try backend.openRoot(0)).?;
+    var root_resource = try backend.publish(root_candidate);
+    try std.testing.expect((try backend.openChild(&root_resource, "missing")) == null);
+    try std.testing.expectError(
+        error.InjectedOpenFailure,
+        backend.openChild(&root_resource, "unknown"),
+    );
+
+    backend.injected_open_error = error.AccessDenied;
+    try std.testing.expectError(error.AccessDenied, backend.openRoot(0));
+    backend.inject_publish_failure = true;
+    const failed_candidate = backend.newCandidate(9);
+    try std.testing.expectError(
+        error.InjectedPublishFailure,
+        backend.publish(failed_candidate),
+    );
+    backend.discardCandidate(failed_candidate);
+    try std.testing.expect(backend.wasDiscarded(9));
+    backend.closeResource(&root_resource);
+    try std.testing.expect(backend.wasClosed(1));
+}
+
+test "Build.Watch directory graph constructs complete guarded path chains" {
+    if (comptime @hasDecl(Watch, "DirectoryGraph")) {
+        const Graph = @field(Watch, "DirectoryGraph")(WatchGraphTestBackend);
+        const gpa = std.testing.allocator;
+        var backend: WatchGraphTestBackend = .{};
+        defer backend.deinit(gpa);
+        backend.setRoot(0, 1);
+        backend.setRoot(1, 10);
+        backend.setRoot(2, 20);
+        backend.setRoot(3, 30);
+        backend.setRoot(4, 1);
+        backend.setRoot(5, 50);
+        backend.setRoot(6, 60);
+        backend.setRoot(7, 70);
+        try backend.setChild(gpa, 1, "a", 2);
+        try backend.setChild(gpa, 2, "b", 3);
+        try backend.setChild(gpa, 3, "c", 4);
+        try backend.setChild(gpa, 10, "a", 11);
+        try backend.setChild(gpa, 11, "b", 12);
+        try backend.setChild(gpa, 12, "c", 13);
+        try backend.setChild(gpa, 20, "owned", 21);
+        try backend.setChild(gpa, 21, "path", 22);
+        try backend.setChild(gpa, 30, "d", 31);
+        try backend.setChild(gpa, 50, "b", 51);
+        try backend.setChild(gpa, 60, "a", 61);
+        try backend.setChild(gpa, 61, "c", 62);
+        try backend.setChild(gpa, 70, "a", 71);
+        try backend.setChild(gpa, 71, "c", 72);
+
+        var graph = Graph.init(&backend);
+        var graph_live = true;
+        defer if (graph_live) graph.deinit(gpa);
+
+        const root_node = try graph.addPath(gpa, .posix, 0, "");
+        const aliased_root_node = try graph.addPath(gpa, .posix, 4, "");
+        try std.testing.expect(graph.pathMatches(root_node, &.{}));
+        try std.testing.expect(graph.pathMatches(aliased_root_node, &.{}));
+
+        const posix_leaf = try graph.addPath(gpa, .posix, 0, "a//./b/c");
+        try std.testing.expect(graph.pathMatches(posix_leaf, &.{ "a", "b", "c" }));
+        try std.testing.expect(graph.samePath(
+            try graph.addPath(gpa, .posix, 0, "a/b"),
+            graph.pathAncestor(posix_leaf, 1),
+        ));
+
+        const windows_leaf = try graph.addPath(gpa, .windows, 1, "a\\b/c");
+        try std.testing.expect(graph.pathMatches(windows_leaf, &.{ "a", "b", "c" }));
+
+        const mutable_path = try gpa.dupe(u8, "owned/path");
+        defer gpa.free(mutable_path);
+        const owned_leaf = try graph.addPath(gpa, .posix, 2, mutable_path);
+        @memset(mutable_path, 'x');
+        try std.testing.expect(graph.pathMatches(owned_leaf, &.{ "owned", "path" }));
+
+        const normalized_leaf = try graph.addPath(gpa, .posix, 3, "a/../d");
+        try std.testing.expect(graph.pathMatches(normalized_leaf, &.{"d"}));
+        try std.testing.expect(graph.samePath(
+            try graph.addPath(gpa, .posix, 3, "a/b/../.."),
+            graph.findPath(.posix, 3, "").?,
+        ));
+        try std.testing.expect(graph.samePath(
+            try graph.addPath(gpa, .windows, 5, "a\\..\\b"),
+            try graph.addPath(gpa, .windows, 5, "b"),
+        ));
+        try std.testing.expect(graph.pathMatches(
+            try graph.addPath(gpa, .posix, 6, "a/b/../c"),
+            &.{ "a", "c" },
+        ));
+        try std.testing.expect(graph.pathMatches(
+            try graph.addPath(gpa, .windows, 7, "a\\b\\..\\c"),
+            &.{ "a", "c" },
+        ));
+
+        inline for (.{
+            .{ .posix, "../outside" },
+            .{ .posix, "a/../../outside" },
+            .{ .windows, "..\\outside" },
+            .{ .windows, "a\\..\\..\\outside" },
+        }) |row| {
+            try std.testing.expectError(
+                error.PathEscapesWatchRoot,
+                graph.addPath(gpa, row[0], 0, row[1]),
+            );
+        }
+        inline for (.{
+            .{ .posix, "/absolute" },
+            .{ .windows, "C:\\absolute" },
+            .{ .windows, "C:relative" },
+            .{ .windows, "\\rooted" },
+            .{ .windows, "/rooted" },
+            .{ .windows, "\\\\server\\share" },
+        }) |row| {
+            try std.testing.expectError(
+                error.AbsoluteWatchPath,
+                graph.addPath(gpa, row[0], 0, row[1]),
+            );
+        }
+
+        try graph.resolveAll(gpa);
+        try std.testing.expectEqual(@as(usize, 22), backend.open_count);
+        try std.testing.expectEqual(@as(usize, 21), graph.resourceCount());
+        try std.testing.expectEqual(@as(usize, 22), graph.boundNodeCount());
+        try std.testing.expectEqual(
+            @as(usize, 2),
+            graph.resourceAliasCount(backend.semanticIdentity(1)),
+        );
+        try std.testing.expectEqual(@as(usize, 1), backend.discarded_candidate_count);
+        try std.testing.expect(backend.wasDiscarded(1));
+        try std.testing.expect(graph.allBoundNodesHaveLiveGuards());
+
+        graph.deinit(gpa);
+        graph_live = false;
+        try std.testing.expectEqual(@as(usize, 21), backend.closed_resource_count);
+    } else {
+        return error.WatchDirectoryGraphUnavailable;
+    }
+}
+
+test "Build.Watch directory graph recovers missing chains only after parent events" {
+    if (comptime @hasDecl(Watch, "DirectoryGraph")) {
+        const Graph = @field(Watch, "DirectoryGraph")(WatchGraphTestBackend);
+        const gpa = std.testing.allocator;
+        var backend: WatchGraphTestBackend = .{};
+        defer backend.deinit(gpa);
+        backend.setRoot(0, 1);
+        backend.setRoot(1, 10);
+        try backend.setChild(gpa, 1, "a", 2);
+        try backend.setChild(gpa, 2, "b", null);
+        try backend.setChild(gpa, 10, "x", 11);
+        try backend.setChild(gpa, 11, "y", null);
+
+        var graph = Graph.init(&backend);
+        var graph_live = true;
+        defer if (graph_live) graph.deinit(gpa);
+        const first_leaf = try graph.addPath(gpa, .posix, 0, "a/b/c");
+        const second_leaf = try graph.addPath(gpa, .posix, 1, "x/y/z");
+        try graph.addReaction(gpa, first_leaf, 101);
+        try graph.addReaction(gpa, second_leaf, 202);
+        try graph.resolveAll(gpa);
+
+        const first_missing = graph.pathAncestor(first_leaf, 1);
+        const first_bound_parent = graph.pathAncestor(first_leaf, 2);
+        const second_missing = graph.pathAncestor(second_leaf, 1);
+        const second_bound_parent = graph.pathAncestor(second_leaf, 2);
+        try std.testing.expectEqual(Graph.Node.State.blocked, graph.nodeState(first_leaf));
+        try std.testing.expectEqual(Graph.Node.State.missing, graph.nodeState(first_missing));
+        try std.testing.expectEqual(Graph.Node.State.blocked, graph.nodeState(second_leaf));
+        try std.testing.expectEqual(Graph.Node.State.missing, graph.nodeState(second_missing));
+        try std.testing.expect(graph.nodeHasLiveGuard(first_bound_parent));
+        try std.testing.expect(graph.nodeHasLiveGuard(second_bound_parent));
+        try std.testing.expectEqual(@as(usize, 6), backend.open_count);
+        try std.testing.expectEqual(@as(usize, 4), graph.resourceCount());
+
+        try graph.repairPending(gpa);
+        try std.testing.expectEqual(@as(usize, 6), backend.open_count);
+        graph.noteChildChanged(first_bound_parent, "y");
+        graph.noteChildChanged(second_bound_parent, "b");
+        try graph.repairPending(gpa);
+        try std.testing.expectEqual(@as(usize, 6), backend.open_count);
+
+        var delivered_name = [_]u8{'b'};
+        graph.noteChildChanged(first_bound_parent, &delivered_name);
+        delivered_name[0] = 'q';
+        try graph.repairPending(gpa);
+        try std.testing.expectEqual(@as(usize, 7), backend.open_count);
+        try std.testing.expectEqual(Graph.Node.State.missing, graph.nodeState(first_missing));
+        try std.testing.expect(!backend.wasReactionInvalidated(101));
+
+        try backend.setChild(gpa, 2, "b", 3);
+        try backend.setChild(gpa, 3, "c", 4);
+        try graph.repairPending(gpa);
+        try std.testing.expectEqual(@as(usize, 7), backend.open_count);
+        graph.noteChildChanged(first_bound_parent, "b");
+        try graph.repairPending(gpa);
+        try std.testing.expectEqual(@as(usize, 9), backend.open_count);
+        try std.testing.expectEqual(@as(?u32, 4), graph.nodeIdentity(first_leaf));
+        try std.testing.expect(backend.wasReactionInvalidated(101));
+        try std.testing.expect(!backend.wasReactionInvalidated(202));
+
+        backend.clearInvalidatedReactions();
+        try backend.setChild(gpa, 11, "y", 12);
+        try backend.setChild(gpa, 12, "z", 13);
+        graph.noteChildChanged(second_bound_parent, "y");
+        try graph.repairPending(gpa);
+        try std.testing.expectEqual(@as(usize, 11), backend.open_count);
+        try std.testing.expect(!backend.wasReactionInvalidated(101));
+        try std.testing.expect(backend.wasReactionInvalidated(202));
+
+        const active_resource_count = graph.resourceCount();
+        graph.deinit(gpa);
+        graph_live = false;
+        try std.testing.expectEqual(active_resource_count, backend.closed_resource_count);
+    } else {
+        return error.WatchDirectoryGraphUnavailable;
+    }
+}
+
+test "Build.Watch directory graph rolls back initial resource publication" {
+    if (comptime @hasDecl(Watch, "DirectoryGraph")) {
+        const Graph = @field(Watch, "DirectoryGraph")(WatchGraphTestBackend);
+        const gpa = std.testing.allocator;
+        var backend: WatchGraphTestBackend = .{};
+        defer backend.deinit(gpa);
+        backend.setRoot(0, 1);
+        var graph = Graph.init(&backend);
+        var graph_live = true;
+        defer if (graph_live) graph.deinit(gpa);
+        const root_node = try graph.addPath(gpa, .posix, 0, "");
+
+        backend.inject_publish_failure = true;
+        try std.testing.expectError(error.InjectedPublishFailure, graph.resolveAll(gpa));
+        try std.testing.expect(graph.nodeIdentity(root_node) == null);
+        try std.testing.expectEqual(@as(usize, 0), graph.resourceCount());
+        try std.testing.expectEqual(@as(usize, 1), backend.discarded_candidate_count);
+        try std.testing.expect(backend.wasDiscarded(1));
+        try std.testing.expectEqual(@as(usize, 0), backend.closed_resource_count);
+
+        try graph.resolveAll(gpa);
+        try std.testing.expectEqual(@as(?u32, 1), graph.nodeIdentity(root_node));
+        try std.testing.expect(graph.nodeHasLiveGuard(root_node));
+        try std.testing.expectEqual(@as(usize, 1), graph.resourceCount());
+        graph.deinit(gpa);
+        graph_live = false;
+        try std.testing.expectEqual(@as(usize, 1), backend.closed_resource_count);
+        try std.testing.expect(backend.wasClosed(1));
+    } else {
+        return error.WatchDirectoryGraphUnavailable;
+    }
+}
+
+test "Build.Watch directory graph rolls back failed resource publication" {
+    if (comptime @hasDecl(Watch, "DirectoryGraph")) {
+        const Graph = @field(Watch, "DirectoryGraph")(WatchGraphTestBackend);
+        const gpa = std.testing.allocator;
+        var backend: WatchGraphTestBackend = .{};
+        defer backend.deinit(gpa);
+        backend.setRoot(0, 1);
+        try backend.setChild(gpa, 1, "a", 2);
+        try backend.setChild(gpa, 2, "b", 3);
+
+        var graph = Graph.init(&backend);
+        var graph_live = true;
+        defer if (graph_live) graph.deinit(gpa);
+        const leaf = try graph.addPath(gpa, .posix, 0, "a/b");
+        try graph.addReaction(gpa, leaf, 250);
+        try graph.resolveAll(gpa);
+        try std.testing.expectEqual(@as(usize, 3), graph.resourceCount());
+        backend.clearInvalidatedReactions();
+
+        try backend.setChild(gpa, 2, "b", 4);
+        graph.noteChildChanged(graph.pathAncestor(leaf, 1), "b");
+        backend.inject_publish_failure = true;
+        try std.testing.expectError(
+            error.InjectedPublishFailure,
+            graph.repairPending(gpa),
+        );
+        try std.testing.expectEqual(@as(?u32, 3), graph.nodeIdentity(leaf));
+        try std.testing.expectEqual(@as(usize, 3), graph.resourceCount());
+        try std.testing.expectEqual(@as(usize, 0), backend.closed_resource_count);
+        try std.testing.expectEqual(@as(usize, 1), backend.discarded_candidate_count);
+        try std.testing.expect(backend.wasDiscarded(4));
+        try std.testing.expect(!backend.wasReactionInvalidated(250));
+
+        try graph.repairPending(gpa);
+        try std.testing.expectEqual(@as(?u32, 4), graph.nodeIdentity(leaf));
+        try std.testing.expectEqual(@as(usize, 3), graph.resourceCount());
+        try std.testing.expect(backend.wasClosed(3));
+        try std.testing.expect(backend.wasReactionInvalidated(250));
+
+        backend.clearInvalidatedReactions();
+        try backend.setChild(gpa, 2, "b", 5);
+        graph.noteChildChanged(graph.pathAncestor(leaf, 1), "b");
+        backend.injected_open_error = error.AccessDenied;
+        try std.testing.expectError(error.AccessDenied, graph.repairPending(gpa));
+        try std.testing.expectEqual(@as(?u32, 4), graph.nodeIdentity(leaf));
+        try std.testing.expect(!backend.wasReactionInvalidated(250));
+        try graph.repairPending(gpa);
+        try std.testing.expectEqual(@as(?u32, 5), graph.nodeIdentity(leaf));
+        try std.testing.expect(backend.wasClosed(4));
+        try std.testing.expect(backend.wasReactionInvalidated(250));
+
+        graph.deinit(gpa);
+        graph_live = false;
+        try std.testing.expectEqual(@as(usize, 5), backend.closed_resource_count);
+        inline for (.{ 1, 2, 3, 4, 5 }) |identity| {
+            try std.testing.expect(backend.wasClosed(identity));
+        }
+    } else {
+        return error.WatchDirectoryGraphUnavailable;
+    }
+}
+
+test "Build.Watch directory graph rolls back every setup allocation failure" {
+    if (comptime @hasDecl(Watch, "DirectoryGraph")) {
+        const Graph = @field(Watch, "DirectoryGraph")(WatchGraphTestBackend);
+        const gpa = std.testing.allocator;
+
+        const run = struct {
+            fn run(backing_allocator: Allocator, fail_index: ?usize) !usize {
+                var allocator_state = std.testing.FailingAllocator.init(backing_allocator, .{
+                    .fail_index = fail_index orelse std.math.maxInt(usize),
+                });
+                const allocator = allocator_state.allocator();
+                var backend: WatchGraphTestBackend = .{};
+                defer backend.deinit(backing_allocator);
+                backend.setRoot(0, 1);
+                backend.setRoot(1, 2);
+                try backend.setChild(backing_allocator, 1, "left", 10);
+                try backend.setChild(backing_allocator, 2, "right", 10);
+                try backend.setChild(backing_allocator, 10, "child", 11);
+
+                var graph = Graph.init(&backend);
+                var graph_live = true;
+                defer if (graph_live) graph.deinit(allocator);
+                const setup_result = setup: {
+                    const left = graph.addPath(allocator, .posix, 0, "left/child") catch |err| break :setup err;
+                    const right = graph.addPath(allocator, .posix, 1, "right/child") catch |err| break :setup err;
+                    graph.addReaction(allocator, left, 601) catch |err| break :setup err;
+                    graph.addReaction(allocator, right, 602) catch |err| break :setup err;
+                    graph.resolveAll(allocator) catch |err| break :setup err;
+                    break :setup null;
+                };
+
+                if (fail_index) |_| {
+                    try std.testing.expectEqual(error.OutOfMemory, setup_result.?);
+                    try std.testing.expect(allocator_state.has_induced_failure);
+                    try std.testing.expectEqual(
+                        @as(usize, 0),
+                        backend.outstandingCandidateCount(),
+                    );
+                    try std.testing.expectEqual(
+                        graph.resourceCount(),
+                        backend.liveResourceCount(),
+                    );
+                } else {
+                    try std.testing.expect(setup_result == null);
+                    try std.testing.expectEqual(@as(usize, 4), graph.resourceCount());
+                    try std.testing.expectEqual(@as(usize, 2), backend.discarded_candidate_count);
+                }
+
+                graph.deinit(allocator);
+                graph_live = false;
+                try std.testing.expectEqual(@as(usize, 0), backend.liveResourceCount());
+                try std.testing.expectEqual(
+                    allocator_state.allocated_bytes,
+                    allocator_state.freed_bytes,
+                );
+                return allocator_state.alloc_index;
+            }
+        }.run;
+
+        const allocation_count = try run(gpa, null);
+        try std.testing.expect(allocation_count > 0);
+        for (0..allocation_count) |fail_index| {
+            _ = try run(gpa, fail_index);
+        }
+    } else {
+        return error.WatchDirectoryGraphUnavailable;
+    }
+}
+
+test "Build.Watch directory graph rolls back every allocation failure" {
+    if (comptime @hasDecl(Watch, "DirectoryGraph")) {
+        const Graph = @field(Watch, "DirectoryGraph")(WatchGraphTestBackend);
+        const gpa = std.testing.allocator;
+
+        const Campaign = struct {
+            const Scenario = enum { alias, deep };
+
+            fn run(
+                comptime scenario: Scenario,
+                backing_allocator: Allocator,
+                fail_offset: ?usize,
+                repair_allocation_count: *usize,
+            ) !void {
+                var allocator_state = std.testing.FailingAllocator.init(backing_allocator, .{
+                    .fail_index = std.math.maxInt(usize),
+                });
+                const allocator = allocator_state.allocator();
+                var backend: WatchGraphTestBackend = .{};
+                defer backend.deinit(backing_allocator);
+                var graph = Graph.init(&backend);
+                var graph_live = true;
+                defer if (graph_live) graph.deinit(allocator);
+
+                const target_leaf = switch (scenario) {
+                    .alias => target: {
+                        backend.setRoot(0, 1);
+                        backend.setRoot(1, 2);
+                        try backend.setChild(backing_allocator, 1, "left", 10);
+                        try backend.setChild(backing_allocator, 2, "right", 20);
+                        const left = try graph.addPath(allocator, .posix, 0, "left");
+                        const right = try graph.addPath(allocator, .posix, 1, "right");
+                        try graph.addReaction(allocator, left, 501);
+                        try graph.addReaction(allocator, right, 502);
+                        break :target right;
+                    },
+                    .deep => target: {
+                        backend.setRoot(0, 1);
+                        try backend.setChild(backing_allocator, 1, "a", 2);
+                        try backend.setChild(backing_allocator, 2, "b", 3);
+                        try backend.setChild(backing_allocator, 3, "c", 4);
+                        try backend.setChild(backing_allocator, 4, "d", 5);
+                        try backend.setChild(backing_allocator, 4, "e", 6);
+                        const first = try graph.addPath(allocator, .posix, 0, "a/b/c/d");
+                        const second = try graph.addPath(allocator, .posix, 0, "a/b/c/e");
+                        try graph.addReaction(allocator, first, 511);
+                        try graph.addReaction(allocator, second, 512);
+                        break :target first;
+                    },
+                };
+                try graph.resolveAll(allocator);
+                backend.clearInvalidatedReactions();
+
+                switch (scenario) {
+                    .alias => {
+                        try backend.setChild(backing_allocator, 2, "right", 10);
+                        graph.noteChildChanged(graph.pathAncestor(target_leaf, 1), "right");
+                    },
+                    .deep => {
+                        try backend.setChild(backing_allocator, 2, "b", 30);
+                        try backend.setChild(backing_allocator, 30, "c", 40);
+                        try backend.setChild(backing_allocator, 40, "d", 50);
+                        try backend.setChild(backing_allocator, 40, "e", 60);
+                        graph.noteChildChanged(graph.pathAncestor(target_leaf, 3), "b");
+                    },
+                }
+
+                const repair_start = allocator_state.alloc_index;
+                if (fail_offset) |offset| {
+                    allocator_state.fail_index = repair_start + offset;
+                    try std.testing.expectError(
+                        error.OutOfMemory,
+                        graph.repairPending(allocator),
+                    );
+                    try std.testing.expect(allocator_state.has_induced_failure);
+                    try std.testing.expectEqual(
+                        @as(usize, 0),
+                        backend.outstandingCandidateCount(),
+                    );
+                    try std.testing.expectEqual(
+                        graph.resourceCount(),
+                        backend.liveResourceCount(),
+                    );
+                    switch (scenario) {
+                        .alias => {
+                            try std.testing.expectEqual(@as(?u32, 20), graph.nodeIdentity(target_leaf));
+                            try std.testing.expect(graph.nodeHasLiveGuard(target_leaf));
+                            try std.testing.expectEqual(@as(usize, 4), graph.resourceCount());
+                            try std.testing.expect(!backend.wasReactionInvalidated(501));
+                            try std.testing.expect(!backend.wasReactionInvalidated(502));
+                        },
+                        .deep => {
+                            try std.testing.expectEqual(@as(?u32, 5), graph.nodeIdentity(target_leaf));
+                            try std.testing.expectEqual(
+                                @as(?u32, 6),
+                                graph.nodeIdentity(graph.findPath(.posix, 0, "a/b/c/e").?),
+                            );
+                            try std.testing.expect(graph.nodeHasLiveGuard(target_leaf));
+                            try std.testing.expectEqual(@as(usize, 6), graph.resourceCount());
+                            try std.testing.expect(!backend.wasReactionInvalidated(511));
+                            try std.testing.expect(!backend.wasReactionInvalidated(512));
+                        },
+                    }
+                    allocator_state.fail_index = std.math.maxInt(usize);
+                    try graph.repairPending(allocator);
+                } else {
+                    try graph.repairPending(allocator);
+                    repair_allocation_count.* = allocator_state.alloc_index - repair_start;
+                }
+
+                switch (scenario) {
+                    .alias => {
+                        try std.testing.expectEqual(@as(?u32, 10), graph.nodeIdentity(target_leaf));
+                        try std.testing.expect(backend.wasReactionInvalidated(502));
+                    },
+                    .deep => {
+                        try std.testing.expectEqual(@as(?u32, 50), graph.nodeIdentity(target_leaf));
+                        try std.testing.expectEqual(
+                            @as(?u32, 60),
+                            graph.nodeIdentity(graph.findPath(.posix, 0, "a/b/c/e").?),
+                        );
+                        try std.testing.expect(backend.wasReactionInvalidated(511));
+                        try std.testing.expect(backend.wasReactionInvalidated(512));
+                    },
+                }
+
+                graph.deinit(allocator);
+                graph_live = false;
+                try std.testing.expectEqual(
+                    allocator_state.allocated_bytes,
+                    allocator_state.freed_bytes,
+                );
+            }
+        };
+
+        inline for (.{ Campaign.Scenario.alias, Campaign.Scenario.deep }) |scenario| {
+            var repair_allocation_count: usize = 0;
+            try Campaign.run(scenario, gpa, null, &repair_allocation_count);
+            for (0..repair_allocation_count) |fail_offset| {
+                try Campaign.run(scenario, gpa, fail_offset, &repair_allocation_count);
+            }
+        }
+    } else {
+        return error.WatchDirectoryGraphUnavailable;
+    }
+}
+
+test "Build.Watch directory graph rebinds every descendant after ancestor replacement" {
+    if (comptime @hasDecl(Watch, "DirectoryGraph")) {
+        const Graph = @field(Watch, "DirectoryGraph")(WatchGraphTestBackend);
+        const gpa = std.testing.allocator;
+        var backend: WatchGraphTestBackend = .{};
+        defer backend.deinit(gpa);
+        backend.setRoot(0, 1);
+        backend.setRoot(1, 100);
+        try backend.setChild(gpa, 1, "a", 2);
+        try backend.setChild(gpa, 2, "b", 3);
+        try backend.setChild(gpa, 3, "c", 4);
+        try backend.setChild(gpa, 4, "d", 5);
+        try backend.setChild(gpa, 4, "e", 6);
+        try backend.setChild(gpa, 3, "missing", null);
+        try backend.setChild(gpa, 100, "unrelated", 101);
+
+        var graph = Graph.init(&backend);
+        var graph_live = true;
+        defer if (graph_live) graph.deinit(gpa);
+        const first_leaf = try graph.addPath(gpa, .posix, 0, "a/b/c/d");
+        const second_leaf = try graph.addPath(gpa, .posix, 0, "a/b/c/e");
+        const blocked_leaf = try graph.addPath(gpa, .posix, 0, "a/b/missing/x");
+        const unrelated_leaf = try graph.addPath(gpa, .posix, 1, "unrelated");
+        try graph.addReaction(gpa, first_leaf, 301);
+        try graph.addReaction(gpa, second_leaf, 302);
+        try graph.addReaction(gpa, blocked_leaf, 303);
+        try graph.addReaction(gpa, unrelated_leaf, 999);
+        try graph.resolveAll(gpa);
+        try std.testing.expectEqual(@as(usize, 9), backend.open_count);
+
+        const replaced_node = graph.pathAncestor(first_leaf, 2);
+        const guarding_parent = graph.pathAncestor(first_leaf, 3);
+        backend.clearInvalidatedReactions();
+
+        try backend.setChild(gpa, 2, "b", 30);
+        try backend.setChild(gpa, 30, "c", 40);
+        try backend.setChild(gpa, 40, "d", 50);
+        try backend.setChild(gpa, 40, "e", 60);
+        try backend.setChild(gpa, 30, "missing", 70);
+        try backend.setChild(gpa, 70, "x", 80);
+        graph.noteChildChanged(guarding_parent, "b");
+        backend.fail_publish_attempt = backend.publish_attempt_count + 1;
+        try std.testing.expectError(error.InjectedPublishFailure, graph.repairPending(gpa));
+        try std.testing.expectEqual(@as(?u32, 3), graph.nodeIdentity(replaced_node));
+        try std.testing.expectEqual(@as(?u32, 5), graph.nodeIdentity(first_leaf));
+        try std.testing.expectEqual(@as(?u32, 6), graph.nodeIdentity(second_leaf));
+        try std.testing.expect(graph.nodeIdentity(blocked_leaf) == null);
+        try std.testing.expect(graph.nodeHasLiveGuard(replaced_node));
+        try std.testing.expect(graph.nodeHasLiveGuard(first_leaf));
+        try std.testing.expect(graph.nodeHasLiveGuard(second_leaf));
+        try std.testing.expectEqual(@as(usize, 8), graph.resourceCount());
+        try std.testing.expectEqual(@as(usize, 0), backend.outstandingCandidateCount());
+        try std.testing.expectEqual(graph.resourceCount(), backend.liveResourceCount());
+        try std.testing.expectEqual(@as(usize, 0), backend.invalidated_reaction_count);
+        try std.testing.expect(backend.wasClosed(30));
+        try std.testing.expect(backend.wasDiscarded(40));
+        inline for (.{ 3, 4, 5, 6 }) |identity| {
+            try std.testing.expect(!backend.wasClosed(identity));
+        }
+
+        try graph.repairPending(gpa);
+        try std.testing.expectEqual(@as(?u32, 30), graph.nodeIdentity(replaced_node));
+        try std.testing.expectEqual(@as(?u32, 50), graph.nodeIdentity(first_leaf));
+        try std.testing.expectEqual(@as(?u32, 60), graph.nodeIdentity(second_leaf));
+        try std.testing.expectEqual(@as(?u32, 80), graph.nodeIdentity(blocked_leaf));
+        try std.testing.expectEqual(@as(usize, 17), backend.open_count);
+        try std.testing.expect(backend.wasReactionInvalidated(301));
+        try std.testing.expect(backend.wasReactionInvalidated(302));
+        try std.testing.expect(backend.wasReactionInvalidated(303));
+        try std.testing.expect(!backend.wasReactionInvalidated(999));
+        inline for (.{ 3, 4, 5, 6 }) |identity| {
+            try std.testing.expect(backend.wasClosed(identity));
+        }
+        inline for (.{ 40, 50, 60, 70, 80 }) |identity| {
+            try std.testing.expect(!backend.wasClosed(identity));
+        }
+
+        backend.clearInvalidatedReactions();
+        const close_count_before_same_identity = backend.closed_resource_count;
+        const resource_count_before_same_identity = graph.resourceCount();
+        graph.noteChildChanged(guarding_parent, "b");
+        try graph.repairPending(gpa);
+        try std.testing.expectEqual(@as(usize, 18), backend.open_count);
+        try std.testing.expectEqual(@as(usize, 2), backend.discarded_candidate_count);
+        try std.testing.expect(backend.wasDiscarded(30));
+        try std.testing.expectEqual(
+            close_count_before_same_identity,
+            backend.closed_resource_count,
+        );
+        try std.testing.expectEqual(resource_count_before_same_identity, graph.resourceCount());
+        try std.testing.expect(graph.nodeHasLiveGuard(replaced_node));
+        try std.testing.expectEqual(@as(usize, 0), backend.invalidated_reaction_count);
+
+        graph.deinit(gpa);
+        graph_live = false;
+        try std.testing.expectEqual(@as(usize, 15), backend.closed_resource_count);
+        inline for (.{ 1, 2, 30, 40, 50, 60, 70, 80, 100, 101 }) |identity| {
+            try std.testing.expect(backend.wasClosed(identity));
+        }
+    } else {
+        return error.WatchDirectoryGraphUnavailable;
+    }
+}
+
+test "Build.Watch directory graph preserves logical aliases across identity divergence" {
+    if (comptime @hasDecl(Watch, "DirectoryGraph")) {
+        const Graph = @field(Watch, "DirectoryGraph")(WatchGraphTestBackend);
+        const gpa = std.testing.allocator;
+        var backend: WatchGraphTestBackend = .{};
+        defer backend.deinit(gpa);
+        backend.setRoot(0, 1);
+        backend.setRoot(1, 2);
+        try backend.setChild(gpa, 1, "left", 10);
+        try backend.setChild(gpa, 2, "right", 10);
+        try backend.setChild(gpa, 10, "child", 11);
+
+        var graph = Graph.init(&backend);
+        var graph_live = true;
+        defer if (graph_live) graph.deinit(gpa);
+        const left = try graph.addPath(gpa, .posix, 0, "left/child");
+        const right = try graph.addPath(gpa, .posix, 1, "right/child");
+        try graph.addReaction(gpa, left, 401);
+        try graph.addReaction(gpa, right, 402);
+        try graph.resolveAll(gpa);
+        try std.testing.expectEqual(@as(usize, 6), backend.open_count);
+        try std.testing.expectEqual(@as(usize, 4), graph.resourceCount());
+        try std.testing.expectEqual(
+            @as(usize, 2),
+            graph.resourceAliasCount(backend.semanticIdentity(10)),
+        );
+        try std.testing.expectEqual(
+            @as(usize, 2),
+            graph.resourceAliasCount(backend.semanticIdentity(11)),
+        );
+        try std.testing.expectEqual(@as(usize, 2), backend.discarded_candidate_count);
+        try std.testing.expect(backend.wasDiscarded(10));
+        try std.testing.expect(backend.wasDiscarded(11));
+
+        backend.clearInvalidatedReactions();
+        try backend.setChild(gpa, 2, "right", 20);
+        try backend.setChild(gpa, 20, "child", 21);
+        graph.noteChildChanged(graph.pathAncestor(right, 2), "right");
+        try graph.repairPending(gpa);
+        try std.testing.expectEqual(@as(?u32, 11), graph.nodeIdentity(left));
+        try std.testing.expectEqual(@as(?u32, 21), graph.nodeIdentity(right));
+        try std.testing.expect(!backend.wasReactionInvalidated(401));
+        try std.testing.expect(backend.wasReactionInvalidated(402));
+        try std.testing.expectEqual(@as(usize, 8), backend.open_count);
+        try std.testing.expectEqual(@as(usize, 6), graph.resourceCount());
+        try std.testing.expectEqual(@as(usize, 0), backend.closed_resource_count);
+
+        backend.clearInvalidatedReactions();
+        try backend.setChild(gpa, 2, "right", 10);
+        graph.noteChildChanged(graph.pathAncestor(right, 2), "right");
+        try graph.repairPending(gpa);
+        try std.testing.expectEqual(@as(usize, 10), backend.open_count);
+        try std.testing.expectEqual(@as(usize, 4), graph.resourceCount());
+        try std.testing.expectEqual(
+            @as(usize, 2),
+            graph.resourceAliasCount(backend.semanticIdentity(10)),
+        );
+        try std.testing.expectEqual(
+            @as(usize, 2),
+            graph.resourceAliasCount(backend.semanticIdentity(11)),
+        );
+        try std.testing.expect(!backend.wasReactionInvalidated(401));
+        try std.testing.expect(backend.wasReactionInvalidated(402));
+        try std.testing.expectEqual(@as(usize, 4), backend.discarded_candidate_count);
+        try std.testing.expectEqual(@as(usize, 2), backend.closed_resource_count);
+        try std.testing.expect(backend.wasClosed(20));
+        try std.testing.expect(backend.wasClosed(21));
+        try std.testing.expect(!backend.wasClosed(10));
+        try std.testing.expect(!backend.wasClosed(11));
+
+        backend.clearInvalidatedReactions();
+        const close_count_before_same_identity = backend.closed_resource_count;
+        const resource_count_before_same_identity = graph.resourceCount();
+        graph.noteChildChanged(graph.pathAncestor(left, 2), "left");
+        try graph.repairPending(gpa);
+        try std.testing.expectEqual(@as(usize, 11), backend.open_count);
+        try std.testing.expectEqual(@as(usize, 5), backend.discarded_candidate_count);
+        try std.testing.expectEqual(
+            close_count_before_same_identity,
+            backend.closed_resource_count,
+        );
+        try std.testing.expectEqual(resource_count_before_same_identity, graph.resourceCount());
+        try std.testing.expect(graph.nodeHasLiveGuard(graph.pathAncestor(left, 1)));
+        try std.testing.expect(graph.nodeHasLiveGuard(left));
+        try std.testing.expectEqual(@as(?u32, 11), graph.nodeIdentity(left));
+        try std.testing.expectEqual(@as(usize, 0), backend.invalidated_reaction_count);
+
+        graph.deinit(gpa);
+        graph_live = false;
+        try std.testing.expectEqual(@as(usize, 6), backend.closed_resource_count);
+        inline for (.{ 1, 2, 10, 11, 20, 21 }) |identity| {
+            try std.testing.expect(backend.wasClosed(identity));
+        }
+    } else {
+        return error.WatchDirectoryGraphUnavailable;
+    }
+}
+
+test "Build.Watch directory graph scopes repair work to the pending subtree" {
+    if (comptime @hasDecl(Watch, "DirectoryGraph")) {
+        const Graph = @field(Watch, "DirectoryGraph")(WatchGraphTestBackend);
+        const gpa = std.testing.allocator;
+        const sibling_count = 64;
+        var backend: WatchGraphTestBackend = .{};
+        defer backend.deinit(gpa);
+        backend.setRoot(0, 1);
+
+        var branch_names: [sibling_count][]u8 = undefined;
+        var path_names: [sibling_count][]u8 = undefined;
+        var branch_name_count: usize = 0;
+        var path_name_count: usize = 0;
+        defer {
+            for (branch_names[0..branch_name_count]) |name| gpa.free(name);
+            for (path_names[0..path_name_count]) |name| gpa.free(name);
+        }
+
+        var graph = Graph.init(&backend);
+        var graph_live = true;
+        defer if (graph_live) graph.deinit(gpa);
+        for (0..sibling_count) |index| {
+            const branch_name = try std.fmt.allocPrint(gpa, "s{d}", .{index});
+            branch_names[index] = branch_name;
+            branch_name_count += 1;
+            const path_name = try std.fmt.allocPrint(gpa, "{s}/leaf", .{branch_name});
+            path_names[index] = path_name;
+            path_name_count += 1;
+            const branch_identity: u32 = @intCast(100 + index);
+            try backend.setChild(gpa, 1, branch_name, branch_identity);
+            try backend.setChild(gpa, branch_identity, "leaf", @intCast(1_000 + index));
+            const leaf = try graph.addPath(gpa, .posix, 0, path_name);
+            try graph.addReaction(gpa, leaf, @intCast(index));
+        }
+        try std.testing.expect(backend.comparison_counters.basename_hashes > 0);
+        try std.testing.expect(backend.comparison_counters.basename_probes > 0);
+        try std.testing.expect(
+            backend.comparison_counters.basename_hashes <= sibling_count * 8,
+        );
+        try std.testing.expect(
+            backend.comparison_counters.basename_probes <= sibling_count * 8,
+        );
+        try std.testing.expect(
+            backend.comparison_counters.basename_eqls <= sibling_count * 8,
+        );
+        backend.clearComparisonCounters();
+        try graph.resolveAll(gpa);
+        try std.testing.expectEqual(@as(usize, 129), backend.open_count);
+        try std.testing.expectEqual(@as(usize, 129), graph.resourceCount());
+        try std.testing.expect(backend.comparison_counters.identity_hashes > 0);
+        try std.testing.expect(backend.comparison_counters.identity_probes > 0);
+        try std.testing.expect(
+            backend.comparison_counters.identity_hashes <= 129 * 8,
+        );
+        try std.testing.expect(
+            backend.comparison_counters.identity_probes <= 129 * 8,
+        );
+        try std.testing.expect(
+            backend.comparison_counters.identity_eqls <= 129 * 8,
+        );
+
+        backend.clearComparisonCounters();
+        const changed_leaf = graph.findPath(.posix, 0, path_names[42]).?;
+        try std.testing.expect(backend.comparison_counters.basename_hashes > 0);
+        try std.testing.expect(backend.comparison_counters.basename_probes > 0);
+        try std.testing.expect(backend.comparison_counters.basename_hashes <= 8);
+        try std.testing.expect(backend.comparison_counters.basename_eqls <= 8);
+        try std.testing.expect(backend.comparison_counters.basename_probes <= 8);
+        const root_node = graph.pathAncestor(changed_leaf, 2);
+        backend.clearInvalidatedReactions();
+        backend.clearComparisonCounters();
+        const close_count_before_same_identity = backend.closed_resource_count;
+        const resource_count_before_same_identity = graph.resourceCount();
+        graph.noteChildChanged(root_node, branch_names[42]);
+        try std.testing.expect(backend.comparison_counters.basename_hashes > 0);
+        try std.testing.expect(backend.comparison_counters.basename_probes > 0);
+        try std.testing.expect(backend.comparison_counters.basename_hashes <= 8);
+        try std.testing.expect(backend.comparison_counters.basename_eqls <= 8);
+        try std.testing.expect(backend.comparison_counters.basename_probes <= 8);
+        backend.clearComparisonCounters();
+        try graph.repairPending(gpa);
+        try std.testing.expect(backend.comparison_counters.identity_hashes > 0);
+        try std.testing.expect(backend.comparison_counters.identity_probes > 0);
+        try std.testing.expect(backend.comparison_counters.identity_hashes <= 8);
+        try std.testing.expect(backend.comparison_counters.identity_probes <= 8);
+        try std.testing.expect(backend.comparison_counters.identity_eqls <= 8);
+        try std.testing.expectEqual(@as(usize, 130), backend.open_count);
+        try std.testing.expectEqual(@as(usize, 1), graph.lastRepairExaminedNodeCount());
+        try std.testing.expectEqual(
+            close_count_before_same_identity,
+            backend.closed_resource_count,
+        );
+        try std.testing.expectEqual(resource_count_before_same_identity, graph.resourceCount());
+        try std.testing.expect(graph.nodeHasLiveGuard(graph.pathAncestor(changed_leaf, 1)));
+        try std.testing.expect(graph.nodeHasLiveGuard(changed_leaf));
+        try std.testing.expectEqual(@as(usize, 0), backend.invalidated_reaction_count);
+
+        try backend.setChild(gpa, 1, branch_names[42], 5_000);
+        try backend.setChild(gpa, 5_000, "leaf", 5_001);
+        backend.clearComparisonCounters();
+        graph.noteChildChanged(root_node, branch_names[42]);
+        try std.testing.expect(backend.comparison_counters.basename_hashes > 0);
+        try std.testing.expect(backend.comparison_counters.basename_probes > 0);
+        try std.testing.expect(backend.comparison_counters.basename_hashes <= 8);
+        try std.testing.expect(backend.comparison_counters.basename_probes <= 8);
+        try std.testing.expect(backend.comparison_counters.basename_eqls <= 8);
+        backend.clearComparisonCounters();
+        try graph.repairPending(gpa);
+        try std.testing.expect(backend.comparison_counters.identity_hashes > 0);
+        try std.testing.expect(backend.comparison_counters.identity_probes > 0);
+        try std.testing.expect(backend.comparison_counters.identity_hashes <= 16);
+        try std.testing.expect(backend.comparison_counters.identity_probes <= 16);
+        try std.testing.expect(backend.comparison_counters.identity_eqls <= 16);
+        try std.testing.expectEqual(@as(usize, 132), backend.open_count);
+        try std.testing.expectEqual(@as(usize, 2), graph.lastRepairExaminedNodeCount());
+        try std.testing.expectEqual(@as(?u32, 5_001), graph.nodeIdentity(changed_leaf));
+        try std.testing.expect(backend.wasReactionInvalidated(42));
+        for (0..sibling_count) |index| {
+            if (index == 42) continue;
+            try std.testing.expect(!backend.wasReactionInvalidated(@intCast(index)));
+        }
+
+        graph.deinit(gpa);
+        graph_live = false;
+        try std.testing.expectEqual(@as(usize, 131), backend.closed_resource_count);
+    } else {
+        return error.WatchDirectoryGraphUnavailable;
+    }
+}
+
 test "Build.Watch replays a permission change after update and before wait" {
     if (!std.meta.hasFn(Watch, "deinit")) {
         return error.WatchTeardownUnavailable;
