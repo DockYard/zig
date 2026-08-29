@@ -1376,3 +1376,123 @@ test "Build.Watch Linux rolls back and retries every setup allocation failure" {
         try std.testing.expectEqual(baseline_fd_count, try linuxOpenFdCount(io));
     }
 }
+
+test "Build.Watch Linux self events invalidate every directory reaction" {
+    if (comptime @hasDecl(Watch, "linuxApplyNamedEvent")) {
+        const gpa = std.testing.allocator;
+        const watch_path: Cache.Path = .{
+            .root_dir = .{
+                .path = "",
+                .handle = Io.Dir.cwd(),
+            },
+        };
+        var glob_step = try WatchTestStep.init(gpa, watch_path, ".");
+        defer glob_step.deinit(gpa);
+        var named_step = try WatchTestStep.init(gpa, watch_path, "named.zig");
+        defer named_step.deinit(gpa);
+        var unrelated_step = try WatchTestStep.init(gpa, watch_path, "unrelated.zig");
+        defer unrelated_step.deinit(gpa);
+
+        var reaction_set: ReactionSet = .empty;
+        defer {
+            for (reaction_set.values()) |*step_set| step_set.deinit(gpa);
+            reaction_set.deinit(gpa);
+        }
+        inline for (.{
+            .{ ".", &glob_step.step },
+            .{ "named.zig", &named_step.step },
+            .{ "unrelated.zig", &unrelated_step.step },
+        }) |entry| {
+            const gop = try reaction_set.getOrPut(gpa, entry[0]);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.put(gpa, entry[1], 0);
+        }
+
+        const Mask = @FieldType(std.os.linux.fanotify.event_metadata, "mask");
+        var self_mask: Mask = .{};
+        self_mask.DELETE_SELF = true;
+        var identity_repair_needed = false;
+        try std.testing.expect(@field(Watch, "linuxApplyNamedEvent")(
+            gpa,
+            &reaction_set,
+            &identity_repair_needed,
+            self_mask,
+            ".",
+            false,
+        ));
+        try std.testing.expect(identity_repair_needed);
+        try std.testing.expectEqual(Step.State.precheck_done, glob_step.step.state);
+        try std.testing.expectEqual(Step.State.precheck_done, named_step.step.state);
+        try std.testing.expectEqual(Step.State.precheck_done, unrelated_step.step.state);
+
+        glob_step.step.state = .success;
+        named_step.step.state = .success;
+        unrelated_step.step.state = .success;
+        var metadata_mask: Mask = .{};
+        metadata_mask.ATTRIB = true;
+        identity_repair_needed = false;
+        try std.testing.expect(@field(Watch, "linuxApplyNamedEvent")(
+            gpa,
+            &reaction_set,
+            &identity_repair_needed,
+            metadata_mask,
+            "named.zig",
+            false,
+        ));
+        try std.testing.expect(!identity_repair_needed);
+        try std.testing.expectEqual(Step.State.precheck_done, glob_step.step.state);
+        try std.testing.expectEqual(Step.State.precheck_done, named_step.step.state);
+        try std.testing.expectEqual(Step.State.success, unrelated_step.step.state);
+    } else {
+        return error.WatchLinuxSelfEventInvalidationUnavailable;
+    }
+}
+
+test "Build.Watch Linux replacement repair invalidates the complete watcher" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (comptime !std.meta.hasFn(Watch, "repair")) {
+        return error.WatchLinuxReplacementHandoffUnavailable;
+    }
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var first_tmp = std.testing.tmpDir(.{});
+    defer first_tmp.cleanup();
+    var second_tmp = std.testing.tmpDir(.{});
+    defer second_tmp.cleanup();
+    var first_file = try first_tmp.dir.createFile(io, "first.zig", .{});
+    first_file.close(io);
+    var second_file = try second_tmp.dir.createFile(io, "second.zig", .{});
+    second_file.close(io);
+
+    const first_watch_path: Cache.Path = .{
+        .root_dir = .{
+            .path = "",
+            .handle = first_tmp.dir,
+        },
+    };
+    const second_watch_path: Cache.Path = .{
+        .root_dir = .{
+            .path = "",
+            .handle = second_tmp.dir,
+        },
+    };
+    var first_step = try WatchTestStep.init(gpa, first_watch_path, "first.zig");
+    defer first_step.deinit(gpa);
+    var second_step = try WatchTestStep.init(gpa, second_watch_path, "second.zig");
+    defer second_step.deinit(gpa);
+    const steps = [_]*Step{ &first_step.step, &second_step.step };
+
+    var watch = try Watch.init("");
+    defer @field(Watch, "deinit")(&watch, gpa);
+    watch.update(gpa, io, &steps) catch |err| switch (err) {
+        error.PermissionDenied => return error.SkipZigTest,
+        else => return err,
+    };
+    try std.testing.expect(watch.os.handle_table.count() > 0);
+    watch.os.handle_table.values()[0].identity_repair_needed = true;
+
+    try @field(Watch, "repair")(&watch, gpa, io, &steps);
+    try std.testing.expectEqual(Step.State.precheck_done, first_step.step.state);
+    try std.testing.expectEqual(Step.State.precheck_done, second_step.step.state);
+}
