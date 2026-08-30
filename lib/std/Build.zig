@@ -2755,5 +2755,4 @@ pub fn systemIntegrationOption(
 test {
     _ = Cache;
     _ = Step;
-    _ = Watch;
 }
