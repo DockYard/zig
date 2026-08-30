@@ -661,6 +661,77 @@ pub fn writeFile(dir: Dir, io: Io, options: WriteFileOptions) WriteFileError!voi
     try file.writeStreamingAll(io, options.data);
 }
 
+pub const WriteFileAtomicOptions = struct {
+    /// On Windows, `sub_path` should be encoded as [WTF-8](https://wtf-8.codeberg.page/).
+    /// On WASI, `sub_path` should be encoded as valid UTF-8.
+    /// On other platforms, `sub_path` is an opaque sequence of bytes with no particular encoding.
+    sub_path: []const u8,
+    data: []const u8,
+    permissions: File.Permissions = .default_file,
+    make_path: bool = false,
+    /// When false, publication uses `File.Atomic.link`, which fails if
+    /// `sub_path` already exists.
+    replace: bool = true,
+    /// Flushes the written contents to stable storage before publication, so a
+    /// power loss after this call cannot expose a published but empty file.
+    sync: bool = false,
+};
+
+pub const WriteFileAtomicError = CreateFileAtomicError ||
+    File.Atomic.ReplaceError || File.Atomic.LinkError ||
+    File.Writer.Error || File.SyncError;
+
+/// Writes `data` to `sub_path` as a single atomic publication.
+///
+/// Concurrent readers observe either the previous contents or the complete new
+/// contents, never a partial write, because the bytes are written to an unnamed
+/// file that is only then published at `sub_path`.
+///
+/// A write, sync, or publication failure aborts the transaction. If that abort
+/// itself fails, the still-live cleanup owner is returned as `abort_failed`
+/// rather than being dropped; see `File.Atomic.OwnedResult`.
+pub fn writeFileAtomic(
+    dir: Dir,
+    io: Io,
+    options: WriteFileAtomicOptions,
+) WriteFileAtomicError!File.Atomic.OwnedResult(void) {
+    var atomic_file = switch (try dir.createFileAtomic(io, options.sub_path, .{
+        .permissions = options.permissions,
+        .make_path = options.make_path,
+        .replace = options.replace,
+    })) {
+        .value => |atomic_file| atomic_file,
+        .abort_failed => |failure| return .{ .abort_failed = failure },
+    };
+
+    atomic_file.file.writeStreamingAll(io, options.data) catch |cause| {
+        return abortAtomicWithCause(void, &atomic_file, io, cause);
+    };
+
+    if (options.sync) {
+        atomic_file.file.sync(io) catch |cause| {
+            return abortAtomicWithCause(void, &atomic_file, io, cause);
+        };
+    }
+
+    return switch (options.replace) {
+        true => completeAtomicPublication(
+            void,
+            File.Atomic.ReplaceError,
+            atomic_file.replace(io),
+            io,
+            {},
+        ),
+        false => completeAtomicPublication(
+            void,
+            File.Atomic.LinkError,
+            atomic_file.link(io),
+            io,
+            {},
+        ),
+    };
+}
+
 pub const PrevStatus = enum {
     stale,
     fresh,

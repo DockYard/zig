@@ -821,3 +821,95 @@ fn getRandomWtf16Path(allocator: std.mem.Allocator, buf: *std.ArrayList(u16), ra
     try buf.append(allocator, 0);
     return buf.items[0 .. buf.items.len - 1 :0];
 }
+
+test "writeFileAtomic publishes complete contents over an existing file" {
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{
+        .argv0 = .empty,
+        .environ = .empty,
+    });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectAtomicOwnedValue(void, try tmp.dir.writeFileAtomic(io, .{
+        .sub_path = "published.txt",
+        .data = "first contents",
+    }), io);
+
+    const first = try tmp.dir.readFileAlloc(
+        io,
+        "published.txt",
+        testing.allocator,
+        .limited(4096),
+    );
+    defer testing.allocator.free(first);
+    try testing.expectEqualStrings("first contents", first);
+
+    try expectAtomicOwnedValue(void, try tmp.dir.writeFileAtomic(io, .{
+        .sub_path = "published.txt",
+        .data = "second and longer contents",
+    }), io);
+
+    const second = try tmp.dir.readFileAlloc(
+        io,
+        "published.txt",
+        testing.allocator,
+        .limited(4096),
+    );
+    defer testing.allocator.free(second);
+    try testing.expectEqualStrings("second and longer contents", second);
+}
+
+test "writeFileAtomic leaves no residual entry beside the published file" {
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{
+        .argv0 = .empty,
+        .environ = .empty,
+    });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectAtomicOwnedValue(void, try tmp.dir.writeFileAtomic(io, .{
+        .sub_path = "only.txt",
+        .data = "payload",
+    }), io);
+
+    var observed_entries: usize = 0;
+    var iterator = tmp.dir.iterate();
+    while (try iterator.next(io)) |entry| {
+        observed_entries += 1;
+        try testing.expectEqualStrings("only.txt", entry.name);
+    }
+    try testing.expectEqual(@as(usize, 1), observed_entries);
+}
+
+test "writeFileAtomic creates requested parent directories" {
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{
+        .argv0 = .empty,
+        .environ = .empty,
+    });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectAtomicOwnedValue(void, try tmp.dir.writeFileAtomic(io, .{
+        .sub_path = "nested/deeper/leaf.txt",
+        .data = "nested payload",
+        .make_path = true,
+    }), io);
+
+    const contents = try tmp.dir.readFileAlloc(
+        io,
+        "nested/deeper/leaf.txt",
+        testing.allocator,
+        .limited(4096),
+    );
+    defer testing.allocator.free(contents);
+    try testing.expectEqualStrings("nested payload", contents);
+}
