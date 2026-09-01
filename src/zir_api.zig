@@ -4930,6 +4930,32 @@ pub export fn zir_builder_get_inst_int(
     return 0;
 }
 
+/// Read-only inspection: the signedness and bit count of an `int_type`
+/// instruction. Returns 0 and fills both outputs when the instruction is an
+/// `int_type`; returns 1 and leaves the outputs untouched for any other
+/// instruction; returns -1 for a bad handle or out-of-range index.
+///
+/// `int_type` is the direct carrier for an arbitrary-width integer type such
+/// as `u65535` — the reified widths have no well-known `Zir.Inst.Ref`. A
+/// consumer verifying that an emitted route mentions its width must be able to
+/// see this carrier as well as a plain `.int` immediate, or it would reject a
+/// lowering for choosing the representation Zig's own AstGen uses.
+pub export fn zir_builder_get_inst_int_type(
+    handle: ?*ZirBuilderHandle,
+    instruction_index: u32,
+    out_is_signed: *u8,
+    out_bits: *u16,
+) callconv(.c) i32 {
+    const b = getBuilder(handle) orelse return -1;
+    const index: usize = instruction_index;
+    if (index >= b.tags.items.len or index >= b.data.items.len) return -1;
+    if (b.tags.items[index] != @intFromEnum(Zir.Inst.Tag.int_type)) return 1;
+    const payload = b.data.items[index].int_type;
+    out_is_signed.* = @intFromBool(payload.signedness == .signed);
+    out_bits.* = payload.bit_count;
+    return 0;
+}
+
 /// Begin capturing would-be-body instruction indices. Disables body tracking
 /// and directs top-level instruction indices into an internal capture buffer.
 /// Supports nesting: each begin_capture pushes a new capture level.
@@ -9101,6 +9127,49 @@ test "P0-07 task 474 read-only ZIR inspection preserves builder and capture stat
         zir_builder_get_inst_int(builder, float_inst, &integer_payload),
     );
     try std.testing.expectEqual(untouched_payload, integer_payload);
+
+    // `int_type` inspection. No emit constructs this instruction through the
+    // C-ABI yet -- it is the carrier task 475 may choose for arbitrary-width
+    // integer types -- so the row is appended through the builder directly;
+    // the inspection contract is over the tag/data rows, not over any
+    // particular emit.
+    const b = getBuilder(builder) orelse return error.Unexpected;
+    const int_type_index: u32 = @intCast(b.tags.items.len);
+    try b.tags.append(b.gpa, @intFromEnum(Zir.Inst.Tag.int_type));
+    try b.data.append(b.gpa, .{ .int_type = .{
+        .src_node = @enumFromInt(0),
+        .signedness = .unsigned,
+        .bit_count = 65_535,
+    } });
+
+    var observed_is_signed: u8 = 0xAA;
+    var observed_bits: u16 = 0xBBBB;
+    try std.testing.expectEqual(
+        @as(i32, 0),
+        zir_builder_get_inst_int_type(builder, int_type_index, &observed_is_signed, &observed_bits),
+    );
+    try std.testing.expectEqual(@as(u8, 0), observed_is_signed);
+    try std.testing.expectEqual(@as(u16, 65_535), observed_bits);
+
+    // A non-int_type instruction reports 1 and leaves the outputs untouched.
+    observed_is_signed = 0xAA;
+    observed_bits = 0xBBBB;
+    try std.testing.expectEqual(
+        @as(i32, 1),
+        zir_builder_get_inst_int_type(builder, integer_inst, &observed_is_signed, &observed_bits),
+    );
+    try std.testing.expectEqual(@as(u8, 0xAA), observed_is_signed);
+    try std.testing.expectEqual(@as(u16, 0xBBBB), observed_bits);
+
+    // Out-of-range reports -1.
+    try std.testing.expectEqual(
+        @as(i32, -1),
+        zir_builder_get_inst_int_type(builder, 0xFFFF_0000, &observed_is_signed, &observed_bits),
+    );
+
+    // Remove the hand-appended row so the count assertions below still hold.
+    _ = b.tags.pop();
+    _ = b.data.pop();
 
     try std.testing.expectEqual(instruction_count_before, zir_builder_get_inst_count(builder));
     try std.testing.expectEqual(captured_count_before, zir_builder_get_body_inst_count(builder));
