@@ -4956,31 +4956,22 @@ pub export fn zir_builder_get_inst_int_type(
     return 0;
 }
 
-/// Begin capturing would-be-body instruction indices. Disables body tracking
-/// and directs top-level instruction indices into an internal capture buffer.
-/// Supports nesting: each begin_capture pushes a new capture level.
-/// Call `zir_builder_end_capture` to retrieve the collected indices and
-/// restore the previous capture state.
+/// Open a capture: until the matching `zir_builder_end_capture`, the active
+/// body's instructions go to a fresh buffer instead of the body. Captures
+/// nest to any depth. Returns 0, or -1 when no function is active or the
+/// capture stack cannot grow.
 pub export fn zir_builder_begin_capture(
     handle: ?*ZirBuilderHandle,
-) callconv(.c) void {
-    const b = getBuilder(handle) orelse return;
-    const body = b.active_body orelse return;
-    if (b.capture_depth >= b.capture_bufs.len) return;
-    // Save current state at this depth
-    b.capture_saved_tracking[b.capture_depth] = body.body_tracking;
-    b.capture_saved_non_body[b.capture_depth] = body.non_body_capture;
-    // Start fresh capture at this depth
-    b.capture_bufs[b.capture_depth].clearRetainingCapacity();
-    body.body_tracking = false;
-    body.non_body_capture = &b.capture_bufs[b.capture_depth];
-    b.capture_depth += 1;
+) callconv(.c) i32 {
+    const b = getBuilder(handle) orelse return -1;
+    const body = b.active_body orelse return -1;
+    b.beginCapture(body) catch return -1;
+    return 0;
 }
 
-/// End capture mode: restores the previous capture state and returns a
-/// pointer to the captured instruction indices. The returned pointer is
-/// valid until the next call to `zir_builder_begin_capture` at this depth.
-/// `out_len` receives the number of captured indices.
+/// Close the innermost capture and return its instruction indices; `out_len`
+/// receives the count. The returned buffer stays valid until a capture is
+/// next opened at the same depth.
 pub export fn zir_builder_end_capture(
     handle: ?*ZirBuilderHandle,
     out_len: *u32,
@@ -4992,19 +4983,48 @@ pub export fn zir_builder_end_capture(
     };
     if (b.capture_depth == 0) {
         out_len.* = 0;
-        return @as([*]const u32, @ptrCast(&b.capture_bufs[0].items));
+        return @as([*]const u32, @ptrCast(&[_]u32{}));
     }
-    const body = b.active_body orelse {
-        out_len.* = 0;
-        b.capture_depth -= 1;
-        return b.capture_bufs[b.capture_depth].items.ptr;
-    };
-    b.capture_depth -= 1;
-    // Restore previous capture state
-    body.body_tracking = b.capture_saved_tracking[b.capture_depth];
-    body.non_body_capture = b.capture_saved_non_body[b.capture_depth];
-    out_len.* = @intCast(b.capture_bufs[b.capture_depth].items.len);
-    return b.capture_bufs[b.capture_depth].items.ptr;
+    const captured = b.endCapture(b.active_body);
+    out_len.* = @intCast(captured.len);
+    return captured.ptr;
+}
+
+/// Reserve a runtime block whose body `zir_builder_finish_block` attaches
+/// later. Nested code -- including code inside captured branch bodies --
+/// targets it with `zir_builder_emit_break`, so one block can join control
+/// flow from several places. Returns the block's instruction index, or
+/// 0xFFFFFFFF on failure.
+pub export fn zir_builder_reserve_block(handle: ?*ZirBuilderHandle) callconv(.c) u32 {
+    const b = getBuilder(handle) orelse return 0xFFFFFFFF;
+    const body = b.active_body orelse return 0xFFFFFFFF;
+    return body.reserveBlock() catch 0xFFFFFFFF;
+}
+
+/// Emit `break` to `block_inst` with `operand` into the active body or
+/// capture. The break is noreturn: it ends the branch it is in. Returns 0, or
+/// -1 on failure.
+pub export fn zir_builder_emit_break(handle: ?*ZirBuilderHandle, block_inst: u32, operand: u32) callconv(.c) i32 {
+    const b = getBuilder(handle) orelse return -1;
+    const body = b.active_body orelse return -1;
+    body.addBreakToBlock(block_inst, @enumFromInt(operand)) catch return -1;
+    return 0;
+}
+
+/// Attach the captured `body` to a block from `zir_builder_reserve_block` and
+/// place the block in the active body or capture. Every path through the body
+/// must end in a noreturn instruction, typically a break to this block.
+/// Returns the block's result ref, or 0xFFFFFFFF on failure.
+pub export fn zir_builder_finish_block(
+    handle: ?*ZirBuilderHandle,
+    block_inst: u32,
+    body_ptr: [*]const u32,
+    body_len: u32,
+) callconv(.c) u32 {
+    const b = getBuilder(handle) orelse return 0xFFFFFFFF;
+    const body = b.active_body orelse return 0xFFFFFFFF;
+    const ref = body.finishBlock(block_inst, body_ptr[0..body_len]) catch return 0xFFFFFFFF;
+    return @intFromEnum(ref);
 }
 
 /// Emit an if-then-else with full branch instruction bodies.
@@ -9078,6 +9098,43 @@ test "P0-08 C-ABI surface: reparsed-source boundary export is absent" {
     try std.testing.expect(@hasDecl(@This(), "zir_compilation_add_struct"));
 }
 
+test "capture nesting is unbounded and every level keeps its own instructions" {
+    const builder = zir_builder_create() orelse return error.Unexpected;
+    defer zir_builder_destroy(builder);
+
+    try std.testing.expectEqual(
+        @as(i32, 0),
+        zir_builder_begin_func(builder, "nest".ptr, "nest".len, @intFromEnum(Zir.Inst.Ref.void_type)),
+    );
+    const body_count_before_captures = zir_builder_get_body_inst_count(builder);
+
+    // Far deeper than any fixed capture stack: each level captures exactly
+    // the one instruction emitted while it is innermost.
+    const depth = 64;
+    var level_insts: [depth]u32 = undefined;
+    for (&level_insts, 0..) |*level_inst, level| {
+        try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_capture(builder));
+        const ref = zir_builder_emit_int(builder, 0x1000_0000 + @as(i64, @intCast(level)));
+        try std.testing.expect(ref != 0xFFFFFFFF);
+        level_inst.* = zir_builder_ref_to_inst_index(builder, ref);
+    }
+    var level: usize = depth;
+    while (level > 0) {
+        level -= 1;
+        var captured_len: u32 = 0;
+        const captured = zir_builder_end_capture(builder, &captured_len);
+        try std.testing.expectEqual(@as(u32, 1), captured_len);
+        try std.testing.expectEqual(level_insts[level], captured[0]);
+    }
+
+    // Every capture closed: the function body gained none of them, and
+    // emission lands in the body again.
+    try std.testing.expectEqual(body_count_before_captures, zir_builder_get_body_inst_count(builder));
+    const body_ref = zir_builder_emit_int(builder, 0x2000_0000);
+    try std.testing.expect(body_ref != 0xFFFFFFFF);
+    try std.testing.expectEqual(body_count_before_captures + 1, zir_builder_get_body_inst_count(builder));
+}
+
 test "P0-07 task 474 read-only ZIR inspection preserves builder and capture state" {
     const builder = zir_builder_create() orelse return error.Unexpected;
     defer zir_builder_destroy(builder);
@@ -9088,7 +9145,7 @@ test "P0-07 task 474 read-only ZIR inspection preserves builder and capture stat
     );
 
     const body_count_before_capture = zir_builder_get_body_inst_count(builder);
-    zir_builder_begin_capture(builder);
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_capture(builder));
     const expected_integer: i64 = 0x1234_5678_9abc_def;
     const integer_ref = zir_builder_emit_int(builder, expected_integer);
     const float_ref = zir_builder_emit_float(builder, 1.25);

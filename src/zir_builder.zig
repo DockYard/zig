@@ -172,6 +172,17 @@ const index_field_names = [_][]const u8{
     "8", "9", "10", "11", "12", "13", "14", "15",
 };
 
+/// One level of the builder's capture stack: the buffer that receives the
+/// instructions emitted while the level is innermost, and the body state to
+/// restore when it closes. The buffer is heap-allocated so the pointer
+/// `FuncBody.non_body_capture` holds stays valid while deeper levels grow the
+/// stack.
+const CaptureLevel = struct {
+    buffer: *std.ArrayListUnmanaged(u32),
+    saved_tracking: bool,
+    saved_non_body: ?*std.ArrayListUnmanaged(u32),
+};
+
 pub const Builder = struct {
     gpa: Allocator,
     tags: std.ArrayListUnmanaged(u8),
@@ -185,12 +196,11 @@ pub const Builder = struct {
     /// Active function body, if any
     active_body: ?*FuncBody,
 
-    /// Nestable capture stack used by begin_capture / end_capture.
-    /// Supports nested case/cond expressions that require inner captures
-    /// while an outer capture is still active.
-    capture_bufs: [16]std.ArrayListUnmanaged(u32) = [_]std.ArrayListUnmanaged(u32){.empty} ** 16,
-    capture_saved_tracking: [16]bool = [_]bool{true} ** 16,
-    capture_saved_non_body: [16]?*std.ArrayListUnmanaged(u32) = [_]?*std.ArrayListUnmanaged(u32){null} ** 16,
+    /// Nestable capture stack used by begin_capture / end_capture, one
+    /// level per open capture, so nested case/cond expressions can capture
+    /// inner bodies while an outer capture is still active. Depth is
+    /// unbounded; levels are reused once reached.
+    capture_levels: std.ArrayListUnmanaged(CaptureLevel) = .empty,
     capture_depth: u32 = 0,
 
     /// Stack of saved decl_indices for nested struct scopes.
@@ -307,15 +317,54 @@ pub const Builder = struct {
         return self;
     }
 
+    /// Open a capture on `body`: until the matching `endCapture`, the
+    /// instructions `body` emits go to a fresh buffer instead of the body, so
+    /// the caller can place them inside another instruction's body.
+    pub fn beginCapture(self: *Builder, body: *FuncBody) !void {
+        if (self.capture_depth == self.capture_levels.items.len) {
+            const buffer = try self.gpa.create(std.ArrayListUnmanaged(u32));
+            errdefer self.gpa.destroy(buffer);
+            buffer.* = .empty;
+            try self.capture_levels.append(self.gpa, .{
+                .buffer = buffer,
+                .saved_tracking = true,
+                .saved_non_body = null,
+            });
+        }
+        const level = &self.capture_levels.items[self.capture_depth];
+        level.saved_tracking = body.body_tracking;
+        level.saved_non_body = body.non_body_capture;
+        level.buffer.clearRetainingCapacity();
+        body.body_tracking = false;
+        body.non_body_capture = level.buffer;
+        self.capture_depth += 1;
+    }
+
+    /// Close the innermost capture, restoring the body state it replaced
+    /// (when a body is still active), and return its instructions. The slice
+    /// stays valid until a capture is next opened at the same depth.
+    pub fn endCapture(self: *Builder, body: ?*FuncBody) []const u32 {
+        std.debug.assert(self.capture_depth > 0);
+        self.capture_depth -= 1;
+        const level = self.capture_levels.items[self.capture_depth];
+        if (body) |active| {
+            active.body_tracking = level.saved_tracking;
+            active.non_body_capture = level.saved_non_body;
+        }
+        return level.buffer.items;
+    }
+
     pub fn deinit(self: *Builder) void {
         self.tags.deinit(self.gpa);
         self.data.deinit(self.gpa);
         self.extra.deinit(self.gpa);
         self.string_bytes.deinit(self.gpa);
         self.decl_indices.deinit(self.gpa);
-        for (&self.capture_bufs) |*buf| {
-            buf.deinit(self.gpa);
+        for (self.capture_levels.items) |level| {
+            level.buffer.deinit(self.gpa);
+            self.gpa.destroy(level.buffer);
         }
+        self.capture_levels.deinit(self.gpa);
         for (&self.struct_scope_stack) |*buf| {
             buf.deinit(self.gpa);
         }
@@ -2921,11 +2970,7 @@ pub const FuncBody = struct {
     /// Returns the Ref pointing to this instruction.
     pub fn emitBodyInst(self: *FuncBody, tag: Zir.Inst.Tag, inst_data: Zir.Inst.Data) !Zir.Inst.Ref {
         const idx = try self.builder.addInst(tag, inst_data);
-        if (self.body_tracking) {
-            try self.body_inst_indices.append(self.builder.gpa, idx);
-        } else if (self.non_body_capture) |capture| {
-            try capture.append(self.builder.gpa, idx);
-        }
+        try self.placeBodyInst(idx);
         return Builder.instRef(idx);
     }
 
@@ -2933,6 +2978,13 @@ pub const FuncBody = struct {
     /// Respects body_tracking flag and non_body_capture.
     fn emitBodyInstVoid(self: *FuncBody, tag: Zir.Inst.Tag, inst_data: Zir.Inst.Data) !void {
         const idx = try self.builder.addInst(tag, inst_data);
+        try self.placeBodyInst(idx);
+    }
+
+    /// Place an already-emitted instruction in the active body: the function
+    /// body while body tracking is on, otherwise the active capture buffer, so
+    /// the caller can nest it inside another instruction's body.
+    fn placeBodyInst(self: *FuncBody, idx: u32) !void {
         if (self.body_tracking) {
             try self.body_inst_indices.append(self.builder.gpa, idx);
         } else if (self.non_body_capture) |capture| {
@@ -2948,11 +3000,7 @@ pub const FuncBody = struct {
     /// `emitBodyInst` — the only difference is the return type.
     fn emitBodyInstIdx(self: *FuncBody, tag: Zir.Inst.Tag, inst_data: Zir.Inst.Data) !u32 {
         const idx = try self.builder.addInst(tag, inst_data);
-        if (self.body_tracking) {
-            try self.body_inst_indices.append(self.builder.gpa, idx);
-        } else if (self.non_body_capture) |capture| {
-            try capture.append(self.builder.gpa, idx);
-        }
+        try self.placeBodyInst(idx);
         return idx;
     }
 
@@ -4362,6 +4410,40 @@ pub const FuncBody = struct {
     /// that were emitted with body_tracking=false. They are NOT in the
     /// function's body_inst_indices and will only be referenced from within
     /// the condbr_inline payload.
+    /// Reserve a runtime `block` whose body `finishBlock` attaches later.
+    /// Returns the block's instruction index, which `addBreakToBlock` targets
+    /// from anywhere inside that body -- including nested branch bodies -- so
+    /// one block can join control flow arriving from several places, like a
+    /// labeled block. The block is placed in a body only by `finishBlock`.
+    pub fn reserveBlock(self: *FuncBody) !u32 {
+        return self.builder.addInst(.block, Builder.encodePlNode(.zero, 0));
+    }
+
+    /// Emit `break` to `block_inst` with `operand` as an instruction of the
+    /// active body. A break is noreturn: it ends the branch it is in.
+    pub fn addBreakToBlock(self: *FuncBody, block_inst: u32, operand: Zir.Inst.Ref) !void {
+        const b = self.builder;
+        const payload_idx: u32 = @intCast(b.extra.items.len);
+        try b.extra.append(b.gpa, @bitCast(@as(i32, std.math.maxInt(i32)))); // operand_src_node = none
+        try b.extra.append(b.gpa, block_inst);
+        try self.emitBodyInstVoid(.@"break", Builder.encodeBreak(operand, payload_idx));
+    }
+
+    /// Attach `body` to a block from `reserveBlock` and place the block in the
+    /// active body. Every path through `body` must end in a noreturn
+    /// instruction, typically a `break` to this block. Returns the block's
+    /// result, which Sema types from the operands of the breaks that target it.
+    pub fn finishBlock(self: *FuncBody, block_inst: u32, body: []const u32) !Zir.Inst.Ref {
+        const b = self.builder;
+        const payload_idx: u32 = @intCast(b.extra.items.len);
+        try b.extra.ensureUnusedCapacity(b.gpa, 1 + body.len);
+        b.extra.appendAssumeCapacity(@intCast(body.len));
+        b.extra.appendSliceAssumeCapacity(body);
+        b.data.items[block_inst] = Builder.encodePlNode(.zero, payload_idx);
+        try self.placeBodyInst(block_inst);
+        return Builder.instRef(block_inst);
+    }
+
     pub fn addIfElseWithBodies(
         self: *FuncBody,
         condition: Zir.Inst.Ref,
@@ -6044,6 +6126,54 @@ pub const FinalizedZir = struct {
 // ============================================================================
 // Tests
 // ============================================================================
+
+test "FuncBody: a reserved block joins breaks from nested branch bodies" {
+    var builder = try Builder.init(std.testing.allocator);
+    defer builder.deinit();
+    const body = try builder.beginFunction("join", .void);
+
+    const block_inst = try body.reserveBlock();
+    var block_body: std.ArrayListUnmanaged(u32) = .empty;
+    defer block_body.deinit(std.testing.allocator);
+    var then_body: std.ArrayListUnmanaged(u32) = .empty;
+    defer then_body.deinit(std.testing.allocator);
+
+    const saved_tracking = body.body_tracking;
+    const saved_capture = body.non_body_capture;
+    body.body_tracking = false;
+
+    // The then-branch is captured separately: `break :join 1`.
+    body.non_body_capture = &then_body;
+    const one = try body.addInt(1);
+    try body.addBreakToBlock(block_inst, one);
+
+    // The block body: `if (true) { break :join 1 }` then `break :join 2`.
+    body.non_body_capture = &block_body;
+    _ = try body.addIfElseWithBodies(.bool_true, then_body.items, .void_value, &.{}, .void_value, true, false);
+    const two = try body.addInt(2);
+    try body.addBreakToBlock(block_inst, two);
+
+    body.body_tracking = saved_tracking;
+    body.non_body_capture = saved_capture;
+    _ = try body.finishBlock(block_inst, block_body.items);
+
+    // The block is placed in the function body, and its payload lists exactly
+    // the captured body.
+    try std.testing.expect(std.mem.indexOfScalar(u32, body.body_inst_indices.items, block_inst) != null);
+    const payload = builder.data.items[block_inst].pl_node.payload_index;
+    try std.testing.expectEqual(@as(u32, @intCast(block_body.items.len)), builder.extra.items[payload]);
+    try std.testing.expectEqualSlices(u32, block_body.items, builder.extra.items[payload + 1 ..][0..block_body.items.len]);
+
+    // Both breaks, one inside the nested then-branch, target the reserved block.
+    var breaks_to_block: usize = 0;
+    for (builder.tags.items, builder.data.items) |tag, data| {
+        if (tag != @intFromEnum(Zir.Inst.Tag.@"break")) continue;
+        if (builder.extra.items[data.@"break".payload_index + 1] == block_inst) breaks_to_block += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), breaks_to_block);
+
+    try builder.endFunction(body);
+}
 
 test "Builder: void main produces valid ZIR" {
     var builder = try Builder.init(std.testing.allocator);
