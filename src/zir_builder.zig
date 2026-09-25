@@ -754,7 +754,6 @@ pub const Builder = struct {
         hashU32Slice(&hasher, body.param_inst_indices.items);
         hashU32Slice(&hasher, body.body_inst_indices.items);
         hashU32(&hasher, body.error_union_ret_type_inst orelse std.math.maxInt(u32));
-        hashU32(&hasher, body.optional_ret_type_inst orelse std.math.maxInt(u32));
         hashU32(&hasher, body.imported_ret_type_inst orelse std.math.maxInt(u32));
         hashU32(&hasher, body.imported_ret_import_inst orelse std.math.maxInt(u32));
         hashU32(&hasher, body.union_ret_type_inst orelse std.math.maxInt(u32));
@@ -1063,16 +1062,6 @@ pub const Builder = struct {
 
             const eu_ref = instRef(eu_inst_idx);
             _ = try self.addInst(.break_inline, encodeBreak(eu_ref, brk_payload_idx));
-        } else if (body.optional_ret_type_inst) |opt_inst_idx| {
-            ret_break_inline_idx = @intCast(self.tags.items.len);
-            const func_inst_predicted: u32 = ret_break_inline_idx + 1;
-
-            const brk_payload_idx: u32 = @intCast(self.extra.items.len);
-            try self.extra.append(self.gpa, @bitCast(@as(i32, std.math.maxInt(i32))));
-            try self.extra.append(self.gpa, func_inst_predicted);
-
-            const opt_ref = instRef(opt_inst_idx);
-            _ = try self.addInst(.break_inline, encodeBreak(opt_ref, brk_payload_idx));
         } else if (body.imported_ret_type_inst) |imported_inst_idx| {
             ret_break_inline_idx = @intCast(self.tags.items.len);
             const func_inst_predicted: u32 = ret_break_inline_idx + 1;
@@ -1144,9 +1133,6 @@ pub const Builder = struct {
         } else if (body.error_union_ret_type_inst != null) {
             // ret_ty body has 2 instructions: [error_union_type, break_inline(func, error_union_type)]
             try self.extra.append(self.gpa, 2);
-        } else if (body.optional_ret_type_inst != null) {
-            // ret_ty body has 2 instructions: [optional_type, break_inline(func, optional_type)]
-            try self.extra.append(self.gpa, 2);
         } else if (body.imported_ret_type_inst != null) {
             // ret_ty body has 3 instructions: [import, field_ptr_load, break_inline]
             try self.extra.append(self.gpa, 3);
@@ -1178,9 +1164,6 @@ pub const Builder = struct {
         if (body.error_union_ret_type_inst) |eu_inst_idx| {
             // ret_ty body: [error_union_type instruction, break_inline instruction]
             try self.extra.append(self.gpa, eu_inst_idx);
-            try self.extra.append(self.gpa, ret_break_inline_idx);
-        } else if (body.optional_ret_type_inst) |opt_inst_idx| {
-            try self.extra.append(self.gpa, opt_inst_idx);
             try self.extra.append(self.gpa, ret_break_inline_idx);
         } else if (body.imported_ret_type_inst) |imported_inst_idx| {
             // ret_ty body: [import, field_ptr_load, break_inline]
@@ -1306,7 +1289,6 @@ pub const Builder = struct {
         std.debug.assert(self.active_body == body);
         std.debug.assert(body.cc != null);
         std.debug.assert(body.error_union_ret_type_inst == null);
-        std.debug.assert(body.optional_ret_type_inst == null);
         std.debug.assert(body.imported_ret_type_inst == null);
         std.debug.assert(body.union_ret_type_inst == null);
         std.debug.assert(body.tuple_ret_type_inst == null);
@@ -2894,7 +2876,6 @@ pub const FuncBody = struct {
     /// instruction and a break_inline. Distinct from error_union_ret_type_inst
     /// so that `error!?T` and `?error!T` can be expressed independently
     /// (the previous code aliased both to the same field).
-    optional_ret_type_inst: ?u32 = null,
     /// When set, the function returns a type resolved via @import + field access.
     /// endFunction will emit a ret_ty body containing [import, field_ptr_load, break_inline].
     imported_ret_type_inst: ?u32 = null,
@@ -5329,16 +5310,66 @@ pub const FuncBody = struct {
         try self.addRetNode(err_ref);
     }
 
-    /// Mark this function as returning an optional type: `?T`
-    /// where T is the current ret_type. Emits an optional_type instruction
-    /// and stores it in `optional_ret_type_inst` so it can be combined with
-    /// other return-shape setters without aliasing.
+    /// Mark this function as returning an optional type: `?T` where `T` is
+    /// the payload return type ALREADY established by a prior
+    /// `set*ReturnType` call (or the scalar `ret_type` for primitives).
+    ///
+    /// Composes with every payload kind -- tuples, structs, unions, imported
+    /// and custom types -- exactly as `setErrorUnionReturnType` does: the
+    /// optional wraps the resolved payload inside the general custom
+    /// return-type body. Wrapping only the scalar `ret_type` dropped a
+    /// complex payload (a `?struct { ... }` became `?u0`). Must be called
+    /// AFTER the payload return type is set.
     pub fn setOptionalReturnType(self: *FuncBody) !void {
+        const gpa = self.builder.gpa;
+        var payload_body: std.ArrayListUnmanaged(u32) = .empty;
+        defer payload_body.deinit(gpa);
+        const payload_ref = try self.resolvePayloadReturnType(&payload_body);
         self.clearReturnTypeState();
-        const b = self.builder;
-        const payload_type_ref: Zir.Inst.Ref = @enumFromInt(@intFromEnum(self.ret_type));
-        const opt_type_inst = try b.addInst(.optional_type, Builder.encodeUnNode(.zero, payload_type_ref));
-        self.optional_ret_type_inst = opt_type_inst;
+        const optional_inst = try self.builder.addInst(.optional_type, Builder.encodeUnNode(.zero, payload_ref));
+        try self.setComposedReturnType(payload_body.items, optional_inst);
+    }
+
+    /// Resolve the payload return type established by a prior
+    /// `set*ReturnType` call (or the scalar `ret_type`) to one Ref, appending
+    /// the instructions that produce it -- which must live in the same
+    /// return-type body -- to `payload_body`.
+    fn resolvePayloadReturnType(self: *FuncBody, payload_body: *std.ArrayListUnmanaged(u32)) !Zir.Inst.Ref {
+        const gpa = self.builder.gpa;
+        if (self.custom_ret_type_result) |result_idx| {
+            try payload_body.appendSlice(gpa, self.custom_ret_type_body.items);
+            return Builder.instRef(result_idx);
+        } else if (self.imported_ret_type_inst) |imported_idx| {
+            if (self.imported_ret_import_inst) |import_idx| {
+                try payload_body.append(gpa, import_idx);
+            }
+            try payload_body.append(gpa, imported_idx);
+            return Builder.instRef(imported_idx);
+        } else if (self.decl_val_ret_type_inst) |decl_val_idx| {
+            try payload_body.append(gpa, decl_val_idx);
+            return Builder.instRef(decl_val_idx);
+        } else if (self.union_ret_type_inst) |union_idx| {
+            try payload_body.append(gpa, union_idx);
+            return Builder.instRef(union_idx);
+        } else if (self.tuple_ret_type_inst) |tuple_idx| {
+            try payload_body.append(gpa, tuple_idx);
+            return Builder.instRef(tuple_idx);
+        }
+        // Primitive / well-known payload carried by the scalar ret_type Ref --
+        // no supporting body instructions needed.
+        return @as(Zir.Inst.Ref, @enumFromInt(@intFromEnum(self.ret_type)));
+    }
+
+    /// Make `wrapper_inst` -- a type built over a payload resolved by
+    /// `resolvePayloadReturnType`, whose producing instructions are
+    /// `payload_body` -- the function's return type, through the general
+    /// custom return-type body: [<payload body...>, wrapper]. `endFunction`
+    /// appends the break_inline targeting the wrapper.
+    fn setComposedReturnType(self: *FuncBody, payload_body: []const u32, wrapper_inst: u32) !void {
+        const gpa = self.builder.gpa;
+        try self.custom_ret_type_body.appendSlice(gpa, payload_body);
+        try self.custom_ret_type_body.append(gpa, wrapper_inst);
+        self.custom_ret_type_result = wrapper_inst;
     }
 
     /// Reset every "return type shape" field on this FuncBody so a new
@@ -5353,7 +5384,6 @@ pub const FuncBody = struct {
         self.tuple_ret_type_inst = null;
         self.union_ret_type_inst = null;
         self.error_union_ret_type_inst = null;
-        self.optional_ret_type_inst = null;
         self.imported_ret_type_inst = null;
         self.imported_ret_import_inst = null;
         self.decl_val_ret_type_inst = null;
@@ -5461,41 +5491,10 @@ pub const FuncBody = struct {
         const gpa = b.gpa;
 
         // Resolve the payload type to a single result instruction plus the
-        // body instructions that produce it. Each payload kind stores its
-        // resolved type instruction (and, for import/custom, the supporting
-        // instructions that must live in the same ret_ty body) in a distinct
-        // field; collapse them into one (result_inst, body[]) pair.
+        // body instructions that produce it (`resolvePayloadReturnType`).
         var payload_body: std.ArrayListUnmanaged(u32) = .empty;
         defer payload_body.deinit(gpa);
-
-        const payload_ref: Zir.Inst.Ref = blk: {
-            if (self.custom_ret_type_result) |result_idx| {
-                try payload_body.appendSlice(gpa, self.custom_ret_type_body.items);
-                break :blk Builder.instRef(result_idx);
-            } else if (self.imported_ret_type_inst) |imported_idx| {
-                if (self.imported_ret_import_inst) |import_idx| {
-                    try payload_body.append(gpa, import_idx);
-                }
-                try payload_body.append(gpa, imported_idx);
-                break :blk Builder.instRef(imported_idx);
-            } else if (self.decl_val_ret_type_inst) |decl_val_idx| {
-                try payload_body.append(gpa, decl_val_idx);
-                break :blk Builder.instRef(decl_val_idx);
-            } else if (self.union_ret_type_inst) |union_idx| {
-                try payload_body.append(gpa, union_idx);
-                break :blk Builder.instRef(union_idx);
-            } else if (self.tuple_ret_type_inst) |tuple_idx| {
-                try payload_body.append(gpa, tuple_idx);
-                break :blk Builder.instRef(tuple_idx);
-            } else if (self.optional_ret_type_inst) |opt_idx| {
-                try payload_body.append(gpa, opt_idx);
-                break :blk Builder.instRef(opt_idx);
-            } else {
-                // Primitive / well-known payload carried by the scalar
-                // ret_type Ref — no supporting body instructions needed.
-                break :blk @as(Zir.Inst.Ref, @enumFromInt(@intFromEnum(self.ret_type)));
-            }
-        };
+        const payload_ref = try self.resolvePayloadReturnType(&payload_body);
 
         // Now that the payload is captured, clear the per-kind state so the
         // combined custom-return-type body below is the single source of
@@ -5509,14 +5508,7 @@ pub const FuncBody = struct {
         try b.extra.append(gpa, @intFromEnum(anyerror_ref));
         try b.extra.append(gpa, @intFromEnum(payload_ref));
         const error_union_inst = try b.addInst(.error_union_type, Builder.encodePlNode(.zero, eu_payload_idx));
-
-        // Express the composed return type through the general custom body:
-        // [<payload-producing instructions...>, error_union_type]. The
-        // result instruction is the error_union_type; `endFunction` appends
-        // the break_inline targeting it.
-        try self.custom_ret_type_body.appendSlice(gpa, payload_body.items);
-        try self.custom_ret_type_body.append(gpa, error_union_inst);
-        self.custom_ret_type_result = error_union_inst;
+        try self.setComposedReturnType(payload_body.items, error_union_inst);
     }
 
     /// Emit a short-circuit boolean AND: if `lhs` is true, evaluate the rhs
@@ -6172,6 +6164,31 @@ test "FuncBody: a reserved block joins breaks from nested branch bodies" {
     }
     try std.testing.expectEqual(@as(usize, 2), breaks_to_block);
 
+    try builder.endFunction(body);
+}
+
+test "FuncBody: an optional return type wraps a tuple payload" {
+    var builder = try Builder.init(std.testing.allocator);
+    defer builder.deinit();
+    const body = try builder.beginFunction("maybe_pair", .void);
+
+    try body.setTupleReturnType(&.{ .i64_type, .bool_type });
+    const tuple_inst = body.tuple_ret_type_inst.?;
+    try body.setOptionalReturnType();
+
+    // The return type is `?struct { i64, bool }`: one optional_type whose
+    // operand is the tuple type, produced in the same return-type body.
+    var optional_insts: usize = 0;
+    for (builder.tags.items, builder.data.items) |tag, data| {
+        if (tag != @intFromEnum(Zir.Inst.Tag.optional_type)) continue;
+        optional_insts += 1;
+        try std.testing.expectEqual(Builder.instRef(tuple_inst), data.un_node.operand);
+    }
+    try std.testing.expectEqual(@as(usize, 1), optional_insts);
+    try std.testing.expect(std.mem.indexOfScalar(u32, body.custom_ret_type_body.items, tuple_inst) != null);
+
+    const null_ref = Zir.Inst.Ref.null_value;
+    try body.addRetNode(null_ref);
     try builder.endFunction(body);
 }
 
