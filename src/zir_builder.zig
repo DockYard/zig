@@ -1281,10 +1281,10 @@ pub const Builder = struct {
     /// instruction with a cc slot — instead of the plain `func`
     /// instruction. Return types: void, a single Ref, or a custom
     /// instruction-computed body (via `setCustomReturnType`, e.g. an
-    /// optional-pointer return like `?*anyopaque`). The remaining
-    /// extended ret-ty encodings (error union, optional, imported,
-    /// union, tuple, decl_val) have no callconv consumer and are
-    /// rejected here rather than silently dropped.
+    /// optional-pointer return like `?*anyopaque`; the error-union and
+    /// optional wraps also compose through the custom body). The remaining
+    /// extended ret-ty encodings (imported, union, tuple, decl_val) have no
+    /// callconv consumer and are rejected here rather than silently dropped.
     fn endFunctionFancy(self: *Builder, body: *FuncBody) !void {
         std.debug.assert(self.active_body == body);
         std.debug.assert(body.cc != null);
@@ -2871,11 +2871,6 @@ pub const FuncBody = struct {
     /// endFunction will emit a ret_ty body containing the error_union_type
     /// instruction and a break_inline.
     error_union_ret_type_inst: ?u32 = null,
-    /// When set, the function returns an optional type (?T).
-    /// endFunction will emit a ret_ty body containing the optional_type
-    /// instruction and a break_inline. Distinct from error_union_ret_type_inst
-    /// so that `error!?T` and `?error!T` can be expressed independently
-    /// (the previous code aliased both to the same field).
     /// When set, the function returns a type resolved via @import + field access.
     /// endFunction will emit a ret_ty body containing [import, field_ptr_load, break_inline].
     imported_ret_type_inst: ?u32 = null,
@@ -5321,6 +5316,10 @@ pub const FuncBody = struct {
     /// complex payload (a `?struct { ... }` became `?u0`). Must be called
     /// AFTER the payload return type is set.
     pub fn setOptionalReturnType(self: *FuncBody) !void {
+        // An inferred (generic) return type already absorbs the optional:
+        // the body's `return null` and value returns resolve to `?T`. There
+        // is no payload type to wrap -- composing would wrap `u0`.
+        if (self.is_generic_return) return;
         const gpa = self.builder.gpa;
         var payload_body: std.ArrayListUnmanaged(u32) = .empty;
         defer payload_body.deinit(gpa);
@@ -6189,6 +6188,26 @@ test "FuncBody: an optional return type wraps a tuple payload" {
 
     const null_ref = Zir.Inst.Ref.null_value;
     try body.addRetNode(null_ref);
+    try builder.endFunction(body);
+}
+
+test "FuncBody: an optional over an inferred return type stays inferred" {
+    var builder = try Builder.init(std.testing.allocator);
+    defer builder.deinit();
+    const body = try builder.beginFunction("maybe_inferred", .void);
+
+    body.clearReturnTypeState();
+    body.is_generic_return = true;
+    try body.setOptionalReturnType();
+
+    // Still inferred -- no optional_type over a placeholder payload.
+    try std.testing.expect(body.is_generic_return);
+    try std.testing.expectEqual(@as(?u32, null), body.custom_ret_type_result);
+    for (builder.tags.items) |tag| {
+        try std.testing.expect(tag != @intFromEnum(Zir.Inst.Tag.optional_type));
+    }
+
+    try body.addRetNode(Zir.Inst.Ref.null_value);
     try builder.endFunction(body);
 }
 
