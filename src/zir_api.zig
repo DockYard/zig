@@ -9384,3 +9384,147 @@ test "P0-07 task 474 instruction append remains transactional across OOM and ret
     );
     try std.testing.expectEqual(expected_payload, observed_payload);
 }
+
+// ---------------------------------------------------------------------------
+// CD-03: malformed ZIR is a compile error, never a Sema panic
+//
+// A ZIR producer other than AstGen can hand Sema ZIR that breaks the ZIR
+// contract. Each test below builds one measured malformed shape through the
+// builder API and requires the update to fail with a diagnostic that names
+// the malformed reference or body, instead of panicking inside Sema.
+// ---------------------------------------------------------------------------
+
+/// Require that `zir_compilation_update` fails and that one of its error
+/// messages contains every string in `expected_fragments`.
+fn cd03ExpectUpdateFailsWith(ctx: *ZirContext, expected_fragments: []const []const u8) !void {
+    try std.testing.expect(zir_compilation_update(ctx) != 0);
+    var error_bundle = try ctx.compilation.getAllErrorsAlloc();
+    defer error_bundle.deinit(ctx.gpa);
+    for (error_bundle.getMessages()) |message_index| {
+        const message = error_bundle.nullTerminatedString(error_bundle.getErrorMessage(message_index).msg);
+        for (expected_fragments) |fragment| {
+            if (std.mem.indexOf(u8, message, fragment) == null) break;
+        } else return;
+    }
+    for (error_bundle.getMessages()) |message_index| {
+        std.debug.print("CD-03: update error: {s}\n", .{
+            error_bundle.nullTerminatedString(error_bundle.getErrorMessage(message_index).msg),
+        });
+    }
+    return error.TestExpectedErrorMessageMissing;
+}
+
+/// Inject a module whose struct `Slots` has one field, `slot`, typed by a
+/// function-pointer type. The tuple type `struct { u8, u16 }` it uses is
+/// emitted untracked and only placed into the field's type body AFTER the
+/// function-pointer type, so the function type names an instruction Sema has
+/// not analyzed yet. `tuple_is_return` selects whether the tuple is the
+/// function's return type (Sema's `zirFunc` path) or its parameter type (the
+/// `zirParam` path). A comptime `@offsetOf(Slots, "slot")` forces the layout.
+fn cd03InjectForwardReferencingSlot(ctx: *ZirContext, module_name: [*:0]const u8, tuple_is_return: bool) !void {
+    const module_builder = zir_builder_create() orelse return error.Unexpected;
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_decl(module_builder, "Slots".ptr, "Slots".len));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_field_body(module_builder, "slot".ptr, "slot".len));
+    const tuple_fields = [_]u32{ @intFromEnum(Zir.Inst.Ref.u8_type), @intFromEnum(Zir.Inst.Ref.u16_type) };
+    const tuple_type = zir_builder_emit_tuple_decl_untracked(module_builder, &tuple_fields, tuple_fields.len);
+    try std.testing.expect(tuple_type != 0xFFFFFFFF);
+    const slot_type = if (tuple_is_return) slot_type: {
+        break :slot_type zir_builder_emit_func_ptr_type(module_builder, &[_]u32{}, 0, tuple_type);
+    } else slot_type: {
+        const params = [_]u32{tuple_type};
+        break :slot_type zir_builder_emit_func_ptr_type(module_builder, &params, params.len, @intFromEnum(Zir.Inst.Ref.void_type));
+    };
+    try std.testing.expect(slot_type != 0xFFFFFFFF);
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_track_body_inst(module_builder, zir_builder_ref_to_inst_index(module_builder, tuple_type)));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_named_struct_field_body(module_builder, slot_type));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_named_struct_decl(module_builder));
+
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_comptime_decl(module_builder));
+    const slots_ref = zir_builder_emit_decl_val(module_builder, "Slots".ptr, "Slots".len);
+    try std.testing.expect(slots_ref != 0xFFFFFFFF);
+    try std.testing.expect(zir_builder_emit_offset_of(module_builder, slots_ref, "slot") != 0xFFFFFFFF);
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_comptime_decl(module_builder));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_inject_struct(module_builder, ctx, module_name));
+}
+
+/// Add a root `main` that imports `module_name` and names its `Slots` type.
+fn cd03AddMainImporting(ctx: *ZirContext, allocator: Allocator, module_name: []const u8) !void {
+    var builder = try zir_builder.Builder.init(allocator);
+    defer builder.deinit();
+    const main_body = try builder.beginFunction("main", .void);
+    const module_ref = try main_body.addImport(module_name);
+    _ = try main_body.addFieldPtrLoad(module_ref, "Slots");
+    try main_body.addRetImplicit();
+    try builder.endFunction(main_body);
+    try addZirFromFinalized(ctx, try builder.finalize());
+}
+
+test "CD-03 a function type whose return type is not yet analyzed is a compile error" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = try p008Setup(allocator, io, &tmp, "cd03_forward_return");
+    defer env.restore(io);
+    defer zir_compilation_destroy(env.ctx);
+
+    try cd03InjectForwardReferencingSlot(env.ctx, "Cd03ForwardReturnMod", true);
+    try cd03AddMainImporting(env.ctx, allocator, "Cd03ForwardReturnMod");
+    try cd03ExpectUpdateFailsWith(env.ctx, &.{ "malformed ZIR", "(extended)", "not in scope" });
+}
+
+test "CD-03 a function type whose parameter type is not yet analyzed is a compile error" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = try p008Setup(allocator, io, &tmp, "cd03_forward_param");
+    defer env.restore(io);
+    defer zir_compilation_destroy(env.ctx);
+
+    try cd03InjectForwardReferencingSlot(env.ctx, "Cd03ForwardParamMod", false);
+    try cd03AddMainImporting(env.ctx, allocator, "Cd03ForwardParamMod");
+    try cd03ExpectUpdateFailsWith(env.ctx, &.{ "malformed ZIR", "(extended)", "not in scope" });
+}
+
+test "CD-03 a runtime branch body that falls off its end is a compile error" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = try p008Setup(allocator, io, &tmp, "cd03_unterminated_branch");
+    defer env.restore(io);
+    defer zir_compilation_destroy(env.ctx);
+    // Registering a struct back-fills every module root's `sub_file_path`
+    // (see `addStructImpl`); without one, resolving the panic handler for
+    // the runtime safety checks this program needs reads an undefined path.
+    try stageTrustedStructSource(env.ctx, "cd03_support", "pub fn noop() void {}\n");
+
+    var builder = try zir_builder.Builder.init(allocator);
+    defer builder.deinit();
+
+    //   fn pick(flag: bool) void { if (flag) {} else { 7 <no terminator> } }
+    //
+    // The else body is declared noreturn, so the builder adds no `break`,
+    // but its only instruction is an integer: control runs off its end.
+    {
+        const body = try builder.beginFunction("pick", .void);
+        const flag = try body.addParam("flag", .bool_type);
+        try builder.beginCapture(body);
+        _ = try body.addInt(7);
+        const else_body = try allocator.dupe(u32, builder.endCapture(body));
+        defer allocator.free(else_body);
+        _ = try body.addIfElseWithBodies(flag, &.{}, .void_value, else_body, .void_value, false, true);
+        try body.addRetImplicit();
+        try builder.endFunction(body);
+    }
+    {
+        const body = try builder.beginFunction("main", .void);
+        _ = try body.addCall("pick", &.{.bool_true});
+        try body.addRetImplicit();
+        try builder.endFunction(body);
+    }
+    try addZirFromFinalized(env.ctx, try builder.finalize());
+
+    try cd03ExpectUpdateFailsWith(env.ctx, &.{ "malformed ZIR", "control reaches the end of a 1-instruction body", "(int)" });
+}
