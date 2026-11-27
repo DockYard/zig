@@ -9414,28 +9414,20 @@ fn cd03ExpectUpdateFailsWith(ctx: *ZirContext, expected_fragments: []const []con
     return error.TestExpectedErrorMessageMissing;
 }
 
-/// Inject a module whose struct `Slots` has one field, `slot`, typed by a
-/// function-pointer type. The tuple type `struct { u8, u16 }` it uses is
-/// emitted untracked and only placed into the field's type body AFTER the
-/// function-pointer type, so the function type names an instruction Sema has
-/// not analyzed yet. `tuple_is_return` selects whether the tuple is the
-/// function's return type (Sema's `zirFunc` path) or its parameter type (the
-/// `zirParam` path). A comptime `@offsetOf(Slots, "slot")` forces the layout.
-fn cd03InjectForwardReferencingSlot(ctx: *ZirContext, module_name: [*:0]const u8, tuple_is_return: bool) !void {
+/// Inject a module whose struct `Slots` has one field, `slot`. The field's
+/// type body is whatever `emitFieldBody(context, module_builder)` emits; it
+/// returns the ref that ends the body. A comptime `@offsetOf(Slots, "slot")`
+/// forces the layout so Sema analyzes the field body.
+fn cd03InjectSlotsStruct(
+    ctx: *ZirContext,
+    module_name: [*:0]const u8,
+    context: anytype,
+    comptime emitFieldBody: fn (@TypeOf(context), *ZirBuilderHandle) anyerror!u32,
+) !void {
     const module_builder = zir_builder_create() orelse return error.Unexpected;
     try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_decl(module_builder, "Slots".ptr, "Slots".len));
     try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_field_body(module_builder, "slot".ptr, "slot".len));
-    const tuple_fields = [_]u32{ @intFromEnum(Zir.Inst.Ref.u8_type), @intFromEnum(Zir.Inst.Ref.u16_type) };
-    const tuple_type = zir_builder_emit_tuple_decl_untracked(module_builder, &tuple_fields, tuple_fields.len);
-    try std.testing.expect(tuple_type != 0xFFFFFFFF);
-    const slot_type = if (tuple_is_return) slot_type: {
-        break :slot_type zir_builder_emit_func_ptr_type(module_builder, &[_]u32{}, 0, tuple_type);
-    } else slot_type: {
-        const params = [_]u32{tuple_type};
-        break :slot_type zir_builder_emit_func_ptr_type(module_builder, &params, params.len, @intFromEnum(Zir.Inst.Ref.void_type));
-    };
-    try std.testing.expect(slot_type != 0xFFFFFFFF);
-    try std.testing.expectEqual(@as(i32, 0), zir_builder_track_body_inst(module_builder, zir_builder_ref_to_inst_index(module_builder, tuple_type)));
+    const slot_type = try emitFieldBody(context, module_builder);
     try std.testing.expectEqual(@as(i32, 0), zir_builder_end_named_struct_field_body(module_builder, slot_type));
     try std.testing.expectEqual(@as(i32, 0), zir_builder_end_named_struct_decl(module_builder));
 
@@ -9445,6 +9437,32 @@ fn cd03InjectForwardReferencingSlot(ctx: *ZirContext, module_name: [*:0]const u8
     try std.testing.expect(zir_builder_emit_offset_of(module_builder, slots_ref, "slot") != 0xFFFFFFFF);
     try std.testing.expectEqual(@as(i32, 0), zir_builder_end_comptime_decl(module_builder));
     try std.testing.expectEqual(@as(i32, 0), zir_builder_inject_struct(module_builder, ctx, module_name));
+}
+
+/// Inject a module whose struct `Slots` has one field, `slot`, typed by a
+/// function-pointer type. The tuple type `struct { u8, u16 }` it uses is
+/// emitted untracked and only placed into the field's type body AFTER the
+/// function-pointer type, so the function type names an instruction Sema has
+/// not analyzed yet. `tuple_is_return` selects whether the tuple is the
+/// function's return type (Sema's `zirFunc` path) or its parameter type (the
+/// `zirParam` path).
+fn cd03InjectForwardReferencingSlot(ctx: *ZirContext, module_name: [*:0]const u8, tuple_is_return: bool) !void {
+    try cd03InjectSlotsStruct(ctx, module_name, tuple_is_return, struct {
+        fn emit(tuple_is_return_arg: bool, module_builder: *ZirBuilderHandle) anyerror!u32 {
+            const tuple_fields = [_]u32{ @intFromEnum(Zir.Inst.Ref.u8_type), @intFromEnum(Zir.Inst.Ref.u16_type) };
+            const tuple_type = zir_builder_emit_tuple_decl_untracked(module_builder, &tuple_fields, tuple_fields.len);
+            try std.testing.expect(tuple_type != 0xFFFFFFFF);
+            const slot_type = if (tuple_is_return_arg) slot_type: {
+                break :slot_type zir_builder_emit_func_ptr_type(module_builder, &[_]u32{}, 0, tuple_type);
+            } else slot_type: {
+                const params = [_]u32{tuple_type};
+                break :slot_type zir_builder_emit_func_ptr_type(module_builder, &params, params.len, @intFromEnum(Zir.Inst.Ref.void_type));
+            };
+            try std.testing.expect(slot_type != 0xFFFFFFFF);
+            try std.testing.expectEqual(@as(i32, 0), zir_builder_track_body_inst(module_builder, zir_builder_ref_to_inst_index(module_builder, tuple_type)));
+            return slot_type;
+        }
+    }.emit);
 }
 
 /// Add a root `main` that imports `module_name` and names its `Slots` type.
@@ -9531,31 +9549,24 @@ test "CD-03 a runtime branch body that falls off its end is a compile error" {
 
 /// Inject a module whose struct `Slots` has one field, `slot`, typed by a
 /// function-pointer type whose return type is `return_type_ref`, and that
-/// tracks `extra_tracked_inst` (when given) into the field's type body. A
-/// comptime `@offsetOf(Slots, "slot")` forces the layout.
+/// tracks `extra_tracked_inst` (when given) into the field's type body.
 fn cd03InjectSlotWithRawFieldBody(
     ctx: *ZirContext,
     module_name: [*:0]const u8,
     return_type_ref: u32,
     extra_tracked_inst: ?u32,
 ) !void {
-    const module_builder = zir_builder_create() orelse return error.Unexpected;
-    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_decl(module_builder, "Slots".ptr, "Slots".len));
-    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_field_body(module_builder, "slot".ptr, "slot".len));
-    const slot_type = zir_builder_emit_func_ptr_type(module_builder, &[_]u32{}, 0, return_type_ref);
-    try std.testing.expect(slot_type != 0xFFFFFFFF);
-    if (extra_tracked_inst) |inst_index| {
-        try std.testing.expectEqual(@as(i32, 0), zir_builder_track_body_inst(module_builder, inst_index));
-    }
-    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_named_struct_field_body(module_builder, slot_type));
-    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_named_struct_decl(module_builder));
-
-    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_comptime_decl(module_builder));
-    const slots_ref = zir_builder_emit_decl_val(module_builder, "Slots".ptr, "Slots".len);
-    try std.testing.expect(slots_ref != 0xFFFFFFFF);
-    try std.testing.expect(zir_builder_emit_offset_of(module_builder, slots_ref, "slot") != 0xFFFFFFFF);
-    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_comptime_decl(module_builder));
-    try std.testing.expectEqual(@as(i32, 0), zir_builder_inject_struct(module_builder, ctx, module_name));
+    const Config = struct { return_type_ref: u32, extra_tracked_inst: ?u32 };
+    try cd03InjectSlotsStruct(ctx, module_name, Config{ .return_type_ref = return_type_ref, .extra_tracked_inst = extra_tracked_inst }, struct {
+        fn emit(config: Config, module_builder: *ZirBuilderHandle) anyerror!u32 {
+            const slot_type = zir_builder_emit_func_ptr_type(module_builder, &[_]u32{}, 0, config.return_type_ref);
+            try std.testing.expect(slot_type != 0xFFFFFFFF);
+            if (config.extra_tracked_inst) |inst_index| {
+                try std.testing.expectEqual(@as(i32, 0), zir_builder_track_body_inst(module_builder, inst_index));
+            }
+            return slot_type;
+        }
+    }.emit);
 }
 
 test "CD-03 a runtime branch body with no instructions is a compile error" {
@@ -9602,7 +9613,7 @@ test "CD-03 an operand past the end of the ZIR is a compile error" {
     const past_the_end_ref: u32 = @as(u32, Zir.Inst.Ref.static_len) + 1_000_000;
     try cd03InjectSlotWithRawFieldBody(env.ctx, "Cd03OperandPastEndMod", past_the_end_ref, null);
     try cd03AddMainImporting(env.ctx, allocator, "Cd03OperandPastEndMod");
-    try cd03ExpectUpdateFailsWith(env.ctx, &.{ "malformed ZIR", "but the ZIR has only" });
+    try cd03ExpectUpdateFailsWith(env.ctx, &.{ "malformed ZIR", "an operand references instruction %1000000" });
 }
 
 // The builder does not range-check `zir_builder_track_body_inst`, so a body
