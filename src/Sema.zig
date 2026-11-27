@@ -1172,8 +1172,8 @@ fn analyzeBodyInner(
             // `unreachable`, or a call that does not return), so this ZIR is
             // malformed.
             const last_inst = body[body.len - 1];
-            return sema.fail(block, block.nodeOffset(.zero), "malformed ZIR: control reaches the end of a {d}-instruction body whose last instruction, %{d} ({s}), is not noreturn; every body must end in a noreturn instruction", .{
-                body.len, @intFromEnum(last_inst), @tagName(tags[@intFromEnum(last_inst)]),
+            return sema.fail(block, block.nodeOffset(.zero), "malformed ZIR: control reaches the end of a {d}-instruction body whose last instruction, %{d} ({f}), is not noreturn; every body must end in a noreturn instruction", .{
+                body.len, @intFromEnum(last_inst), sema.zirInstLabel(last_inst),
             });
         }
         crash_info.setBodyIndex(i);
@@ -2085,9 +2085,30 @@ fn failWithUnanalyzedZirReference(sema: *Sema, block: *Block, referenced: Zir.In
             @intFromEnum(referenced), tags.len,
         });
     }
-    return sema.fail(block, src, "malformed ZIR: an operand references instruction %{d} ({s}), which is not in scope: it is not an earlier instruction of the body being analyzed or of a body enclosing it", .{
-        @intFromEnum(referenced), @tagName(tags[@intFromEnum(referenced)]),
+    return sema.fail(block, src, "malformed ZIR: an operand references instruction %{d} ({f}), which is not in scope: it is not an earlier instruction of the body being analyzed or of a body enclosing it", .{
+        @intFromEnum(referenced), sema.zirInstLabel(referenced),
     });
+}
+
+/// Names a ZIR instruction in a diagnostic: its tag, and for an `extended`
+/// instruction also its opcode, because `extended` alone says nothing.
+const ZirInstLabel = struct {
+    tag: Zir.Inst.Tag,
+    extended_opcode: Zir.Inst.Extended,
+
+    pub fn format(label: ZirInstLabel, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.writeAll(@tagName(label.tag));
+        if (label.tag == .extended) try writer.print(" {s}", .{@tagName(label.extended_opcode)});
+    }
+};
+
+fn zirInstLabel(sema: *Sema, inst: Zir.Inst.Index) ZirInstLabel {
+    const index = @intFromEnum(inst);
+    const tag = sema.code.instructions.items(.tag)[index];
+    return .{
+        .tag = tag,
+        .extended_opcode = if (tag == .extended) sema.code.instructions.items(.data)[index].extended.opcode else undefined,
+    };
 }
 
 fn resolveConstBool(
