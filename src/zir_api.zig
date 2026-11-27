@@ -9470,7 +9470,7 @@ test "CD-03 a function type whose return type is not yet analyzed is a compile e
 
     try cd03InjectForwardReferencingSlot(env.ctx, "Cd03ForwardReturnMod", true);
     try cd03AddMainImporting(env.ctx, allocator, "Cd03ForwardReturnMod");
-    try cd03ExpectUpdateFailsWith(env.ctx, &.{ "malformed ZIR", "(extended)", "not in scope" });
+    try cd03ExpectUpdateFailsWith(env.ctx, &.{ "malformed ZIR", "(extended tuple_decl)", "not in scope" });
 }
 
 test "CD-03 a function type whose parameter type is not yet analyzed is a compile error" {
@@ -9484,7 +9484,7 @@ test "CD-03 a function type whose parameter type is not yet analyzed is a compil
 
     try cd03InjectForwardReferencingSlot(env.ctx, "Cd03ForwardParamMod", false);
     try cd03AddMainImporting(env.ctx, allocator, "Cd03ForwardParamMod");
-    try cd03ExpectUpdateFailsWith(env.ctx, &.{ "malformed ZIR", "(extended)", "not in scope" });
+    try cd03ExpectUpdateFailsWith(env.ctx, &.{ "malformed ZIR", "(extended tuple_decl)", "not in scope" });
 }
 
 test "CD-03 a runtime branch body that falls off its end is a compile error" {
@@ -9527,4 +9527,96 @@ test "CD-03 a runtime branch body that falls off its end is a compile error" {
     try addZirFromFinalized(env.ctx, try builder.finalize());
 
     try cd03ExpectUpdateFailsWith(env.ctx, &.{ "malformed ZIR", "control reaches the end of a 1-instruction body", "(int)" });
+}
+
+/// Inject a module whose struct `Slots` has one field, `slot`, typed by a
+/// function-pointer type whose return type is `return_type_ref`, and that
+/// tracks `extra_tracked_inst` (when given) into the field's type body. A
+/// comptime `@offsetOf(Slots, "slot")` forces the layout.
+fn cd03InjectSlotWithRawFieldBody(
+    ctx: *ZirContext,
+    module_name: [*:0]const u8,
+    return_type_ref: u32,
+    extra_tracked_inst: ?u32,
+) !void {
+    const module_builder = zir_builder_create() orelse return error.Unexpected;
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_decl(module_builder, "Slots".ptr, "Slots".len));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_field_body(module_builder, "slot".ptr, "slot".len));
+    const slot_type = zir_builder_emit_func_ptr_type(module_builder, &[_]u32{}, 0, return_type_ref);
+    try std.testing.expect(slot_type != 0xFFFFFFFF);
+    if (extra_tracked_inst) |inst_index| {
+        try std.testing.expectEqual(@as(i32, 0), zir_builder_track_body_inst(module_builder, inst_index));
+    }
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_named_struct_field_body(module_builder, slot_type));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_named_struct_decl(module_builder));
+
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_comptime_decl(module_builder));
+    const slots_ref = zir_builder_emit_decl_val(module_builder, "Slots".ptr, "Slots".len);
+    try std.testing.expect(slots_ref != 0xFFFFFFFF);
+    try std.testing.expect(zir_builder_emit_offset_of(module_builder, slots_ref, "slot") != 0xFFFFFFFF);
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_comptime_decl(module_builder));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_inject_struct(module_builder, ctx, module_name));
+}
+
+test "CD-03 a runtime branch body with no instructions is a compile error" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = try p008Setup(allocator, io, &tmp, "cd03_empty_branch");
+    defer env.restore(io);
+    defer zir_compilation_destroy(env.ctx);
+    try stageTrustedStructSource(env.ctx, "cd03_support", "pub fn noop() void {}\n");
+
+    var builder = try zir_builder.Builder.init(allocator);
+    defer builder.deinit();
+
+    //   fn pick(flag: bool) void { if (flag) {} else { <empty, declared noreturn> } }
+    {
+        const body = try builder.beginFunction("pick", .void);
+        const flag = try body.addParam("flag", .bool_type);
+        _ = try body.addIfElseWithBodies(flag, &.{}, .void_value, &.{}, .void_value, false, true);
+        try body.addRetImplicit();
+        try builder.endFunction(body);
+    }
+    {
+        const body = try builder.beginFunction("main", .void);
+        _ = try body.addCall("pick", &.{.bool_true});
+        try body.addRetImplicit();
+        try builder.endFunction(body);
+    }
+    try addZirFromFinalized(env.ctx, try builder.finalize());
+
+    try cd03ExpectUpdateFailsWith(env.ctx, &.{ "malformed ZIR", "a body has no instructions" });
+}
+
+test "CD-03 an operand past the end of the ZIR is a compile error" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = try p008Setup(allocator, io, &tmp, "cd03_operand_past_end");
+    defer env.restore(io);
+    defer zir_compilation_destroy(env.ctx);
+
+    const past_the_end_ref: u32 = @as(u32, Zir.Inst.Ref.static_len) + 1_000_000;
+    try cd03InjectSlotWithRawFieldBody(env.ctx, "Cd03OperandPastEndMod", past_the_end_ref, null);
+    try cd03AddMainImporting(env.ctx, allocator, "Cd03OperandPastEndMod");
+    try cd03ExpectUpdateFailsWith(env.ctx, &.{ "malformed ZIR", "but the ZIR has only" });
+}
+
+// The builder does not range-check `zir_builder_track_body_inst`, so a body
+// entry past the end of the ZIR reaches Sema; the Sema check is the only one.
+test "CD-03 a body entry past the end of the ZIR is a compile error" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = try p008Setup(allocator, io, &tmp, "cd03_body_entry_past_end");
+    defer env.restore(io);
+    defer zir_compilation_destroy(env.ctx);
+
+    try cd03InjectSlotWithRawFieldBody(env.ctx, "Cd03BodyEntryPastEndMod", @intFromEnum(Zir.Inst.Ref.void_type), 1_000_000);
+    try cd03AddMainImporting(env.ctx, allocator, "Cd03BodyEntryPastEndMod");
+    try cd03ExpectUpdateFailsWith(env.ctx, &.{ "malformed ZIR", "names instruction %1000000", "but the ZIR has only" });
 }
