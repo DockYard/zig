@@ -24,6 +24,15 @@ fn expectEqualHex(comptime hex: []const u8, actual: []const u8) !void {
 // Private key parser
 // ==========================================================================
 
+test "Server.Options holds the private key by reference: an options value carries no key bytes" {
+    // An `Options` value is built on the caller's stack for every handshake;
+    // holding the key by value would leave a copy of the long-lived secret in
+    // that frame, which the caller cannot reliably scrub (the compiler may make
+    // its own temporaries). The caller keeps the key in one place it scrubs
+    // itself, and the handshake reads it there.
+    try testing.expect(@FieldType(Server.Options, "private_key") == *const PrivateKey);
+}
+
 test "PrivateKey: P-256 PKCS#8 parses and matches certificate" {
     const pk = try PrivateKey.fromPem(fx.p256_key_pkcs8_pem);
     try testing.expectEqual(tls.SignatureScheme.ecdsa_secp256r1_sha256, pk.scheme);
@@ -506,11 +515,13 @@ fn destroyPipe(gpa: std.mem.Allocator, p: *MemPipe) void {
 fn testServerOptions(cert_der: []const u8, key_pem: []const u8, write_buffer: []u8, read_buffer: []u8) !Server.Options {
     const S = struct {
         var cert_storage: [1]Certificate = undefined;
+        var key_storage: PrivateKey = undefined;
     };
     S.cert_storage[0] = .{ .buffer = cert_der, .index = 0 };
+    S.key_storage = try PrivateKey.fromPem(key_pem);
     return .{
         .cert_chain = &S.cert_storage,
-        .private_key = try PrivateKey.fromPem(key_pem),
+        .private_key = &S.key_storage,
         .write_buffer = write_buffer,
         .read_buffer = read_buffer,
         .entropy = &test_entropy,
@@ -927,7 +938,7 @@ fn serverMain(ctx: *ServerCtx) void {
     var prng = std.Random.DefaultPrng.init(0x5e2ce7);
     const opts: Server.Options = .{
         .cert_chain = &cert_storage,
-        .private_key = key,
+        .private_key = &key,
         .write_buffer = &wbuf,
         .read_buffer = &rbuf,
         .entropy = &test_entropy,
@@ -1086,7 +1097,7 @@ fn serverInitOnly(ctx: *InitOnlyCtx) void {
     var prng = std.Random.DefaultPrng.init(0x1417a1);
     const opts: Server.Options = .{
         .cert_chain = &cert_storage,
-        .private_key = key,
+        .private_key = &key,
         .write_buffer = &wbuf,
         .read_buffer = &rbuf,
         .entropy = &test_entropy,
@@ -1630,9 +1641,10 @@ test "config: RSA leaf key without a CSPRNG is rejected (TlsConfigInvalid)" {
     var wbuf: [tls.max_ciphertext_record_len]u8 = undefined;
     var rbuf: [tls.max_ciphertext_record_len]u8 = undefined;
     var cert_storage = [_]Certificate{.{ .buffer = &rfx.rsa2048_cert_der, .index = 0 }};
+    const key = try PrivateKey.fromPem(rfx.rsa2048_key_pkcs8_pem);
     const opts: Server.Options = .{
         .cert_chain = &cert_storage,
-        .private_key = try PrivateKey.fromPem(rfx.rsa2048_key_pkcs8_pem),
+        .private_key = &key,
         .write_buffer = &wbuf,
         .read_buffer = &rbuf,
         .entropy = &test_entropy,
@@ -1790,7 +1802,7 @@ fn flightServerMain(ctx: *FlightServerCtx) void {
     var prng = std.Random.DefaultPrng.init(0xf11647);
     const opts: Server.Options = .{
         .cert_chain = ctx.chain,
-        .private_key = key,
+        .private_key = &key,
         .write_buffer = &wbuf,
         .read_buffer = &rbuf,
         .entropy = &test_entropy,
@@ -2089,7 +2101,7 @@ fn expectOneByteOverReject(
     var prng = std.Random.DefaultPrng.init(0x0e17);
     const opts: Server.Options = .{
         .cert_chain = &chain_storage,
-        .private_key = key,
+        .private_key = &key,
         .write_buffer = &wbuf,
         .read_buffer = &rbuf,
         .entropy = &test_entropy,

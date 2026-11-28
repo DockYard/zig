@@ -100,8 +100,14 @@ pub const Options = struct {
     /// The server certificate chain, leaf first, each a DER-encoded X.509
     /// certificate. Only the leaf is used for authentication in this phase.
     cert_chain: []const Certificate,
-    /// The private key corresponding to the leaf certificate.
-    private_key: PrivateKey,
+    /// The private key corresponding to the leaf certificate, read IN PLACE:
+    /// `init` signs the CertificateVerify through this pointer and copies no
+    /// key material into its own frame or this options value. The caller keeps
+    /// the key in the one place it scrubs itself (an `Options` value lives on
+    /// the caller's stack for each handshake, where a by-value copy of the
+    /// long-lived secret, or a compiler temporary of it, would outlive the
+    /// handshake unscrubbed). Must stay valid for the whole `init` call.
+    private_key: *const PrivateKey,
     /// Application protocols offered by the server, in preference order. The
     /// server selects the first entry that also appears in the client's ALPN
     /// list and echoes it in EncryptedExtensions (RFC 7301).
@@ -472,13 +478,9 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Server 
                 si.bytes("TLS 1.3, server CertificateVerify\x00") catch unreachable;
                 si.bytes(&th) catch unreachable;
                 var sig_buf: [PrivateKey.max_signature_len]u8 = undefined;
-                // Sign from a local working copy of the private key and scrub it
-                // on block exit (after the signature is emitted below), so no
-                // private-key material lingers in this handshake stack frame —
-                // defense in depth independent of how the caller manages the key.
-                var signing_key = options.private_key;
-                defer crypto.secureZero(u8, mem.asBytes(&signing_key));
-                const sig = signing_key.sign(si.buf[0..si.len], &sig_buf, cert_scheme, .{ .random = options.random }) catch
+                // Sign through the caller's key in place: no copy of the
+                // private key is made in this handshake frame.
+                const sig = options.private_key.sign(si.buf[0..si.len], &sig_buf, cert_scheme, .{ .random = options.random }) catch
                     return error.TlsSignatureFailed;
 
                 const start = flight.len;

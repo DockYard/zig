@@ -386,7 +386,7 @@ fn runServer(
 
     const server_opts: Server.Options = .{
         .cert_chain = chain,
-        .private_key = key,
+        .private_key = &key,
         .alpn_protocols = opts.alpnSlice(),
         .write_buffer = tls_wbuf,
         .read_buffer = tls_rbuf,

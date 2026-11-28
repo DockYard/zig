@@ -142,22 +142,24 @@ pub fn sign(
     scheme: tls.SignatureScheme,
     sign_options: SignOptions,
 ) SignError![]const u8 {
+    // Each arm captures the key pair BY POINTER, so `sign` makes no copy of
+    // the secret key in its own frame.
     switch (pk.key) {
-        .ecdsa_p256 => |kp| {
+        .ecdsa_p256 => |*kp| {
             const signature = kp.sign(msg, null) catch return error.SignatureFailed;
             var der_buf: [EcdsaP256.Signature.der_encoded_length_max]u8 = undefined;
             const encoded = signature.toDer(&der_buf);
             @memcpy(out[0..encoded.len], encoded);
             return out[0..encoded.len];
         },
-        .ecdsa_p384 => |kp| {
+        .ecdsa_p384 => |*kp| {
             const signature = kp.sign(msg, null) catch return error.SignatureFailed;
             var der_buf: [EcdsaP384.Signature.der_encoded_length_max]u8 = undefined;
             const encoded = signature.toDer(&der_buf);
             @memcpy(out[0..encoded.len], encoded);
             return out[0..encoded.len];
         },
-        .ed25519 => |kp| {
+        .ed25519 => |*kp| {
             const signature = kp.sign(msg, null) catch return error.SignatureFailed;
             const encoded = signature.toBytes();
             @memcpy(out[0..encoded.len], &encoded);
