@@ -39,6 +39,12 @@ const array = tls.array;
 
 pub const PrivateKey = @import("PrivateKey.zig");
 
+test {
+    // The private key's own cells (its stack-residue audits reach its private
+    // helpers, so they live in its file).
+    _ = PrivateKey;
+}
+
 /// The encrypted stream from the client to the server. Bytes are pulled from
 /// here via `reader`. Asserted to have capacity at least `min_buffer_len`.
 input: *Reader,

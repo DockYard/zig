@@ -340,11 +340,16 @@ fn rsaBlindingInverse(key: *const RsaKey, r: RsaFe) SignError!RsaFe {
     // carry/borrow propagate from index 0 upward. Four extra bytes absorb the
     // <=32-bit multiplier's carry; the buffer is zero-filled beyond that so the
     // fixed exponent length leaks nothing about the value.
+    // Both buffers hold the private key (`ed_le` gives `d` by one division)
+    // and live on the caller's stack, which may be a pooled stack a later
+    // tenant reuses: scrub them on every exit.
     var d_le: [rsa_max_modulus_bytes]u8 = undefined;
+    defer std.crypto.secureZero(u8, &d_le);
     key.d.toBytes(d_le[0..modulus_len], .little) catch return error.SignatureFailed;
 
     const exp_len = modulus_len + 5;
     var ed_le = [_]u8{0} ** (rsa_max_modulus_bytes + 8);
+    defer std.crypto.secureZero(u8, &ed_le);
     var carry: u64 = 0;
     for (0..modulus_len) |i| {
         const product = @as(u64, d_le[i]) * key.e + carry;
@@ -449,7 +454,10 @@ pub fn fromPem(pem: []const u8) ParseError!PrivateKey {
     const body_end = mem.indexOfPos(u8, pem, body_start, end_marker) orelse return error.MissingPemMarker;
 
     const decoder = std.base64.standard.decoderWithIgnore(" \t\r\n");
+    // The decoded key, on the caller's stack: scrubbed on every exit, once the
+    // parsed key has been copied out of it.
     var der_buf: [max_der_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &der_buf);
     const der_len = decoder.decode(&der_buf, pem[body_start..body_end]) catch
         return error.InvalidPemBase64;
 
@@ -495,7 +503,7 @@ fn parsePkcs8(bytes: []const u8) ParseError!PrivateKey {
         const inner = try element(bytes, private_key.slice.start, .octetstring, .primitive);
         const seed = bytes[inner.slice.start..inner.slice.end];
         if (seed.len != Ed25519.KeyPair.seed_length) return error.MalformedPrivateKey;
-        return ed25519FromSeed(seed[0..Ed25519.KeyPair.seed_length].*);
+        return ed25519FromSeed(seed[0..Ed25519.KeyPair.seed_length]);
     }
     if (mem.eql(u8, alg_oid_bytes, oid_rsa_encryption)) {
         // privateKey ::= OCTET STRING wrapping a PKCS#1 RSAPrivateKey.
@@ -548,8 +556,11 @@ fn parsePkcs1Rsa(bytes: []const u8) ParseError!PrivateKey {
     for (public_exp_bytes) |b| e = (e << 8) | b;
     if (e < 3 or e & 1 == 0) return error.MalformedPrivateKey;
 
-    // Private exponent d, reduced into the field: 0 < d < n.
-    const d = RsaFe.fromBytes(n, private_exp_bytes, .big) catch return error.MalformedPrivateKey;
+    // Private exponent d, reduced into the field: 0 < d < n. The local is a
+    // copy of the key on the caller's stack: scrubbed once the result has been
+    // copied out.
+    var d = RsaFe.fromBytes(n, private_exp_bytes, .big) catch return error.MalformedPrivateKey;
+    defer std.crypto.secureZero(u8, mem.asBytes(&d));
     if (d.isZero()) return error.MalformedPrivateKey;
 
     return .{
@@ -626,14 +637,20 @@ fn ecdsaFromScalar(
         const extra = scalar.len - len;
         for (scalar[0..extra]) |b| if (b != 0) return error.MalformedPrivateKey;
     }
+    // The scalar, its secret key and its key pair are copies of the private key
+    // on the caller's stack: scrub each on every exit, after the result has
+    // been copied out.
     var fixed = [_]u8{0} ** len;
+    defer std.crypto.secureZero(u8, &fixed);
     if (scalar.len >= len) {
         @memcpy(&fixed, scalar[scalar.len - len ..][0..len]);
     } else {
         @memcpy(fixed[len - scalar.len ..], scalar);
     }
-    const secret_key = Scheme.SecretKey.fromBytes(fixed) catch return error.InvalidPrivateKey;
-    const key_pair = Scheme.KeyPair.fromSecretKey(secret_key) catch return error.InvalidPrivateKey;
+    var secret_key = Scheme.SecretKey.fromBytes(fixed) catch return error.InvalidPrivateKey;
+    defer std.crypto.secureZero(u8, mem.asBytes(&secret_key));
+    var key_pair = Scheme.KeyPair.fromSecretKey(secret_key) catch return error.InvalidPrivateKey;
+    defer std.crypto.secureZero(u8, mem.asBytes(&key_pair));
     return switch (tag_template) {
         .ecdsa_p256 => .{ .scheme = scheme, .key = .{ .ecdsa_p256 = key_pair } },
         .ecdsa_p384 => .{ .scheme = scheme, .key = .{ .ecdsa_p384 = key_pair } },
@@ -641,8 +658,12 @@ fn ecdsaFromScalar(
     };
 }
 
-fn ed25519FromSeed(seed: [Ed25519.KeyPair.seed_length]u8) ParseError!PrivateKey {
-    const key_pair = Ed25519.KeyPair.generateDeterministic(seed) catch return error.InvalidPrivateKey;
+/// The seed is read through a pointer into the caller's (scrubbed) DER buffer
+/// rather than copied into this frame, and the local key pair is scrubbed once
+/// the result has been copied out.
+fn ed25519FromSeed(seed: *const [Ed25519.KeyPair.seed_length]u8) ParseError!PrivateKey {
+    var key_pair = Ed25519.KeyPair.generateDeterministic(seed.*) catch return error.InvalidPrivateKey;
+    defer std.crypto.secureZero(u8, mem.asBytes(&key_pair));
     return .{ .scheme = .ed25519, .key = .{ .ed25519 = key_pair } };
 }
 
@@ -677,20 +698,21 @@ fn isZeroInteger(bytes: []const u8, el: der.Element) bool {
 /// Returns the uncompressed/raw public key bytes for this private key, in the
 /// same encoding a certificate stores (SEC1 uncompressed point for ECDSA, the
 /// 32-byte key for Ed25519). Used to check that a configured key matches its
-/// certificate.
+/// certificate. Each key pair is read in place (captured by pointer), so no
+/// copy of its secret half lands in this frame.
 pub fn publicKeyBytes(pk: *const PrivateKey, buf: []u8) []const u8 {
     return switch (pk.key) {
-        .ecdsa_p256 => |kp| blk: {
+        .ecdsa_p256 => |*kp| blk: {
             const sec1 = kp.public_key.toUncompressedSec1();
             @memcpy(buf[0..sec1.len], &sec1);
             break :blk buf[0..sec1.len];
         },
-        .ecdsa_p384 => |kp| blk: {
+        .ecdsa_p384 => |*kp| blk: {
             const sec1 = kp.public_key.toUncompressedSec1();
             @memcpy(buf[0..sec1.len], &sec1);
             break :blk buf[0..sec1.len];
         },
-        .ed25519 => |kp| blk: {
+        .ed25519 => |*kp| blk: {
             const raw = kp.public_key.toBytes();
             @memcpy(buf[0..raw.len], &raw);
             break :blk buf[0..raw.len];
@@ -730,4 +752,150 @@ pub fn matchesCertificatePublicKey(pk: *const PrivateKey, parsed: Certificate.Pa
             return mem.eql(u8, cert_mod, key_mod[0..rsa_key.modulus_len]);
         },
     }
+}
+
+// ==========================================================================
+// Key material left on the caller's stack
+//
+// A server's key is parsed and used on whatever stack its caller runs on — in
+// a fiber runtime, a pooled stack that later tenants reuse and nothing zeroes.
+// These cells clear a span of the test thread's stack, run one key operation
+// at the same call depth, and search the dead stack it left for bytes that
+// only a copy of the key would contain. Code that runs AFTER a buffer dies, at
+// the same depth, can overwrite it before the scan, so each cell calls the
+// function that owns the buffer directly.
+// ==========================================================================
+
+// The cells build their own keys: importing `Server_test.zig`'s fixture files
+// from here would put them in two modules whenever `Server_test.zig` is the
+// test root.
+const testing = std.testing;
+
+/// A 512-bit RSA key (modulus and private exponent, big-endian; e = 65537),
+/// generated for these cells only. Small is enough: the blinding inverse's
+/// buffers are sized by the modulus, and nothing here checks security.
+const residue_rsa_modulus = hexBytesForTest("bd590078864355acb8ee414eb352147aec8ca9adbbb532fbb6aa34b3973dfb6a4c415a52a0d75f625b5f23f1105f84729672e3567b3fe05d19809bd634e0b2c1");
+const residue_rsa_private_exponent = hexBytesForTest("5b7a1a3e202f7bbebc816ecfc4d68cca6e69eeb7de8dc619d1c01d41fe7995728aa80a7823dab6a7f68447a815307118db08a97f4fae2af847b09ed2c87f3219");
+
+/// A P-256 SEC1 private key in PEM, for the parse cell.
+const residue_p256_key_pem =
+    "-----BEGIN EC PRIVATE KEY-----\n" ++
+    "MHcCAQEEILFOeSNPKzUGGtZB1xBhwiKdj5ofWZ8eqpouy+3I/h60oAoGCCqGSM49\n" ++
+    "AwEHoUQDQgAEB2lsyvra4RAWZq/DqY2o0mxFVhRTYqCNHQepl87hKcH+FvAKtYvM\n" ++
+    "BaeTvEdS1EHOoOmcVGvIPFV3JIf4K4+gTg==\n" ++
+    "-----END EC PRIVATE KEY-----\n";
+
+fn hexBytesForTest(comptime hex: []const u8) [hex.len / 2]u8 {
+    var bytes: [hex.len / 2]u8 = undefined;
+    _ = std.fmt.hexToBytes(&bytes, hex) catch unreachable;
+    return bytes;
+}
+
+/// How much of the test thread's stack below the scanning frame is cleared
+/// and searched: deeper than any parse or signature here descends.
+const residue_scan_span = 256 * 1024;
+
+/// Zero `residue_scan_span` bytes of this thread's stack below the caller's
+/// frame, so a later scan finds only what the operation under test left.
+noinline fn clearStackBelowCaller() void {
+    var cleared: [residue_scan_span]u8 = undefined;
+    @memset(&cleared, 0);
+    std.mem.doNotOptimizeAway(&cleared);
+}
+
+/// Count the copies of `needle` in the dead stack below the caller's frame
+/// (the span `clearStackBelowCaller` zeroed), leaving out this function's own
+/// frame.
+noinline fn countInStackBelowCaller(needle: []const u8) usize {
+    const own_frame_allowance = 4096;
+    const frame = @frameAddress();
+    const region_start: [*]const u8 = @ptrFromInt(frame - residue_scan_span);
+    const region = region_start[0 .. residue_scan_span - own_frame_allowance];
+    var copies: usize = 0;
+    var search_from: usize = 0;
+    while (mem.indexOfPos(u8, region, search_from, needle)) |found| {
+        copies += 1;
+        search_from = found + 1;
+    }
+    return copies;
+}
+
+noinline fn blindingInverseForResidueTest(key: *const RsaKey) !void {
+    const one = key.n.one();
+    const two = key.n.add(one, one);
+    std.mem.doNotOptimizeAway(try rsaBlindingInverse(key, two));
+}
+
+noinline fn publicKeyBytesForResidueTest(private_key: *const PrivateKey) void {
+    var public_key_buffer: [max_public_key_len]u8 = undefined;
+    std.mem.doNotOptimizeAway(private_key.publicKeyBytes(&public_key_buffer));
+}
+
+noinline fn fromPemForResidueTest(pem: []const u8) !PrivateKey {
+    return fromPem(pem);
+}
+
+test "the RSA blinding inverse leaves no copy of the private exponent d, or of e*d - 2, on the caller's stack" {
+    const modulus = try RsaModulus.fromBytes(&residue_rsa_modulus, .big);
+    const key: RsaKey = .{
+        .n = modulus,
+        .d = try RsaFe.fromBytes(modulus, &residue_rsa_private_exponent, .big),
+        .e = 65537,
+        .modulus_len = residue_rsa_modulus.len,
+    };
+    const rsa_key = &key;
+    // The two little-endian forms the blinding inverse computes: d, and
+    // e*d - 2 (from which d follows by one division).
+    var private_exponent_le: [residue_rsa_modulus.len]u8 = undefined;
+    try rsa_key.d.toBytes(&private_exponent_le, .little);
+    var exponent_product_le = [_]u8{0} ** (residue_rsa_modulus.len + 8);
+    var carry: u64 = 0;
+    for (private_exponent_le, 0..) |byte, index| {
+        const product = @as(u64, byte) * rsa_key.e + carry;
+        exponent_product_le[index] = @truncate(product);
+        carry = product >> 8;
+    }
+    var carry_index: usize = residue_rsa_modulus.len;
+    while (carry != 0) : (carry_index += 1) {
+        exponent_product_le[carry_index] = @truncate(carry);
+        carry >>= 8;
+    }
+    var borrow_index: usize = 0;
+    var subtrahend: u8 = 2;
+    while (exponent_product_le[borrow_index] < subtrahend) : (borrow_index += 1) {
+        exponent_product_le[borrow_index] -%= subtrahend;
+        subtrahend = 1;
+    }
+    exponent_product_le[borrow_index] -= subtrahend;
+
+    clearStackBelowCaller();
+    try blindingInverseForResidueTest(rsa_key);
+    try testing.expectEqual(@as(usize, 0), countInStackBelowCaller(private_exponent_le[16..48]));
+    try testing.expectEqual(@as(usize, 0), countInStackBelowCaller(exponent_product_le[16..48]));
+}
+
+test "publicKeyBytes reads the key pair in place, leaving no copy of the secret scalar on the caller's stack" {
+    const private_key = try fromPem(residue_p256_key_pem);
+    const secret_scalar = private_key.key.ecdsa_p256.secret_key.toBytes();
+    clearStackBelowCaller();
+    publicKeyBytesForResidueTest(&private_key);
+    try testing.expectEqual(@as(usize, 0), countInStackBelowCaller(&secret_scalar));
+}
+
+test "fromPem leaves no copy of the decoded DER key on the caller's stack" {
+    // The decoded DER is the only place the key's encoding (its structure
+    // header followed by the secret) exists, so its prefix finds a leftover
+    // decode buffer and nothing else.
+    const pem = residue_p256_key_pem;
+    const body_start = mem.indexOf(u8, pem, "-----\n").? + "-----\n".len;
+    const body_end = mem.indexOfPos(u8, pem, body_start, "-----END").?;
+    var decoded_der: [512]u8 = undefined;
+    const decoder = std.base64.standard.decoderWithIgnore(" \t\r\n");
+    const decoded_len = try decoder.decode(&decoded_der, pem[body_start..body_end]);
+    try testing.expect(decoded_len >= 64);
+
+    clearStackBelowCaller();
+    const parsed = try fromPemForResidueTest(pem);
+    try testing.expectEqual(tls.SignatureScheme.ecdsa_secp256r1_sha256, parsed.scheme);
+    try testing.expectEqual(@as(usize, 0), countInStackBelowCaller(decoded_der[0..48]));
 }
