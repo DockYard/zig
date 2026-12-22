@@ -561,6 +561,8 @@ pub const Object = struct {
     enum_tag_name_map: std.AutoHashMapUnmanaged(InternPool.Index, Builder.Function.Index),
     /// Serves the same purpose as `enum_tag_name_map` but for the `is_named_enum_value` instruction.
     named_enum_map: std.AutoHashMapUnmanaged(InternPool.Index, Builder.Function.Index),
+    /// Maps thread-local variables to the functions which return their addresses.
+    thread_local_address_map: std.AutoHashMapUnmanaged(InternPool.Nav.Index, Builder.Function.Index),
     /// Maps Zig types to LLVM types. The table memory is backed by the GPA of
     /// the compiler.
     /// TODO when InternPool garbage collection is implemented, this map needs
@@ -667,6 +669,7 @@ pub const Object = struct {
             .uav_map = .empty,
             .enum_tag_name_map = .empty,
             .named_enum_map = .empty,
+            .thread_local_address_map = .empty,
             .type_map = .empty,
             .error_name_table = .none,
             .errors_len_variable = .none,
@@ -687,6 +690,7 @@ pub const Object = struct {
         self.uav_map.deinit(gpa);
         self.enum_tag_name_map.deinit(gpa);
         self.named_enum_map.deinit(gpa);
+        self.thread_local_address_map.deinit(gpa);
         self.type_map.deinit(gpa);
         self.builder.deinit();
         self.* = undefined;
@@ -1758,10 +1762,7 @@ pub const Object = struct {
             try o.markLinksectionUsed(ip, resolved.@"linksection", llvm_variable.ptrConst(&o.builder).global);
             llvm_variable.setMutability(if (resolved.@"const") .constant else .global, &o.builder);
             try llvm_variable.setInitializer(if (opt_extern != null) .no_init else try o.lowerValue(resolved.value), &o.builder);
-            llvm_variable.setThreadLocal(tl: {
-                if (resolved.@"threadlocal" and !mod.single_threaded) break :tl .generaldynamic;
-                break :tl .default;
-            }, &o.builder);
+            llvm_variable.setThreadLocal(if (o.navIsThreadLocal(nav_id)) .generaldynamic else .default, &o.builder);
 
             if (!mod.strip) {
                 const debug_file = try o.getDebugFile(file_scope);
@@ -4465,6 +4466,73 @@ pub const Object = struct {
         _ = try wip.ret(.false);
 
         try wip.finish();
+    }
+
+    /// Whether each thread has its own instance of the variable `nav_id`.
+    pub fn navIsThreadLocal(o: *Object, nav_id: InternPool.Nav.Index) bool {
+        const zcu = o.zcu;
+        const ip = &zcu.intern_pool;
+        const nav = ip.getNav(nav_id);
+        const mod = zcu.fileByIndex(nav.srcInst(ip).resolveFile(ip)).mod.?;
+        return nav.resolved.?.@"threadlocal" and !mod.single_threaded;
+    }
+
+    /// Returns the function which returns the address of the thread-local variable `nav_id` for
+    /// the thread that calls it.
+    ///
+    /// To LLVM such an address is a constant: it assumes that a function runs on one thread from
+    /// beginning to end, computes the address once, and uses it for every access in the function.
+    /// That breaks a function which is suspended on one thread and resumed on another, like every
+    /// function of a `std.Io.fiber`: it would go on with the variable of the first thread. LLVM
+    /// neither inlines this function nor knows what it returns, so each access to the variable
+    /// gets the address for the thread on which it takes place.
+    pub fn getThreadLocalAddressFunction(o: *Object, nav_id: InternPool.Nav.Index) Allocator.Error!Builder.Function.Index {
+        const zcu = o.zcu;
+        const ip = &zcu.intern_pool;
+
+        const gop = try o.thread_local_address_map.getOrPut(o.gpa, nav_id);
+        if (gop.found_existing) return gop.value_ptr.*;
+        errdefer assert(o.thread_local_address_map.remove(nav_id));
+
+        const llvm_variable = try o.lowerNavRef(nav_id);
+        const llvm_ptr_ty = llvm_variable.typeOf(&o.builder);
+        const function_index = try o.builder.addFunction(
+            try o.builder.fnType(llvm_ptr_ty, &.{}, .normal),
+            try o.builder.strtabStringFmt("__zig_thread_local_address_{f}", .{ip.getNav(nav_id).fqn.fmt(ip)}),
+            toLlvmAddressSpace(.generic, zcu.getTarget()),
+        );
+        gop.value_ptr.* = function_index;
+
+        var attributes: Builder.FunctionAttributes.Wip = .{};
+        defer attributes.deinit(&o.builder);
+        try o.addCommonFnAttributes(&attributes, zcu.root_mod, zcu.root_mod.omit_frame_pointer);
+        try attributes.addFnAttr(.@"noinline", &o.builder);
+
+        function_index.setLinkage(if (o.builder.strip) .private else .internal, &o.builder);
+        function_index.setCallConv(.fastcc, &o.builder);
+        function_index.setAttributes(try attributes.finish(&o.builder), &o.builder);
+
+        var wip: Builder.WipFunction = try .init(&o.builder, .{
+            .function = function_index,
+            .strip = true,
+        });
+        defer wip.deinit();
+        wip.cursor = .{ .block = try wip.block(0, "Entry") };
+
+        // Returning the variable itself would not do: LLVM replaces a call by the constant which
+        // the callee returns, even if it does not inline the callee.
+        _ = try wip.ret(try wip.callAsm(
+            .none,
+            try o.builder.fnType(llvm_ptr_ty, &.{llvm_ptr_ty}, .normal),
+            .{ .sideeffect = true },
+            try o.builder.string(""),
+            try o.builder.string("=r,0"),
+            &.{llvm_variable.toValue()},
+            "",
+        ));
+
+        try wip.finish();
+        return function_index;
     }
 
     pub fn getLibcFunction(

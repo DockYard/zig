@@ -3273,6 +3273,18 @@ fn airWasmMemoryGrow(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Build
 fn airRuntimeNavPtr(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value {
     const o = fg.object;
     const ty_nav = fg.air.instructions.items(.data)[@intFromEnum(inst)].ty_nav;
+    if (o.navIsThreadLocal(ty_nav.nav)) {
+        const llvm_fn = try o.getThreadLocalAddressFunction(ty_nav.nav);
+        return fg.wip.call(
+            .normal,
+            .fastcc,
+            .none,
+            llvm_fn.typeOf(&o.builder),
+            llvm_fn.toValue(&o.builder),
+            &.{},
+            "",
+        );
+    }
     const llvm_ptr = try o.lowerNavRef(ty_nav.nav);
     return llvm_ptr.toValue();
 }

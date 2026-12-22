@@ -175,11 +175,11 @@ pub fn addCases(cases: *tests.LlvmIrContext) void {
         \\    return counter;
         \\}
     , &.{
-        "ptr @__zig_thread_local_address_test.counter() unnamed_addr #0 {",
-        \\asm sideeffect "", "=r,0"(ptr @test.counter)
+        "define internal fastcc ptr @__zig_thread_local_address_test.counter() #",
+        \\call ptr asm sideeffect "", "=r,0"(ptr @test.counter)
         ,
-        "%1 = call fastcc ptr @__zig_thread_local_address_test.counter()",
-        "%2 = load i32, ptr %1",
+        " noinline ",
+        "call fastcc ptr @__zig_thread_local_address_test.counter()",
     }, .{ .target = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu } });
 }
 
