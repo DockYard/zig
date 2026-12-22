@@ -25,8 +25,20 @@ pub const Context = switch (builtin.cpu.arch) {
 
 pub const Switch = extern struct { old: *Context, new: *Context };
 
-/// The registers which `contextSwitch` does not preserve on aarch64.
+/// Whether the compiler reserves x18, the platform register, for this target. LLVM does so for
+/// these systems (`AArch64::isX18ReservedByDefault`, to which UEFI is Windows) and on request.
+/// For every other target x18 is an ordinary register.
+const x18_is_reserved = builtin.os.tag.isDarwin() or
+    builtin.os.tag == .windows or builtin.os.tag == .uefi or builtin.os.tag == .fuchsia or
+    builtin.abi.isAndroid() or builtin.abi.isOpenHarmony() or
+    builtin.cpu.has(.aarch64, .reserve_x18);
+
+/// The registers which `contextSwitch` does not preserve on aarch64. Other fibers run before it
+/// returns, so this names every register in which the compiler can keep a value, except the frame
+/// pointer, which the switch saves and restores. It names no register the compiler reserves,
+/// because LLVM warns about those: x18 where it is reserved, and the first fault register (`ffr`).
 pub const aarch64_clobbers: std.builtin.assembly.Clobbers = .{
+    .nzcv = true,
     .x0 = true,
     .x1 = true,
     .x2 = true,
@@ -45,6 +57,7 @@ pub const aarch64_clobbers: std.builtin.assembly.Clobbers = .{
     .x15 = true,
     .x16 = true,
     .x17 = true,
+    .x18 = !x18_is_reserved,
     .x19 = true,
     .x20 = true,
     .x21 = true,
@@ -106,7 +119,6 @@ pub const aarch64_clobbers: std.builtin.assembly.Clobbers = .{
     .p15 = true,
     .fpcr = true,
     .fpsr = true,
-    .ffr = true,
     .memory = true,
 };
 
