@@ -205,6 +205,9 @@
         .debug_io_color = .{
             .path = "debug_io_color",
         },
+        .fiber_clobbers = .{
+            .path = "fiber_clobbers",
+        },
     },
     .paths = .{
         "build.zig",
