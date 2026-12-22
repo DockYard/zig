@@ -42,6 +42,27 @@ test "getppid" {
     try expect(linux.getppid() != 0);
 }
 
+test "vector arithmetic goes on after a system call" {
+    const Vector = @Vector(4, i32);
+    const S = struct {
+        // NEON cannot divide integers. With SVE, LLVM divides under a predicate register, sets it
+        // once for both divisions, and a system call clears the predicate registers.
+        noinline fn divideTwice(dividend: *const Vector, divisor: *const Vector) [2]Vector {
+            const before = dividend.* / divisor.*;
+            _ = linux.getppid();
+            const after = dividend.* / divisor.*;
+            return .{ before, after };
+        }
+    };
+    var dividend: Vector = .{ 100, 200, 300, 400 };
+    var divisor: Vector = .{ 10, 10, 10, 10 };
+    mem.doNotOptimizeAway(&dividend);
+    mem.doNotOptimizeAway(&divisor);
+    const quotients = S.divideTwice(&dividend, &divisor);
+    try expectEqual(Vector{ 10, 20, 30, 40 }, quotients[0]);
+    try expectEqual(Vector{ 10, 20, 30, 40 }, quotients[1]);
+}
+
 test "timer" {
     const epoll_fd = linux.epoll_create();
     var err: linux.E = linux.errno(epoll_fd);
