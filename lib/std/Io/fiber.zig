@@ -337,3 +337,45 @@ pub inline fn contextSwitch(s: *const Switch) *const Switch {
 
 const builtin = @import("builtin");
 const std = @import("../std.zig");
+
+test "a thread-local variable is that of the thread which resumed the fiber" {
+    if (!supported or builtin.single_threaded) return error.SkipZigTest;
+
+    const Fiber = struct {
+        threadlocal var thread_number: u32 = 0;
+        var stack: [256 * 1024]u8 align(16) = undefined;
+        var fiber_context: Context = undefined;
+        var thread_context: Context = undefined;
+        var seen: [2]u32 = undefined;
+
+        fn main() callconv(.c) noreturn {
+            seen[0] = thread_number;
+            switchFrom(&fiber_context, &thread_context);
+            seen[1] = thread_number;
+            switchFrom(&fiber_context, &thread_context);
+            unreachable; // not resumed a third time
+        }
+
+        fn @"resume"(on_thread: u32) void {
+            thread_number = on_thread;
+            switchFrom(&thread_context, &fiber_context);
+        }
+
+        fn switchFrom(old: *Context, new: *Context) void {
+            _ = contextSwitch(&.{ .old = old, .new = new });
+        }
+    };
+
+    const stack_top = @intFromPtr(&Fiber.stack) + Fiber.stack.len;
+    Fiber.fiber_context = switch (builtin.cpu.arch) {
+        .aarch64, .riscv64 => .{ .sp = stack_top, .fp = 0, .pc = @intFromPtr(&Fiber.main) },
+        // A function is entered with its return address on the stack.
+        .x86_64 => .{ .rsp = stack_top - 8, .rbp = 0, .rip = @intFromPtr(&Fiber.main) },
+        else => comptime unreachable,
+    };
+
+    Fiber.@"resume"(1);
+    const other_thread = try std.Thread.spawn(.{}, Fiber.@"resume", .{2});
+    other_thread.join();
+    try std.testing.expectEqual([2]u32{ 1, 2 }, Fiber.seen);
+}

@@ -2494,6 +2494,7 @@ test {
     _ = Writer;
     _ = Evented;
     _ = Threaded;
+    _ = fiber;
     _ = RwLock;
     _ = Semaphore;
     _ = @import("Io/test.zig");

@@ -165,6 +165,22 @@ pub fn addCases(cases: *tests.LlvmIrContext) void {
     , &.{
         \\"~{za}"
     }, .{ .target = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu } });
+
+    // To LLVM the address of a thread-local variable is a constant of the function, which it
+    // computes once and keeps across a fiber switch. Only the function which computes it may name
+    // the variable.
+    cases.addMatches("the address of a threadlocal variable comes from a call at each access",
+        \\threadlocal var counter: u32 = 0;
+        \\export fn entry() u32 {
+        \\    return counter;
+        \\}
+    , &.{
+        "ptr @__zig_thread_local_address_test.counter() unnamed_addr #0 {",
+        \\asm sideeffect "", "=r,0"(ptr @test.counter)
+        ,
+        "%1 = call fastcc ptr @__zig_thread_local_address_test.counter()",
+        "%2 = load i32, ptr %1",
+    }, .{ .target = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu } });
 }
 
 const std = @import("std");
