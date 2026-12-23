@@ -167,20 +167,34 @@ pub fn addCases(cases: *tests.LlvmIrContext) void {
     }, .{ .target = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu } });
 
     // To LLVM the address of a thread-local variable is a constant of the function, which it
-    // computes once and keeps across a fiber switch. Only the function which computes it may name
-    // the variable.
-    cases.addMatches("the address of a threadlocal variable comes from a call at each access",
+    // computes once and keeps across a fiber switch. So LLVM must not see a load or store name the
+    // variable: its address comes from an `asm`, or from a function which LLVM knows nothing about.
+    const threadlocal_load =
         \\threadlocal var counter: u32 = 0;
         \\export fn entry() u32 {
         \\    return counter;
         \\}
-    , &.{
+    ;
+    cases.addMatches("aarch64 ELF threadlocal address is computed at each access", threadlocal_load, &.{
+        \\.tlsdesccall ${1}
+        ,
+        \\"={x0},S,~{x1},~{lr},~{nzcv}"(ptr @test.counter)
+        ,
+        "memory(inaccessiblemem: readwrite)",
+    }, .{ .target = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu } });
+    cases.addMatches("aarch64 Mach-O threadlocal address is computed at each access", threadlocal_load, &.{
+        \\ldr x0, [x0, ${1}@TLVPPAGEOFF]
+        ,
+        \\"={x0},S,~{x16},~{x17},~{lr},~{nzcv}"(ptr @test.counter)
+        ,
+    }, .{ .target = .{ .cpu_arch = .aarch64, .os_tag = .macos } });
+    cases.addMatches("threadlocal address is computed at each access, by a call where there is no asm for it", threadlocal_load, &.{
         "define internal fastcc ptr @__zig_thread_local_address_test.counter() #",
         \\call ptr asm sideeffect "", "=r,0"(ptr @test.counter)
         ,
         " noinline ",
         "call fastcc ptr @__zig_thread_local_address_test.counter()",
-    }, .{ .target = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu } });
+    }, .{ .target = .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu } });
 }
 
 const std = @import("std");

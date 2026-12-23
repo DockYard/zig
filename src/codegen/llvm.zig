@@ -4477,15 +4477,9 @@ pub const Object = struct {
         return nav.resolved.?.@"threadlocal" and !mod.single_threaded;
     }
 
-    /// Returns the function which returns the address of the thread-local variable `nav_id` for
-    /// the thread that calls it.
-    ///
-    /// To LLVM such an address is a constant: it assumes that a function runs on one thread from
-    /// beginning to end, computes the address once, and uses it for every access in the function.
-    /// That breaks a function which is suspended on one thread and resumed on another, like every
-    /// function of a `std.Io.fiber`: it would go on with the variable of the first thread. LLVM
-    /// neither inlines this function nor knows what it returns, so each access to the variable
-    /// gets the address for the thread on which it takes place.
+    /// Returns a function which returns the address of the thread-local variable `nav_id` for the
+    /// thread that calls it. LLVM neither inlines this function nor knows what it returns; see
+    /// `FuncGen.buildThreadLocalAddress` for the reason.
     pub fn getThreadLocalAddressFunction(o: *Object, nav_id: InternPool.Nav.Index) Allocator.Error!Builder.Function.Index {
         const zcu = o.zcu;
         const ip = &zcu.intern_pool;

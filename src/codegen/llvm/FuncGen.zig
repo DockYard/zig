@@ -3273,20 +3273,75 @@ fn airWasmMemoryGrow(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Build
 fn airRuntimeNavPtr(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value {
     const o = fg.object;
     const ty_nav = fg.air.instructions.items(.data)[@intFromEnum(inst)].ty_nav;
-    if (o.navIsThreadLocal(ty_nav.nav)) {
-        const llvm_fn = try o.getThreadLocalAddressFunction(ty_nav.nav);
-        return fg.wip.call(
-            .normal,
-            .fastcc,
-            .none,
-            llvm_fn.typeOf(&o.builder),
-            llvm_fn.toValue(&o.builder),
-            &.{},
-            "",
-        );
-    }
+    if (o.navIsThreadLocal(ty_nav.nav)) return fg.buildThreadLocalAddress(ty_nav.nav);
     const llvm_ptr = try o.lowerNavRef(ty_nav.nav);
     return llvm_ptr.toValue();
+}
+
+/// Computes the address of the thread-local variable `nav` for the thread which gets here.
+///
+/// To LLVM such an address is a constant: it assumes that a function runs on one thread from
+/// beginning to end, computes the address once, and uses it for every access in the function. That
+/// breaks a function which is suspended on one thread and resumed on another, like every function
+/// of a `std.Io.fiber`: it would go on with the variable of the first thread. So the address is
+/// computed at each access, in a way which LLVM does not see through.
+fn buildThreadLocalAddress(fg: *FuncGen, nav: InternPool.Nav.Index) Allocator.Error!Builder.Value {
+    const o = fg.object;
+    const llvm_variable = try o.lowerNavRef(nav);
+    if (llvm_variable.unwrap() != .global) return llvm_variable.toValue(); // it has no bits at runtime
+    const assembly = threadLocalAddressAssembly(o.zcu.getTarget()) orelse {
+        const llvm_fn = try o.getThreadLocalAddressFunction(nav);
+        return fg.wip.call(.normal, .fastcc, .none, llvm_fn.typeOf(&o.builder), llvm_fn.toValue(&o.builder), &.{}, "");
+    };
+    const llvm_ptr_ty = llvm_variable.typeOf(&o.builder);
+
+    // Memory which no other instruction can name stands for the identity of the thread. Whatever
+    // may suspend the function may also change it, so LLVM moves the computation across nothing
+    // like that, but remains free to optimize accesses to other memory around it.
+    var attributes: Builder.FunctionAttributes.Wip = .{};
+    defer attributes.deinit(&o.builder);
+    try attributes.addFnAttr(.nounwind, &o.builder);
+    try attributes.addFnAttr(.willreturn, &o.builder);
+    try attributes.addFnAttr(.{ .memory = .{ .inaccessiblemem = .readwrite } }, &o.builder);
+
+    return fg.wip.callAsm(
+        try attributes.finish(&o.builder),
+        try o.builder.fnType(llvm_ptr_ty, &.{llvm_ptr_ty}, .normal),
+        .{ .sideeffect = true },
+        try o.builder.string(assembly.template),
+        try o.builder.string(assembly.constraints),
+        &.{llvm_variable.toValue()},
+        "",
+    );
+}
+
+/// The instructions which LLVM itself would use to compute the address of a thread-local variable
+/// (operand 1) in x0, and the registers which they clobber.
+fn threadLocalAddressAssembly(target: *const std.Target) ?struct { template: []const u8, constraints: []const u8 } {
+    if (target.cpu.arch != .aarch64 or target.ptrBitWidth() != 64) return null;
+    if (target.os.tag.isDarwin()) return .{
+        .template =
+        \\adrp x0, ${1}@TLVPPAGE
+        \\ldr x0, [x0, ${1}@TLVPPAGEOFF]
+        \\ldr x16, [x0]
+        \\blr x16
+        ,
+        .constraints = "={x0},S,~{x16},~{x17},~{lr},~{nzcv}",
+    };
+    // Android and OpenHarmony emulate thread-local variables.
+    if (target.os.tag == .linux and !target.abi.isAndroid() and !target.abi.isOpenHarmony()) return .{
+        .template =
+        \\adrp x0, :tlsdesc:${1}
+        \\ldr x1, [x0, :tlsdesc_lo12:${1}]
+        \\add x0, x0, :tlsdesc_lo12:${1}
+        \\.tlsdesccall ${1}
+        \\blr x1
+        \\mrs x1, tpidr_el0
+        \\add x0, x1, x0
+        ,
+        .constraints = "={x0},S,~{x1},~{lr},~{nzcv}",
+    };
+    return null;
 }
 
 fn airMin(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value {
