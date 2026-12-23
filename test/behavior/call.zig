@@ -406,6 +406,28 @@ test "recursive inline call with comptime known argument" {
     try expect(S.foo(4) == 20);
 }
 
+test "a call reads what the recursive call before it wrote" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        var value: u32 = 1;
+
+        noinline fn readValue() u32 {
+            return value;
+        }
+
+        noinline fn recurse(depth: u32) u32 {
+            if (depth == 0) {
+                value = 2;
+                return 0;
+            }
+            _ = recurse(depth - 1);
+            return readValue();
+        }
+    };
+    try expect(S.recurse(1) == 2);
+}
+
 test "inline while with @call" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
 

@@ -395,37 +395,74 @@ test "the switch sends the message it is given" {
     try std.testing.expectEqual(&receiver.reply, received);
 }
 
+/// A fiber which moves to another thread.
+const MigratingFiber = struct {
+    threadlocal var thread_number: u32 = 0;
+    var stack: [256 * 1024]u8 align(16) = undefined;
+    var fiber_context: Context = undefined;
+    var thread_context: Context = undefined;
+
+    /// Runs `body` on a fiber: up to its call of `migrate` on this thread, which is number 1, and
+    /// from there on another thread, which is number 2.
+    fn run(comptime body: fn () void) !void {
+        const entry = struct {
+            fn main() callconv(.c) noreturn {
+                body();
+                migrate();
+                unreachable; // not resumed again
+            }
+        };
+        fiber_context = contextForTest(&stack, &entry.main);
+        resumeOnThread(1);
+        const other_thread = try std.Thread.spawn(.{}, resumeOnThread, .{2});
+        other_thread.join();
+    }
+
+    fn resumeOnThread(number: u32) void {
+        thread_number = number;
+        _ = contextSwitch(&.{ .old = &thread_context, .new = &fiber_context });
+    }
+
+    inline fn migrate() void {
+        _ = contextSwitch(&.{ .old = &fiber_context, .new = &thread_context });
+    }
+};
+
 test "a thread-local variable is that of the thread which resumed the fiber" {
     if (!supported or builtin.single_threaded) return error.SkipZigTest;
 
-    const Fiber = struct {
-        threadlocal var thread_number: u32 = 0;
-        var stack: [256 * 1024]u8 align(16) = undefined;
-        var fiber_context: Context = undefined;
-        var thread_context: Context = undefined;
+    const S = struct {
         var seen: [2]u32 = undefined;
 
-        fn main() callconv(.c) noreturn {
-            seen[0] = thread_number;
-            switchFrom(&fiber_context, &thread_context);
-            seen[1] = thread_number;
-            switchFrom(&fiber_context, &thread_context);
-            unreachable; // not resumed a third time
-        }
-
-        fn @"resume"(on_thread: u32) void {
-            thread_number = on_thread;
-            switchFrom(&thread_context, &fiber_context);
-        }
-
-        fn switchFrom(old: *Context, new: *Context) void {
-            _ = contextSwitch(&.{ .old = old, .new = new });
+        fn body() void {
+            seen[0] = MigratingFiber.thread_number;
+            MigratingFiber.migrate();
+            seen[1] = MigratingFiber.thread_number;
         }
     };
+    try MigratingFiber.run(S.body);
+    try std.testing.expectEqual([2]u32{ 1, 2 }, S.seen);
+}
 
-    Fiber.fiber_context = contextForTest(&Fiber.stack, &Fiber.main);
-    Fiber.@"resume"(1);
-    const other_thread = try std.Thread.spawn(.{}, Fiber.@"resume", .{2});
-    other_thread.join();
-    try std.testing.expectEqual([2]u32{ 1, 2 }, Fiber.seen);
+test "a thread-local address taken after a recursive call is that of the thread which resumed the fiber" {
+    if (!supported or builtin.single_threaded) return error.SkipZigTest;
+
+    const S = struct {
+        var seen: u32 = undefined;
+
+        fn body() void {
+            seen = addressAfterMigration(1).*;
+        }
+
+        noinline fn addressAfterMigration(depth: u32) *const u32 {
+            if (depth == 0) {
+                MigratingFiber.migrate();
+                return &MigratingFiber.thread_number;
+            }
+            _ = addressAfterMigration(depth - 1);
+            return &MigratingFiber.thread_number;
+        }
+    };
+    try MigratingFiber.run(S.body);
+    try std.testing.expectEqual(2, S.seen);
 }
