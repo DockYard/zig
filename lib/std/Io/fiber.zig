@@ -338,6 +338,60 @@ pub inline fn contextSwitch(s: *const Switch) *const Switch {
 const builtin = @import("builtin");
 const std = @import("../std.zig");
 
+/// The state of a fiber which runs `entry` on `stack` once it is switched to.
+fn contextForTest(stack: []align(16) u8, entry: *const fn () callconv(.c) noreturn) Context {
+    const stack_top = @intFromPtr(stack.ptr) + stack.len;
+    return switch (builtin.cpu.arch) {
+        .aarch64, .riscv64 => .{ .sp = stack_top, .fp = 0, .pc = @intFromPtr(entry) },
+        // A function is entered with its return address on the stack.
+        .x86_64 => .{ .rsp = stack_top - 8, .rbp = 0, .rip = @intFromPtr(entry) },
+        else => comptime unreachable,
+    };
+}
+
+test "the switch sends the message it is given" {
+    if (!supported) return error.SkipZigTest;
+
+    const S = struct {
+        var thread_context: Context = undefined;
+        var entered_fiber: ?u32 = null;
+
+        /// The C calling convention puts `decoy` in the register in which the switch takes its
+        /// message, so the compiler has to move `message` there.
+        fn send(message: *const Switch, decoy: *const Switch) callconv(.c) *const Switch {
+            _ = decoy;
+            return contextSwitch(message);
+        }
+
+        fn Fiber(comptime number: u32) type {
+            return struct {
+                var stack: [16 * 1024]u8 align(16) = undefined;
+                var context: Context = undefined;
+                const message: Switch = .{ .old = &thread_context, .new = &context };
+                const reply: Switch = .{ .old = &context, .new = &thread_context };
+
+                fn main() callconv(.c) noreturn {
+                    entered_fiber = number;
+                    _ = contextSwitch(&reply);
+                    unreachable; // not resumed
+                }
+            };
+        }
+    };
+    const receiver = S.Fiber(1);
+    const bystander = S.Fiber(2);
+    receiver.context = contextForTest(&receiver.stack, &receiver.main);
+    bystander.context = contextForTest(&bystander.stack, &bystander.main);
+
+    // The compiler does not know which function this calls, so it passes both arguments.
+    var send: *const fn (*const Switch, *const Switch) callconv(.c) *const Switch = &S.send;
+    std.mem.doNotOptimizeAway(&send);
+    const received = send(&receiver.message, &bystander.message);
+
+    try std.testing.expectEqual(1, S.entered_fiber);
+    try std.testing.expectEqual(&receiver.reply, received);
+}
+
 test "a thread-local variable is that of the thread which resumed the fiber" {
     if (!supported or builtin.single_threaded) return error.SkipZigTest;
 
@@ -366,14 +420,7 @@ test "a thread-local variable is that of the thread which resumed the fiber" {
         }
     };
 
-    const stack_top = @intFromPtr(&Fiber.stack) + Fiber.stack.len;
-    Fiber.fiber_context = switch (builtin.cpu.arch) {
-        .aarch64, .riscv64 => .{ .sp = stack_top, .fp = 0, .pc = @intFromPtr(&Fiber.main) },
-        // A function is entered with its return address on the stack.
-        .x86_64 => .{ .rsp = stack_top - 8, .rbp = 0, .rip = @intFromPtr(&Fiber.main) },
-        else => comptime unreachable,
-    };
-
+    Fiber.fiber_context = contextForTest(&Fiber.stack, &Fiber.main);
     Fiber.@"resume"(1);
     const other_thread = try std.Thread.spawn(.{}, Fiber.@"resume", .{2});
     other_thread.join();
