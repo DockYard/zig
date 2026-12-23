@@ -208,6 +208,9 @@
         .fiber_clobbers = .{
             .path = "fiber_clobbers",
         },
+        .tail_recursion = .{
+            .path = "tail_recursion",
+        },
     },
     .paths = .{
         "build.zig",
