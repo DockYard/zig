@@ -15,7 +15,19 @@ noinline fn sum(n: u64, rest: u64) u64 {
     return sum(n - 1, rest +% n);
 }
 
+/// Nothing uses the result, so LLVM removes the read of `calls`, and then this call becomes a loop.
+noinline fn descend(n: u64) u64 {
+    if (n == 0) {
+        calls += 1;
+        return 0;
+    }
+    _ = descend(n - 1);
+    return calls;
+}
+
 pub fn main() !void {
     const n = 20_000_000; // one stack frame for each would need hundreds of megabytes
     if (sum(n, 0) != n * (n + 1) / 2 + 2) return error.WrongSum;
+    _ = descend(n);
+    if (calls != 3) return error.WrongCount;
 }

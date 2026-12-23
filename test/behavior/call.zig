@@ -428,6 +428,38 @@ test "a call reads what the recursive call before it wrote" {
     try expect(S.recurse(1) == 2);
 }
 
+test "a call reads what the recursive call before it wrote, after LLVM removed a loop between them" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        var value: u32 = 1;
+
+        noinline fn readValue() u32 {
+            return value;
+        }
+
+        noinline fn fill(buffer: *[64]u32, seed: u32) u32 {
+            for (buffer, 0..) |*item, i| item.* = seed *% @as(u32, @intCast(i));
+            return buffer[seed % 64];
+        }
+
+        noinline fn recurse(depth: u32, seed: u32) u32 {
+            if (depth == 0) {
+                value = 2;
+                return 0;
+            }
+            var buffer: [64]u32 = undefined;
+            const picked = fill(&buffer, seed);
+            _ = recurse(depth - 1, picked);
+            var mix = seed;
+            for (0..1000) |i| mix = (mix ^ @as(u32, @intCast(i))) *% 31;
+            buffer[0] = mix; // Nothing reads it, so the loop goes, but late in LLVM's pipeline.
+            return readValue();
+        }
+    };
+    try expect(S.recurse(1, 7) == 2);
+}
+
 test "inline while with @call" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
 
