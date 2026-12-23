@@ -5895,6 +5895,10 @@ fn updateCObject(comp: *Compilation, c_object: *CObject, c_obj_prog_node: std.Pr
         const ext = c_object.src.ext orelse classifyFileExt(c_object.src.src_path);
 
         try argv.appendSlice(&[_][]const u8{ self_exe_path, "clang" });
+        // Clang starts its assembler as `<self_exe> -cc1as`. In-process, it
+        // must take `self_exe_path` for that too, and not ask the system where
+        // the running executable is (`zap_fork_set_self_exe_path`).
+        if (comp.internal_tools_in_process) try argv.append("-no-canonical-prefixes");
         // if "ext" is explicit, add "-x <lang>". Otherwise let clang do its thing.
         if (c_object.src.ext != null or ext.clangNeedsLanguageOverride()) {
             try argv.appendSlice(&[_][]const u8{ "-x", switch (ext) {

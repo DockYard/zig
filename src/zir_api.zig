@@ -123,6 +123,31 @@ pub const ZirContext = struct {
 };
 
 // ---------------------------------------------------------------------------
+// The embedder's executable
+// ---------------------------------------------------------------------------
+
+/// How the executable of this process is started again, once the embedder has
+/// said so.
+var embedder_exe_path: ?[]const u8 = null;
+
+/// Tells how the executable of this process is started again. A compilation
+/// starts tools from it (`<self_exe> -cc1as ...`).
+///
+/// Without this, every compilation asks the system where the executable is.
+/// An embedder that runs for long can be installed again in the meantime, and
+/// then the system names a file that is gone or that is another program.
+///
+/// The embedder calls this before it compiles anything. `path` stays valid for
+/// as long as the process runs.
+pub export fn zap_fork_set_self_exe_path(path: [*:0]const u8) void {
+    embedder_exe_path = mem.sliceTo(path, 0);
+}
+
+fn selfExePath(io: Io, arena: Allocator) std.process.ExecutablePathAllocError![]const u8 {
+    return embedder_exe_path orelse try std.process.executablePathAlloc(io, arena);
+}
+
+// ---------------------------------------------------------------------------
 // C-ABI exports
 // ---------------------------------------------------------------------------
 
@@ -2389,7 +2414,7 @@ fn compileToObjectImpl(
     // anchor a number of auxiliary lookups (cache key derivation,
     // compiler_rt source location, etc.) that are independent of the
     // stdlib path. Always resolve it.
-    const self_exe_path = std.process.executablePathAlloc(io, ar) catch |err| {
+    const self_exe_path = selfExePath(io, ar) catch |err| {
         logErr("zap_fork: executablePathAlloc failed: {s}", .{@errorName(err)});
         return error.OutOfMemory;
     };
@@ -3452,7 +3477,7 @@ fn createImpl(
     // When LLVM is available, the compiler can build compiler_rt itself,
     // but it needs self_exe_path to find the lib/ directory.
     const self_exe_path: ?[]const u8 = if (build_options.have_llvm)
-        (std.process.executablePathAlloc(io, ar) catch null)
+        (selfExePath(io, ar) catch null)
     else
         null;
 
