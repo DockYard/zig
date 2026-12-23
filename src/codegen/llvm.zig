@@ -4495,7 +4495,7 @@ pub const Object = struct {
     }
 
     /// Returns a function which returns the address of the thread-local variable `nav_id` for the
-    /// thread that calls it, for targets where `FuncGen.buildThreadLocalAddress` has no `asm`.
+    /// thread that calls it, for where `FuncGen.buildThreadLocalAddress` cannot use an `asm`.
     pub fn getThreadLocalAddressFunction(o: *Object, nav_id: InternPool.Nav.Index) Allocator.Error!Builder.Function.Index {
         const zcu = o.zcu;
         const ip = &zcu.intern_pool;

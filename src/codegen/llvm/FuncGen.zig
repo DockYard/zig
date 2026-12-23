@@ -3288,8 +3288,15 @@ fn airRuntimeNavPtr(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.
 fn buildThreadLocalAddress(fg: *FuncGen, nav: InternPool.Nav.Index) Allocator.Error!Builder.Value {
     const o = fg.object;
     const llvm_variable = try o.lowerNavRef(nav);
-    if (llvm_variable.unwrap() != .global) return llvm_variable.toValue(); // it has no bits at runtime
-    const assembly = threadLocalAddressAssembly(o.zcu.getTarget()) orelse {
+    const name = switch (llvm_variable.unwrap()) {
+        .constant => return llvm_variable.toValue(), // the variable has no bits at runtime
+        .global => |global| global.name(&o.builder).slice(&o.builder).?,
+    };
+    // The name of the variable becomes a part of the assembly, and LLVM's assembler does not get a
+    // line break back from what LLVM prints for it.
+    const can_be_assembled = std.mem.indexOfScalar(u8, name, '\n') == null;
+    const target = &fg.ownerModule().resolved_target.result;
+    const assembly = (if (can_be_assembled) threadLocalAddressAssembly(target) else null) orelse {
         const llvm_fn = try o.getThreadLocalAddressFunction(nav);
         return fg.wip.call(.normal, .fastcc, .none, llvm_fn.typeOf(&o.builder), llvm_fn.toValue(&o.builder), &.{}, "");
     };
@@ -3312,7 +3319,9 @@ fn buildThreadLocalAddress(fg: *FuncGen, nav: InternPool.Nav.Index) Allocator.Er
 
 /// The instructions which LLVM itself would use to compute the address of a thread-local variable
 /// (operand 1) in x0, and the registers which they clobber.
-fn threadLocalAddressAssembly(target: *const std.Target) ?struct { template: []const u8, constraints: []const u8 } {
+const ThreadLocalAddressAssembly = struct { template: []const u8, constraints: []const u8 };
+
+fn threadLocalAddressAssembly(target: *const std.Target) ?ThreadLocalAddressAssembly {
     if (target.cpu.arch != .aarch64 or target.ptrBitWidth() != 64) return null;
     if (target.os.tag.isDarwin()) return .{
         .template =
@@ -3324,19 +3333,32 @@ fn threadLocalAddressAssembly(target: *const std.Target) ?struct { template: []c
         .constraints = "={x0},S,~{x16},~{x17},~{lr},~{nzcv}",
     };
     // Android and OpenHarmony emulate thread-local variables.
-    if (target.os.tag == .linux and !target.abi.isAndroid() and !target.abi.isOpenHarmony()) return .{
+    if (target.os.tag == .linux and !target.abi.isAndroid() and !target.abi.isOpenHarmony()) {
+        // A CPU feature can say that the thread pointer is in another register. LLVM goes through
+        // them in this order.
+        inline for (.{ .tpidr_el3, .tpidr_el2, .tpidr_el1, .tpidrro_el0 }) |register| {
+            if (target.cpu.has(.aarch64, register)) return threadLocalDescriptorAssembly(@tagName(register));
+        }
+        return threadLocalDescriptorAssembly("tpidr_el0");
+    }
+    return null;
+}
+
+fn threadLocalDescriptorAssembly(comptime thread_pointer: []const u8) ThreadLocalAddressAssembly {
+    return .{
         .template =
         \\adrp x0, :tlsdesc:${1}
         \\ldr x1, [x0, :tlsdesc_lo12:${1}]
         \\add x0, x0, :tlsdesc_lo12:${1}
         \\.tlsdesccall ${1}
         \\blr x1
-        \\mrs x1, tpidr_el0
-        \\add x0, x1, x0
+        \\
+        ++ "mrs x1, " ++ thread_pointer ++
+            \\
+            \\add x0, x1, x0
         ,
         .constraints = "={x0},S,~{x1},~{lr},~{nzcv}",
     };
-    return null;
 }
 
 fn airMin(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value {
