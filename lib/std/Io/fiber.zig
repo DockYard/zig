@@ -466,3 +466,29 @@ test "a thread-local address taken after a recursive call is that of the thread 
     try MigratingFiber.run(S.body);
     try std.testing.expectEqual(2, S.seen);
 }
+
+test "a pointer to a thread-local variable stays with the thread on which it was taken" {
+    if (!supported or builtin.single_threaded) return error.SkipZigTest;
+
+    const S = struct {
+        threadlocal var zero: u32 = 0;
+        var seen: u32 = undefined;
+
+        fn body() void {
+            var number: u32 = 9;
+            std.mem.doNotOptimizeAway(&number);
+            seen = tenTimesNextPlusThreadNumber(number);
+        }
+
+        /// LLVM tends to put off the computation of an address which is used late. A sum that is
+        /// ready before the address and used after the switch gives it an occasion.
+        noinline fn tenTimesNextPlusThreadNumber(number: u32) u32 {
+            const next = number +% 1;
+            const pointer = &MigratingFiber.thread_number;
+            MigratingFiber.migrate();
+            return (next +% zero) *% 10 +% pointer.*;
+        }
+    };
+    try MigratingFiber.run(S.body);
+    try std.testing.expectEqual(101, S.seen);
+}
