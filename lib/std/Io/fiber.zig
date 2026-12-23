@@ -34,13 +34,16 @@ const x18_is_reserved = builtin.os.tag.isDarwin() or
     builtin.cpu.has(.aarch64, .reserve_x18);
 
 /// The registers which `contextSwitch` does not preserve on aarch64. Other fibers run before it
-/// returns, so this names every register in which the compiler can keep a value, except the frame
-/// pointer, which the switch saves and restores. It names no register the compiler reserves,
-/// because LLVM warns about those: x18 where it is reserved, and the first fault register (`ffr`).
+/// returns, so this names every register in which the compiler can keep a value, except:
+/// * the frame pointer, which the switch saves and restores
+/// * x1, in which the message goes in and comes out. An operand must not be a clobber: LLVM takes a
+///   clobber to be overwritten before the `asm` reads its operands, and drops the instruction which
+///   puts the message there.
+/// * the registers which the compiler reserves, because LLVM warns about those: x18 where it is
+///   reserved, and the first fault register (`ffr`)
 pub const aarch64_clobbers: std.builtin.assembly.Clobbers = .{
     .nzcv = true,
     .x0 = true,
-    .x1 = true,
     .x2 = true,
     .x3 = true,
     .x4 = true,
@@ -162,7 +165,7 @@ pub inline fn contextSwitch(s: *const Switch) *const Switch {
               .x7 = true,
               .x9 = true,
               .x10 = true,
-              .x11 = true,
+              // Not x11, which is a1, an operand.
               .x12 = true,
               .x13 = true,
               .x14 = true,
@@ -274,7 +277,7 @@ pub inline fn contextSwitch(s: *const Switch) *const Switch {
               .rcx = true,
               .rdx = true,
               .rbx = true,
-              .rsi = true,
+              // Not rsi, an operand.
               .rdi = true,
               .r8 = true,
               .r9 = true,
