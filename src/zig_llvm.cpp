@@ -54,6 +54,7 @@
 #include <llvm/Transforms/Instrumentation/ThreadSanitizer.h>
 #include <llvm/Transforms/Instrumentation/SanitizerCoverage.h>
 #include <llvm/Transforms/Scalar.h>
+#include <llvm/Transforms/Scalar/TailRecursionElimination.h>
 #include <llvm/Transforms/Utils.h>
 #include <llvm/Transforms/Utils/AddDiscriminators.h>
 #include <llvm/Transforms/Utils/CanonicalizeAliases.h>
@@ -222,6 +223,42 @@ static SanitizerCoverageOptions getSanCovOptions(ZigLLVMCoverageOptions z) {
     return o;
 }
 
+// Whether tail recursion elimination would move an instruction that reads memory above a recursive
+// call which may write that memory.
+//
+// The pass replaces the last recursive call in a block by a jump to the start of the function. To
+// do that it has to move every instruction after the call above it. Only for a load does it check
+// that the call does not write what the instruction reads (`canMoveAboveCall` in LLVM's
+// TailRecursionElimination.cpp). That leaves the calls and the `asm`s which only read memory, among
+// them the ones that compute the address of a thread-local variable.
+static bool tailRecursionEliminationMovesRead(const Function &function) {
+    for (const BasicBlock &block : function) {
+        const CallInst *recursive_call = nullptr;
+        for (const Instruction &instruction : reverse(block)) {
+            const CallInst *call = dyn_cast<CallInst>(&instruction);
+            if (call && call->getCalledFunction() == &function) {
+                recursive_call = call;
+                break;
+            }
+        }
+        if (!recursive_call || !recursive_call->mayWriteToMemory()) continue;
+
+        bool moves_read = false;
+        for (const Instruction *next = recursive_call->getNextNode(); next; next = next->getNextNode()) {
+            if (next->isLifetimeStartOrEnd()) continue;
+            const bool reads_memory = next->mayReadFromMemory() && !isa<LoadInst>(next);
+            // The pass leaves the block alone if there is one instruction that it cannot move.
+            if (next->mayHaveSideEffects() || (reads_memory && is_contained(next->operands(), recursive_call))) {
+                moves_read = false;
+                break;
+            }
+            moves_read |= reads_memory;
+        }
+        if (moves_read) return true;
+    }
+    return false;
+}
+
 ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machine_ref, LLVMModuleRef module_ref,
     char **error_message, const ZigLLVMEmitOptions *options)
 {
@@ -293,6 +330,11 @@ ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machi
     PassInstrumentationCallbacks instr_callbacks;
     StandardInstrumentations std_instrumentations(llvm_module.getContext(), false);
     std_instrumentations.registerCallbacks(instr_callbacks);
+    instr_callbacks.registerShouldRunOptionalPassCallback([](StringRef pass_name, Any ir) {
+        if (pass_name != TailCallElimPass::name()) return true;
+        const Function *const *function = any_cast<const Function *>(&ir);
+        return !function || !tailRecursionEliminationMovesRead(**function);
+    });
 
     std::optional<PGOOptions> opt_pgo_options = {};
     PassBuilder pass_builder(&target_machine, pipeline_opts,
