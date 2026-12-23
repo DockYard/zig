@@ -4482,9 +4482,10 @@ pub const Object = struct {
     /// The address depends on which thread runs the code. LLVM has no notion of that, so memory
     /// which no other instruction can name stands for it: the code reads that memory, and whatever
     /// may suspend the function may have written to it. So LLVM reuses an address, or moves its
-    /// computation, only where nothing can have suspended the function in between. Tail recursion
-    /// elimination would do it in spite of that, see `tailRecursionEliminationMovesRead` in
-    /// zig_llvm.cpp.
+    /// computation, only where nothing can have suspended the function in between. Two parts of
+    /// LLVM have to be kept from doing it elsewhere:
+    /// * tail recursion elimination, see `tailRecursionEliminationMovesRead` in zig_llvm.cpp
+    /// * instruction selection, see `FuncGen.ThreadLocalAddressAssembly`
     pub fn addThreadLocalAddressAttributes(
         o: *Object,
         attributes: *Builder.FunctionAttributes.Wip,

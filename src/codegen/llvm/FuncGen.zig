@@ -3305,20 +3305,26 @@ fn buildThreadLocalAddress(fg: *FuncGen, nav: InternPool.Nav.Index) Allocator.Er
     var attributes: Builder.FunctionAttributes.Wip = .{};
     defer attributes.deinit(&o.builder);
     try o.addThreadLocalAddressAttributes(&attributes);
+    try attributes.addParamAttr(1, .{ .elementtype = .i8 }, &o.builder);
 
     return fg.wip.callAsm(
         try attributes.finish(&o.builder),
-        try o.builder.fnType(llvm_ptr_ty, &.{llvm_ptr_ty}, .normal),
+        try o.builder.fnType(llvm_ptr_ty, &.{ llvm_ptr_ty, .ptr }, .normal),
         .{},
         try o.builder.string(assembly.template),
         try o.builder.string(assembly.constraints),
-        &.{llvm_variable.toValue()},
+        &.{ llvm_variable.toValue(), try o.builder.poisonValue(.ptr) },
         "",
     );
 }
 
 /// The instructions which LLVM itself would use to compute the address of a thread-local variable
 /// (operand 1) in x0, and the registers which they clobber.
+///
+/// The instructions do not use operand 2, a location in memory. LLVM's instruction selection keeps
+/// an `asm` without side effects before a later switch only if it has such an operand. Otherwise a
+/// pointer which a fiber takes before a switch and uses after it can lead to the variable of the
+/// new thread.
 const ThreadLocalAddressAssembly = struct { template: []const u8, constraints: []const u8 };
 
 fn threadLocalAddressAssembly(target: *const std.Target) ?ThreadLocalAddressAssembly {
@@ -3330,7 +3336,7 @@ fn threadLocalAddressAssembly(target: *const std.Target) ?ThreadLocalAddressAsse
         \\ldr x16, [x0]
         \\blr x16
         ,
-        .constraints = "={x0},S,~{x16},~{x17},~{lr},~{nzcv}",
+        .constraints = "={x0},S,*m,~{x16},~{x17},~{lr},~{nzcv}",
     };
     // Android and OpenHarmony emulate thread-local variables.
     if (target.os.tag == .linux and !target.abi.isAndroid() and !target.abi.isOpenHarmony()) {
@@ -3357,7 +3363,7 @@ fn threadLocalDescriptorAssembly(comptime thread_pointer: []const u8) ThreadLoca
             \\
             \\add x0, x1, x0
         ,
-        .constraints = "={x0},S,~{x1},~{lr},~{nzcv}",
+        .constraints = "={x0},S,*m,~{x1},~{lr},~{nzcv}",
     };
 }
 

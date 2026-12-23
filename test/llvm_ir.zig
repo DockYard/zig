@@ -178,7 +178,7 @@ pub fn addCases(cases: *tests.LlvmIrContext) void {
     cases.addMatches("aarch64 ELF threadlocal address is computed at each access", threadlocal_load, &.{
         \\.tlsdesccall ${1}
         ,
-        \\"={x0},S,~{x1},~{lr},~{nzcv}"(ptr @test.counter)
+        \\"={x0},S,*m,~{x1},~{lr},~{nzcv}"(ptr @test.counter, ptr elementtype(i8) poison)
         ,
         "memory(inaccessiblemem: read)",
     }, .{ .target = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu } });
@@ -199,7 +199,7 @@ pub fn addCases(cases: *tests.LlvmIrContext) void {
     cases.addMatches("aarch64 Mach-O threadlocal address is computed at each access", threadlocal_load, &.{
         \\ldr x0, [x0, ${1}@TLVPPAGEOFF]
         ,
-        \\"={x0},S,~{x16},~{x17},~{lr},~{nzcv}"(ptr @test.counter)
+        \\"={x0},S,*m,~{x16},~{x17},~{lr},~{nzcv}"(ptr @test.counter, ptr elementtype(i8) poison)
         ,
     }, .{ .target = .{ .cpu_arch = .aarch64, .os_tag = .macos } });
     cases.addMatches("threadlocal address is computed at each access, by a call where there is no asm for it", threadlocal_load, &.{
