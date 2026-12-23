@@ -182,6 +182,20 @@ pub fn addCases(cases: *tests.LlvmIrContext) void {
         ,
         "memory(inaccessiblemem: read)",
     }, .{ .target = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu } });
+    // These CPU features say which register holds the thread pointer. In LLVM each of them takes
+    // precedence over the ones before it.
+    const thread_pointers = [_]std.Target.aarch64.Feature{ .tpidrro_el0, .tpidr_el1, .tpidr_el2, .tpidr_el3 };
+    for (thread_pointers, 1..) |register, feature_count| cases.addMatches(
+        cases.b.fmt("aarch64 ELF threadlocal address with the thread pointer in {t}", .{register}),
+        threadlocal_load,
+        cases.b.dupeStrings(&.{cases.b.fmt("mrs x1, {t}\\0A", .{register})}),
+        .{ .target = .{
+            .cpu_arch = .aarch64,
+            .os_tag = .linux,
+            .abi = .gnu,
+            .cpu_features_add = std.Target.aarch64.featureSet(thread_pointers[0..feature_count]),
+        } },
+    );
     cases.addMatches("aarch64 Mach-O threadlocal address is computed at each access", threadlocal_load, &.{
         \\ldr x0, [x0, ${1}@TLVPPAGEOFF]
         ,

@@ -57,3 +57,15 @@ threadlocal var g_uart0 = nrfx_uart_t{
     .p_reg = 0,
     .drv_inst_idx = 0xab,
 };
+
+test "threadlocal variable with a line break in its name" {
+    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    @"line\nbreak" += 1;
+    try expect(@"line\nbreak" == 1235);
+}
+
+threadlocal var @"line\nbreak": u32 = 1234;
