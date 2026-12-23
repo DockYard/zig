@@ -31,6 +31,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/OptBisect.h>
 #include <llvm/IR/PassManager.h>
+#include <llvm/IR/ValueHandle.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/InitializePasses.h>
 #include <llvm/MC/TargetRegistry.h>
@@ -223,7 +224,7 @@ static SanitizerCoverageOptions getSanCovOptions(ZigLLVMCoverageOptions z) {
     return o;
 }
 
-// Whether tail recursion elimination would move an instruction that reads memory above a recursive
+// Keeps tail recursion elimination from moving an instruction that reads memory above a recursive
 // call which may write that memory.
 //
 // The pass replaces the last recursive call in a block by a jump to the start of the function. To
@@ -231,33 +232,63 @@ static SanitizerCoverageOptions getSanCovOptions(ZigLLVMCoverageOptions z) {
 // that the call does not write what the instruction reads (`canMoveAboveCall` in LLVM's
 // TailRecursionElimination.cpp). That leaves the calls and the `asm`s which only read memory, among
 // them the ones that compute the address of a thread-local variable.
-static bool tailRecursionEliminationMovesRead(const Function &function) {
-    for (const BasicBlock &block : function) {
-        const CallInst *recursive_call = nullptr;
-        for (const Instruction &instruction : reverse(block)) {
-            const CallInst *call = dyn_cast<CallInst>(&instruction);
-            if (call && call->getCalledFunction() == &function) {
-                recursive_call = call;
-                break;
-            }
-        }
-        if (!recursive_call || !recursive_call->mayWriteToMemory()) continue;
+//
+// The pass leaves a call alone which is marked `notail`. So the calls that it would treat wrongly
+// get that mark while it runs, and what they had before when it is done: an optimization that
+// comes later may remove the read, and then the call can still become a loop. The pass runs more
+// than once in LLVM's pipelines, which is why this hangs on the pass and not on a place in them.
+namespace {
+class ReadsAfterRecursiveCalls {
+public:
+    void registerCallbacks(PassInstrumentationCallbacks &callbacks) {
+        callbacks.registerBeforeNonSkippedPassCallback([this](StringRef pass_name, Any ir) {
+            if (pass_name != TailCallElimPass::name()) return;
+            if (const Function *const *function = any_cast<const Function *>(&ir)) mark(const_cast<Function &>(**function));
+        });
+        callbacks.registerAfterPassCallback([this](StringRef pass_name, Any, const PreservedAnalyses &) {
+            if (pass_name == TailCallElimPass::name()) unmark();
+        });
+    }
 
-        bool moves_read = false;
-        for (const Instruction *next = recursive_call->getNextNode(); next; next = next->getNextNode()) {
+private:
+    SmallVector<std::pair<WeakVH, CallInst::TailCallKind>, 4> marked_calls;
+
+    void mark(Function &function) {
+        for (BasicBlock &block : function) {
+            CallInst *recursive_call = nullptr;
+            for (Instruction &instruction : reverse(block)) {
+                CallInst *call = dyn_cast<CallInst>(&instruction);
+                if (call && call->getCalledFunction() == &function) {
+                    recursive_call = call;
+                    break;
+                }
+            }
+            if (!recursive_call || !recursive_call->mayWriteToMemory() || !isFollowedByMovableRead(*recursive_call)) continue;
+            marked_calls.emplace_back(recursive_call, recursive_call->getTailCallKind());
+            recursive_call->setTailCallKind(CallInst::TCK_NoTail);
+        }
+    }
+
+    void unmark() {
+        for (const auto &[call, previous_kind] : marked_calls) {
+            if (Value *value = call) cast<CallInst>(value)->setTailCallKind(previous_kind);
+        }
+        marked_calls.clear();
+    }
+
+    static bool isFollowedByMovableRead(const CallInst &recursive_call) {
+        bool found = false;
+        for (const Instruction *next = recursive_call.getNextNode(); next; next = next->getNextNode()) {
             if (next->isLifetimeStartOrEnd()) continue;
             const bool reads_memory = next->mayReadFromMemory() && !isa<LoadInst>(next);
             // The pass leaves the block alone if there is one instruction that it cannot move.
-            if (next->mayHaveSideEffects() || (reads_memory && is_contained(next->operands(), recursive_call))) {
-                moves_read = false;
-                break;
-            }
-            moves_read |= reads_memory;
+            if (next->mayHaveSideEffects() || (reads_memory && is_contained(next->operands(), &recursive_call))) return false;
+            found |= reads_memory;
         }
-        if (moves_read) return true;
+        return found;
     }
-    return false;
-}
+};
+} // namespace
 
 ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machine_ref, LLVMModuleRef module_ref,
     char **error_message, const ZigLLVMEmitOptions *options)
@@ -330,11 +361,8 @@ ZIG_EXTERN_C bool ZigLLVMTargetMachineEmitToFile(LLVMTargetMachineRef targ_machi
     PassInstrumentationCallbacks instr_callbacks;
     StandardInstrumentations std_instrumentations(llvm_module.getContext(), false);
     std_instrumentations.registerCallbacks(instr_callbacks);
-    instr_callbacks.registerShouldRunOptionalPassCallback([](StringRef pass_name, Any ir) {
-        if (pass_name != TailCallElimPass::name()) return true;
-        const Function *const *function = any_cast<const Function *>(&ir);
-        return !function || !tailRecursionEliminationMovesRead(**function);
-    });
+    ReadsAfterRecursiveCalls reads_after_recursive_calls;
+    reads_after_recursive_calls.registerCallbacks(instr_callbacks);
 
     std::optional<PGOOptions> opt_pgo_options = {};
     PassBuilder pass_builder(&target_machine, pipeline_opts,

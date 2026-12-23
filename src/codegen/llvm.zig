@@ -4484,7 +4484,7 @@ pub const Object = struct {
     /// may suspend the function may have written to it. So LLVM reuses an address, or moves its
     /// computation, only where nothing can have suspended the function in between. Two parts of
     /// LLVM have to be kept from doing it elsewhere:
-    /// * tail recursion elimination, see `tailRecursionEliminationMovesRead` in zig_llvm.cpp
+    /// * tail recursion elimination, see `ReadsAfterRecursiveCalls` in zig_llvm.cpp
     /// * instruction selection, see `FuncGen.ThreadLocalAddressAssembly`
     pub fn addThreadLocalAddressAttributes(
         o: *Object,
