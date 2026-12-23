@@ -493,3 +493,30 @@ pub fn detectNativeCpuAndFeatures(io: Io) ?Target.Cpu {
 
     return null;
 }
+
+test "the native CPU does not depend on the core which looks it up" {
+    if (builtin.os.tag != .linux or !builtin.cpu.arch.isAARCH64()) return error.SkipZigTest;
+
+    const linux = std.os.linux;
+    const allowed_cpus = try std.posix.sched_getaffinity(0);
+    defer linux.sched_setaffinity(0, &allowed_cpus) catch |err| std.debug.panic("cannot restore the affinity: {t}", .{err});
+
+    var expected: ?Target.Cpu = null;
+    for (0..@bitSizeOf(linux.cpu_set_t)) |cpu| {
+        const word = cpu / @bitSizeOf(usize);
+        const bit = @as(usize, 1) << @intCast(cpu % @bitSizeOf(usize));
+        if (allowed_cpus[word] & bit == 0) continue;
+
+        var one_cpu: linux.cpu_set_t = @splat(0);
+        one_cpu[word] = bit;
+        try linux.sched_setaffinity(0, &one_cpu);
+
+        const found = detectNativeCpuAndFeatures(testing.io) orelse return error.SkipZigTest;
+        const first = expected orelse {
+            expected = found;
+            continue;
+        };
+        try testing.expectEqualStrings(first.model.name, found.model.name);
+        try testing.expect(first.features.eql(found.features));
+    }
+}
