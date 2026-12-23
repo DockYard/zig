@@ -443,6 +443,18 @@ inline fn getAArch64CpuFeature(comptime feat_reg: []const u8) u64 {
     );
 }
 
+/// Returns what MIDR_EL1, which names the model, holds on the first CPU. Reading the register gives
+/// the model of the CPU which happens to run this code, and a machine can have CPUs of several models.
+/// The kernel makes sure that the registers which name the features are the same on all of them.
+///
+/// Returns null if the kernel does not say. The file came with Linux 4.8.
+fn readFirstAArch64CpuMainId(io: Io) ?u64 {
+    var buffer: [32]u8 = undefined;
+    const path = "/sys/devices/system/cpu/cpu0/regs/identification/midr_el1";
+    const text = Io.Dir.cwd().readFile(io, path, &buffer) catch return null;
+    return fmt.parseUnsigned(u64, mem.trimEnd(u8, text, "\n"), 0) catch null;
+}
+
 pub fn detectNativeCpuAndFeatures(io: Io) ?Target.Cpu {
     var file = Io.Dir.openFileAbsolute(io, "/proc/cpuinfo", .{}) catch |err| switch (err) {
         else => return null,
@@ -459,7 +471,7 @@ pub fn detectNativeCpuAndFeatures(io: Io) ?Target.Cpu {
         },
         .aarch64, .aarch64_be => {
             const registers = [12]u64{
-                getAArch64CpuFeature("MIDR_EL1"),
+                readFirstAArch64CpuMainId(io) orelse getAArch64CpuFeature("MIDR_EL1"),
                 getAArch64CpuFeature("ID_AA64PFR0_EL1"),
                 getAArch64CpuFeature("ID_AA64PFR1_EL1"),
                 getAArch64CpuFeature("ID_AA64DFR0_EL1"),
