@@ -3283,8 +3283,8 @@ fn airRuntimeNavPtr(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.
 /// To LLVM such an address is a constant: it assumes that a function runs on one thread from
 /// beginning to end, computes the address once, and uses it for every access in the function. That
 /// breaks a function which is suspended on one thread and resumed on another, like every function
-/// of a `std.Io.fiber`: it would go on with the variable of the first thread. So the address is
-/// computed at each access, in a way which LLVM does not see through.
+/// of a `std.Io.fiber`: it would go on with the variable of the first thread. So LLVM does not get
+/// to see what is computed here, only what `Object.addThreadLocalAddressAttributes` says about it.
 fn buildThreadLocalAddress(fg: *FuncGen, nav: InternPool.Nav.Index) Allocator.Error!Builder.Value {
     const o = fg.object;
     const llvm_variable = try o.lowerNavRef(nav);
@@ -3295,19 +3295,14 @@ fn buildThreadLocalAddress(fg: *FuncGen, nav: InternPool.Nav.Index) Allocator.Er
     };
     const llvm_ptr_ty = llvm_variable.typeOf(&o.builder);
 
-    // Memory which no other instruction can name stands for the identity of the thread. Whatever
-    // may suspend the function may also change it, so LLVM moves the computation across nothing
-    // like that, but remains free to optimize accesses to other memory around it.
     var attributes: Builder.FunctionAttributes.Wip = .{};
     defer attributes.deinit(&o.builder);
-    try attributes.addFnAttr(.nounwind, &o.builder);
-    try attributes.addFnAttr(.willreturn, &o.builder);
-    try attributes.addFnAttr(.{ .memory = .{ .inaccessiblemem = .readwrite } }, &o.builder);
+    try o.addThreadLocalAddressAttributes(&attributes);
 
     return fg.wip.callAsm(
         try attributes.finish(&o.builder),
         try o.builder.fnType(llvm_ptr_ty, &.{llvm_ptr_ty}, .normal),
-        .{ .sideeffect = true },
+        .{},
         try o.builder.string(assembly.template),
         try o.builder.string(assembly.constraints),
         &.{llvm_variable.toValue()},

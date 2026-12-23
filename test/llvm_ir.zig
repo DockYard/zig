@@ -180,7 +180,7 @@ pub fn addCases(cases: *tests.LlvmIrContext) void {
         ,
         \\"={x0},S,~{x1},~{lr},~{nzcv}"(ptr @test.counter)
         ,
-        "memory(inaccessiblemem: readwrite)",
+        "memory(inaccessiblemem: read)",
     }, .{ .target = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu } });
     cases.addMatches("aarch64 Mach-O threadlocal address is computed at each access", threadlocal_load, &.{
         \\ldr x0, [x0, ${1}@TLVPPAGEOFF]
@@ -190,9 +190,10 @@ pub fn addCases(cases: *tests.LlvmIrContext) void {
     }, .{ .target = .{ .cpu_arch = .aarch64, .os_tag = .macos } });
     cases.addMatches("threadlocal address is computed at each access, by a call where there is no asm for it", threadlocal_load, &.{
         "define internal fastcc ptr @__zig_thread_local_address_test.counter() #",
-        \\call ptr asm sideeffect "", "=r,0"(ptr @test.counter)
+        \\call ptr asm "", "=r,0"(ptr @test.counter)
         ,
         " noinline ",
+        "memory(inaccessiblemem: read)",
         "call fastcc ptr @__zig_thread_local_address_test.counter()",
     }, .{ .target = .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu } });
 }

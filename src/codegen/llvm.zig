@@ -4477,9 +4477,23 @@ pub const Object = struct {
         return nav.resolved.?.@"threadlocal" and !mod.single_threaded;
     }
 
+    /// Adds what LLVM may know about code which computes the address of a thread-local variable.
+    ///
+    /// The address depends on which thread runs the code. LLVM has no notion of that, so memory
+    /// which no other instruction can name stands for it: the code reads that memory, and whatever
+    /// may suspend the function may have written to it. So LLVM reuses an address, or moves its
+    /// computation, only where nothing can have suspended the function in between.
+    pub fn addThreadLocalAddressAttributes(
+        o: *Object,
+        attributes: *Builder.FunctionAttributes.Wip,
+    ) Allocator.Error!void {
+        try attributes.addFnAttr(.nounwind, &o.builder);
+        try attributes.addFnAttr(.willreturn, &o.builder);
+        try attributes.addFnAttr(.{ .memory = .{ .inaccessiblemem = .read } }, &o.builder);
+    }
+
     /// Returns a function which returns the address of the thread-local variable `nav_id` for the
-    /// thread that calls it. LLVM neither inlines this function nor knows what it returns; see
-    /// `FuncGen.buildThreadLocalAddress` for the reason.
+    /// thread that calls it, for targets where `FuncGen.buildThreadLocalAddress` has no `asm`.
     pub fn getThreadLocalAddressFunction(o: *Object, nav_id: InternPool.Nav.Index) Allocator.Error!Builder.Function.Index {
         const zcu = o.zcu;
         const ip = &zcu.intern_pool;
@@ -4497,9 +4511,14 @@ pub const Object = struct {
         );
         gop.value_ptr.* = function_index;
 
+        var asm_attributes: Builder.FunctionAttributes.Wip = .{};
+        defer asm_attributes.deinit(&o.builder);
+        try o.addThreadLocalAddressAttributes(&asm_attributes);
+
         var attributes: Builder.FunctionAttributes.Wip = .{};
         defer attributes.deinit(&o.builder);
         try o.addCommonFnAttributes(&attributes, zcu.root_mod, zcu.root_mod.omit_frame_pointer);
+        try o.addThreadLocalAddressAttributes(&attributes);
         try attributes.addFnAttr(.@"noinline", &o.builder);
 
         function_index.setLinkage(if (o.builder.strip) .private else .internal, &o.builder);
@@ -4513,12 +4532,12 @@ pub const Object = struct {
         defer wip.deinit();
         wip.cursor = .{ .block = try wip.block(0, "Entry") };
 
-        // Returning the variable itself would not do: LLVM replaces a call by the constant which
-        // the callee returns, even if it does not inline the callee.
+        // The `asm` hides from LLVM that the function returns a constant. LLVM would replace the
+        // calls by it, even though it does not inline the function.
         _ = try wip.ret(try wip.callAsm(
-            .none,
+            try asm_attributes.finish(&o.builder),
             try o.builder.fnType(llvm_ptr_ty, &.{llvm_ptr_ty}, .normal),
-            .{ .sideeffect = true },
+            .{},
             try o.builder.string(""),
             try o.builder.string("=r,0"),
             &.{llvm_variable.toValue()},
