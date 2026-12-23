@@ -46,6 +46,8 @@ pub fn build(b: *std.Build) void {
             .{ .root_source_file = "context_switch.zig", .stderr = "" },
         }) |object| {
             const build_obj = b.addSystemCommand(&.{ b.graph.zig_exe, "build-obj", "-OReleaseFast" });
+            // The library under test, which is not always the one that is installed with zig_exe.
+            build_obj.addArgs(&.{ "--zig-lib-dir", b.graph.zig_lib_directory.path orelse "." });
             build_obj.setName(b.fmt("build-obj {s} for {s} ({s})", .{ object.root_source_file, case.target, case.cpu }));
             build_obj.addArgs(&.{ "-target", case.target, b.fmt("-mcpu={s}", .{case.cpu}), "--dep", "options" });
             build_obj.addPrefixedFileArg("-Mroot=", b.path(object.root_source_file));
