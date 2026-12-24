@@ -2923,6 +2923,7 @@ fn addStructImpl(ctx: *ZirContext, name: []const u8, source_path: []const u8) !v
             .path = path,
             .debug_path = null,
             .stat = undefined,
+            .source_hash = undefined,
             .is_builtin = false,
             .source = null,
             .tree = null,

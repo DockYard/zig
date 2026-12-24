@@ -937,25 +937,28 @@ pub const Namespace = struct {
 pub const File = struct {
     status: enum {
         /// We have not yet attempted to load this file.
-        /// `stat` is not populated and may be `undefined`.
+        /// `stat` and `source_hash` are not populated and may be `undefined`.
         never_loaded,
         /// A filesystem access failed. It should be retried on the next update.
         /// There is guaranteed to be a `failed_files` entry with at least one message.
         /// ZIR/ZOIR errors should not be emitted as `zir`/`zoir` is not up-to-date.
-        /// `stat` is not populated and may be `undefined`.
+        /// `stat` and `source_hash` are not populated and may be `undefined`.
         retryable_failure,
         /// This file has failed parsing, AstGen, or ZonGen.
         /// There is guaranteed to be a `failed_files` entry, which may or may not have messages.
         /// ZIR/ZOIR errors *should* be emitted as `zir`/`zoir` is up-to-date.
-        /// `stat` is populated.
+        /// `stat` and `source_hash` are populated.
         astgen_failure,
         /// Parsing and AstGen/ZonGen of this file has succeeded.
         /// There may still be a `failed_files` entry, e.g. for non-fatal AstGen errors.
-        /// `stat` is populated.
+        /// `stat` and `source_hash` are populated.
         success,
     },
     /// Whether this is populated depends on `status`.
     stat: Cache.File.Stat,
+    /// Of the source that `zir`/`zoir` was generated from. `updateFile` tells by it
+    /// whether the file has changed. Whether this is populated depends on `status`.
+    source_hash: std.zig.SrcHash,
 
     /// Whether this file is the generated file of a "builtin" module. This matters because those
     /// files are generated and stored in-nemory rather than being read off-disk. The rest of the
@@ -1100,8 +1103,29 @@ pub const File = struct {
         FileChanged,
     } || std.Io.File.OpenError || std.Io.File.Reader.Error;
 
-    /// This must only be called in error conditions where `stat` *is* populated. It returns the
-    /// contents of the source file, assuming the stat has not changed since it was originally
+    /// The contents of a source file whose metadata is `stat`. Owned by the caller,
+    /// allocated into `gpa`.
+    pub fn readSource(gpa: Allocator, io: Io, source_file: Io.File, stat: Io.File.Stat) (error{
+        OutOfMemory,
+        FileTooBig,
+        UnexpectedEndOfFile,
+    } || Io.File.Reader.Error)![:0]u8 {
+        if (stat.size > std.math.maxInt(u32)) return error.FileTooBig;
+
+        const source = try gpa.allocSentinel(u8, @intCast(stat.size), 0);
+        errdefer gpa.free(source);
+
+        var source_reader = source_file.reader(io, &.{});
+        source_reader.size = stat.size;
+        source_reader.interface.readSliceAll(source) catch |err| switch (err) {
+            error.ReadFailed => return source_reader.err.?,
+            error.EndOfStream => return error.UnexpectedEndOfFile,
+        };
+        return source;
+    }
+
+    /// This must only be called in error conditions where `source_hash` *is* populated. It returns
+    /// the contents of the source file, assuming they have not changed since it was originally
     /// loaded.
     pub fn getSource(file: *File, zcu: *const Zcu) GetSourceError![:0]const u8 {
         const gpa = zcu.gpa;
@@ -1110,12 +1134,10 @@ pub const File = struct {
         if (file.source) |source| return source;
 
         switch (file.status) {
-            .never_loaded => unreachable, // stat must be populated
-            .retryable_failure => unreachable, // stat must be populated
+            .never_loaded => unreachable, // source_hash must be populated
+            .retryable_failure => unreachable, // source_hash must be populated
             .astgen_failure, .success => {},
         }
-
-        assert(file.stat.size <= std.math.maxInt(u32)); // `PerThread.updateFile` checks this
 
         var f = f: {
             const dir, const sub_path = file.path.openInfo(zcu.comp.dirs);
@@ -1125,26 +1147,20 @@ pub const File = struct {
 
         const stat = f.stat(io) catch |err| switch (err) {
             error.Streaming => {
-                // Since `file.stat` is populated, this was previously a file stream; since it is
-                // now not a file stream, it must have changed.
+                // Since `file.source_hash` is populated, this was previously a file stream; since
+                // it is now not a file stream, it must have changed.
                 return error.FileChanged;
             },
             else => |e| return e,
         };
 
-        if (stat.inode != file.stat.inode or
-            stat.size != file.stat.size or
-            stat.mtime.nanoseconds != file.stat.mtime.nanoseconds)
-        {
-            return error.FileChanged;
-        }
-
-        const source = try gpa.allocSentinel(u8, @intCast(file.stat.size), 0);
+        const source = readSource(gpa, io, f, stat) catch |err| switch (err) {
+            // `PerThread.updateFile` has read the whole file before.
+            error.FileTooBig, error.UnexpectedEndOfFile => return error.FileChanged,
+            else => |e| return e,
+        };
         errdefer gpa.free(source);
-
-        var file_reader = f.reader(io, &.{});
-        file_reader.size = stat.size;
-        file_reader.interface.readSliceAll(source) catch return file_reader.err.?;
+        if (!std.zig.srcHashEql(std.zig.hashSrc(source), file.source_hash)) return error.FileChanged;
 
         file.source = source;
         errdefer comptime unreachable; // don't error after populating `source`
@@ -3022,7 +3038,7 @@ pub fn loadZirCacheBody(gpa: Allocator, header: Zir.Header, cache_br: *Io.Reader
 pub fn saveZirCache(
     gpa: Allocator,
     cache_file_writer: *Io.File.Writer,
-    stat: Io.File.Stat,
+    source_hash: std.zig.SrcHash,
     zir: Zir,
 ) (Io.File.Writer.Error || Allocator.Error)!void {
     const safety_buffer = if (data_has_safety_tag)
@@ -3043,10 +3059,7 @@ pub fn saveZirCache(
         .instructions_len = @intCast(zir.instructions.len),
         .string_bytes_len = @intCast(zir.string_bytes.len),
         .extra_len = @intCast(zir.extra.len),
-
-        .stat_size = stat.size,
-        .stat_inode = stat.inode,
-        .stat_mtime = stat.mtime.toNanoseconds(),
+        .source_hash = source_hash,
     };
     var vecs = [_][]const u8{
         @ptrCast((&header)[0..1]),
@@ -3063,7 +3076,7 @@ pub fn saveZirCache(
     };
 }
 
-pub fn saveZoirCache(cache_file_writer: *Io.File.Writer, stat: Io.File.Stat, zoir: Zoir) Io.File.Writer.Error!void {
+pub fn saveZoirCache(cache_file_writer: *Io.File.Writer, source_hash: std.zig.SrcHash, zoir: Zoir) Io.File.Writer.Error!void {
     const header: Zoir.Header = .{
         .nodes_len = @intCast(zoir.nodes.len),
         .extra_len = @intCast(zoir.extra.len),
@@ -3071,10 +3084,7 @@ pub fn saveZoirCache(cache_file_writer: *Io.File.Writer, stat: Io.File.Stat, zoi
         .string_bytes_len = @intCast(zoir.string_bytes.len),
         .compile_errors_len = @intCast(zoir.compile_errors.len),
         .error_notes_len = @intCast(zoir.error_notes.len),
-
-        .stat_size = stat.size,
-        .stat_inode = stat.inode,
-        .stat_mtime = stat.mtime.toNanoseconds(),
+        .source_hash = source_hash,
     };
     var vecs = [_][]const u8{
         @ptrCast((&header)[0..1]),

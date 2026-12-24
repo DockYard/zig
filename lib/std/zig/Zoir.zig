@@ -4,7 +4,6 @@
 const Zoir = @This();
 
 const std = @import("std");
-const Io = std.Io;
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
@@ -25,19 +24,11 @@ pub const Header = extern struct {
     string_bytes_len: u32,
     compile_errors_len: u32,
     error_notes_len: u32,
-
-    /// We could leave this as padding, however it triggers a Valgrind warning because
-    /// we read and write undefined bytes to the file system. This is harmless, but
-    /// it's essentially free to have a zero field here and makes the warning go away,
-    /// making it more likely that following Valgrind warnings will be taken seriously.
-    unused: u64 = 0,
-
-    stat_inode: Io.File.INode,
-    stat_size: u64,
-    stat_mtime: i128,
+    /// See `Zir.Header.source_hash`.
+    source_hash: std.zig.SrcHash,
 
     comptime {
-        // Check that `unused` is working as expected
+        // Undefined bytes in the file would trigger a Valgrind warning.
         assert(std.meta.hasUniqueRepresentation(Header));
     }
 };

@@ -520,7 +520,10 @@ pub fn updateFile(
     const gpa = zcu.gpa;
     const io = comp.io;
 
-    // In any case we need to examine the stat of the file to determine the course of action.
+    // In any case we need to read the file to determine the course of action. Whether it has
+    // changed is not to be seen from its metadata: `cp -p` can replace a file and keep its size,
+    // inode and modification time, and two edits can lie within one step of the file system's
+    // clock.
     var source_file = f: {
         const dir, const sub_path = file.path.openInfo(comp.dirs);
         break :f try dir.openFile(io, sub_path, .{});
@@ -528,6 +531,10 @@ pub fn updateFile(
     defer source_file.close(io);
 
     const stat = try source_file.stat(io);
+    const source = try Zcu.File.readSource(gpa, io, source_file, stat);
+    var source_kept = false;
+    defer if (!source_kept) gpa.free(source);
+    const source_hash = std.zig.hashSrc(source);
 
     const want_local_cache = switch (file.path.root) {
         .none, .local_cache => true,
@@ -557,17 +564,13 @@ pub fn updateFile(
             break :lock .shared;
         },
         .astgen_failure, .success => lock: {
-            const unchanged_metadata =
-                stat.size == file.stat.size and
-                stat.mtime.nanoseconds == file.stat.mtime.nanoseconds and
-                stat.inode == file.stat.inode;
-
-            if (unchanged_metadata) {
-                log.debug("unmodified metadata of file: {f}", .{file.path.fmt(comp)});
+            if (std.zig.srcHashEql(source_hash, file.source_hash)) {
+                log.debug("unmodified file: {f}", .{file.path.fmt(comp)});
+                file.stat = .fromFs(stat);
                 return;
             }
 
-            log.debug("metadata changed: {f}", .{file.path.fmt(comp)});
+            log.debug("file changed: {f}", .{file.path.fmt(comp)});
 
             break :lock .exclusive;
         },
@@ -651,7 +654,7 @@ pub fn updateFile(
 
     const need_update = while (true) {
         const result = switch (file.getMode()) {
-            inline else => |mode| try loadZirZoirCache(zcu, cache_file, stat, file, mode),
+            inline else => |mode| try loadZirZoirCache(zcu, cache_file, stat, source_hash, file, mode),
         };
         switch (result) {
             .success => if (!ignore_hit) {
@@ -675,19 +678,8 @@ pub fn updateFile(
     if (need_update) {
         var cache_file_writer: Io.File.Writer = .init(cache_file, io, &.{});
 
-        if (stat.size > std.math.maxInt(u32))
-            return error.FileTooBig;
-
-        const source = try gpa.allocSentinel(u8, @intCast(stat.size), 0);
-        defer if (file.source == null) gpa.free(source);
-        var source_fr = source_file.reader(io, &.{});
-        source_fr.size = stat.size;
-        source_fr.interface.readSliceAll(source) catch |err| switch (err) {
-            error.ReadFailed => return source_fr.err.?,
-            error.EndOfStream => return error.UnexpectedEndOfFile,
-        };
-
         file.source = source;
+        source_kept = true;
 
         var timer = comp.startTimer();
         // Any potential AST errors are converted to ZIR errors when we run AstGen/ZonGen.
@@ -702,7 +694,7 @@ pub fn updateFile(
         switch (file.getMode()) {
             .zig => {
                 file.zir = try AstGen.generate(gpa, file.tree.?);
-                Zcu.saveZirCache(gpa, &cache_file_writer, stat, file.zir.?) catch |err| switch (err) {
+                Zcu.saveZirCache(gpa, &cache_file_writer, source_hash, file.zir.?) catch |err| switch (err) {
                     error.OutOfMemory => |e| return e,
                     else => log.warn("unable to write cached ZIR code for {f} to {f}{s}: {t}", .{
                         file.path.fmt(comp), cache_directory, &hex_digest, err,
@@ -711,7 +703,7 @@ pub fn updateFile(
             },
             .zon => {
                 file.zoir = try ZonGen.generate(gpa, file.tree.?, .{});
-                Zcu.saveZoirCache(&cache_file_writer, stat, file.zoir.?) catch |err| {
+                Zcu.saveZoirCache(&cache_file_writer, source_hash, file.zoir.?) catch |err| {
                     log.warn("unable to write cached ZOIR code for {f} to {f}{s}: {t}", .{
                         file.path.fmt(comp), cache_directory, &hex_digest, err,
                     });
@@ -733,11 +725,8 @@ pub fn updateFile(
         log.debug("AstGen fresh success: {f}", .{file.path.fmt(comp)});
     }
 
-    file.stat = .{
-        .size = stat.size,
-        .inode = stat.inode,
-        .mtime = stat.mtime,
-    };
+    file.stat = .fromFs(stat);
+    file.source_hash = source_hash;
 
     // Now, `zir` or `zoir` is definitely populated and up-to-date.
     // Mark file successes/failures as needed.
@@ -778,6 +767,7 @@ fn loadZirZoirCache(
     zcu: *Zcu,
     cache_file: Io.File,
     stat: Io.File.Stat,
+    source_hash: std.zig.SrcHash,
     file: *Zcu.File,
     comptime mode: Ast.Mode,
 ) !enum { success, invalid, truncated, stale } {
@@ -805,12 +795,7 @@ fn loadZirZoirCache(
         else => |e| return e,
     }).*;
 
-    const unchanged_metadata =
-        stat.size == header.stat_size and
-        stat.mtime.nanoseconds == header.stat_mtime and
-        stat.inode == header.stat_inode;
-
-    if (!unchanged_metadata) {
+    if (!std.zig.srcHashEql(source_hash, header.source_hash)) {
         return .stale;
     }
 
@@ -2549,6 +2534,7 @@ pub fn discoverImport(
         .path = new_path,
         .debug_path = null,
         .stat = undefined,
+        .source_hash = undefined,
         .is_builtin = false,
         .source = null,
         .tree = null,
@@ -2696,6 +2682,7 @@ pub fn populateModuleRootTable(pt: Zcu.PerThread) error{
             .path = path,
             .debug_path = null,
             .stat = undefined,
+            .source_hash = undefined,
             .is_builtin = false,
             .source = null,
             .tree = null,
@@ -2916,6 +2903,7 @@ pub fn updateBuiltinModule(pt: Zcu.PerThread, opts: Builtin) Allocator.Error!voi
     file.* = .{
         .status = .never_loaded,
         .stat = undefined,
+        .source_hash = undefined,
         .path = path,
         .debug_path = null,
         .is_builtin = true,
@@ -3052,16 +3040,9 @@ fn updateEmbedFileInner(
     };
     defer file.close(io);
 
+    // As in `updateFile`, the metadata cannot tell that the file is as it was. If it is, it gets
+    // the same value below.
     const stat: Cache.File.Stat = .fromFs(try file.stat(io));
-
-    if (ef.val != .none) {
-        const old_stat = ef.stat;
-        const unchanged_metadata =
-            stat.size == old_stat.size and
-            stat.mtime.nanoseconds == old_stat.mtime.nanoseconds and
-            stat.inode == old_stat.inode;
-        if (unchanged_metadata) return;
-    }
 
     const size = std.math.cast(usize, stat.size) orelse return error.FileTooBig;
     const size_plus_one = std.math.add(usize, size, 1) catch return error.FileTooBig;

@@ -303,6 +303,7 @@ pub fn populateFile(opts: @This(), gpa: Allocator, file: *File) Allocator.Error!
     assert(file.zir == null);
 
     file.source = try opts.generate(gpa);
+    file.source_hash = std.zig.hashSrc(file.source.?);
 
     log.debug("parsing and generating 'builtin.zig'", .{});
 

@@ -5387,6 +5387,7 @@ fn zirCImport(sema: *Sema, parent_block: *Block, inst: Zir.Inst.Index) CompileEr
         c_import_file.* = .{
             .status = .never_loaded,
             .stat = undefined,
+            .source_hash = undefined,
             .is_builtin = false,
             .path = c_import_file_path,
             .debug_path = null,

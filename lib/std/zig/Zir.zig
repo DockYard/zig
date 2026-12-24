@@ -15,7 +15,6 @@ const Zir = @This();
 const builtin = @import("builtin");
 
 const std = @import("std");
-const Io = std.Io;
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
@@ -40,14 +39,16 @@ pub const Header = extern struct {
     instructions_len: u32,
     string_bytes_len: u32,
     extra_len: u32,
-    /// We could leave this as padding, however it triggers a Valgrind warning because
-    /// we read and write undefined bytes to the file system. This is harmless, but
-    /// it's essentially free to have a zero field here and makes the warning go away,
-    /// making it more likely that following Valgrind warnings will be taken seriously.
-    unused: u32 = 0,
-    stat_inode: Io.File.INode,
-    stat_size: u64,
-    stat_mtime: i128,
+    /// Of the source that the ZIR was generated from. The metadata of a file
+    /// does not tell whether it is the same: `cp -p` can replace a file and
+    /// keep its size, inode and modification time, and two edits can lie
+    /// within one step of the file system's clock.
+    source_hash: std.zig.SrcHash,
+
+    comptime {
+        // Undefined bytes in the file would trigger a Valgrind warning.
+        assert(std.meta.hasUniqueRepresentation(Header));
+    }
 };
 
 pub const ExtraIndex = enum(u32) {
