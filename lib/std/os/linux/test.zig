@@ -34,6 +34,23 @@ test "fallocate" {
     try expect((try file.stat(io)).size == len);
 }
 
+test "fcntl takes a record lock and tells about it" {
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const file = try tmp.dir.createFile(io, "test_record_lock", .{});
+    defer file.close(io);
+
+    var lock = mem.zeroes(linux.Flock);
+    lock.type = linux.F.WRLCK;
+    try expectEqual(.SUCCESS, linux.errno(linux.fcntl(file.handle, linux.F.SETLK, @intFromPtr(&lock))));
+    // A process is not in its own way.
+    try expectEqual(.SUCCESS, linux.errno(linux.fcntl(file.handle, linux.F.GETLK, @intFromPtr(&lock))));
+    try expectEqual(linux.F.UNLCK, lock.type);
+}
+
 test "getpid" {
     try expect(linux.getpid() != 0);
 }
