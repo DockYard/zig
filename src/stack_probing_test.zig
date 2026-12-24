@@ -415,7 +415,9 @@ test "P0-14: the object-compile ABI carries a stack-check policy" {
     // means a future refactor that drops one of them fails this cell
     // rather than silently un-probing an object.
     const object_params = @typeInfo(@TypeOf(zir_api.zap_fork_compile_zig_to_object)).@"fn".params;
-    try std.testing.expectEqual(Policy, object_params[object_params.len - 1].type.?);
+    comptime var policy_params = 0;
+    inline for (object_params) |param| policy_params += @intFromBool(param.type.? == Policy);
+    try std.testing.expectEqual(1, policy_params);
     try std.testing.expectEqual(
         u8,
         @FieldType(zir_api.ZirCompilationOptions, "stack_check_policy"),
@@ -976,6 +978,8 @@ fn compileFixtureObject(
         null,
         .default,
         stack_check,
+        null,
+        null,
     );
     if (result != .Ok) {
         std.debug.print(

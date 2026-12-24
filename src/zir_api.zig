@@ -112,6 +112,8 @@ pub const ZirContext = struct {
     /// preserving the in-place overwrite semantics incremental rebuilds
     /// rely on for updated synthetic sources within ONE context.
     struct_sources_scope: [16]u8 = undefined,
+    /// What the last update has read (`Compilation.appendFileSystemInput`).
+    file_system_inputs: std.ArrayList(u8) = .empty,
 
     pub fn arena(self: *ZirContext) Allocator {
         return self.arena_state.allocator();
@@ -145,6 +147,39 @@ pub export fn zap_fork_set_self_exe_path(path: [*:0]const u8) void {
 
 fn selfExePath(io: Io, arena: Allocator) std.process.ExecutablePathAllocError![]const u8 {
     return embedder_exe_path orelse try std.process.executablePathAlloc(io, arena);
+}
+
+/// `path` in the form that `Compilation.Directories` asks for. In any other
+/// form, a compilation takes the files in that directory for files of the
+/// program when the directory lies below the working directory.
+fn resolvedDirectoryPath(arena: Allocator, cwd: []const u8, path: []const u8) Allocator.Error!?[]const u8 {
+    const resolved = try introspect.resolvePath(arena, cwd, &.{path});
+    return if (resolved.len == 0) null else resolved;
+}
+
+// ---------------------------------------------------------------------------
+// The files that a compilation has read
+// ---------------------------------------------------------------------------
+
+/// Takes the path of a file, which is valid during the call. A relative path
+/// starts at the working directory.
+pub const ZapForkInputFn = *const fn (context: ?*anyopaque, path: [*]const u8, path_len: usize) callconv(.c) void;
+
+/// Hands over the files that a compilation has read, whether it succeeded or
+/// not, so that an embedder which keeps the result knows when it is out of
+/// date. A file can come more than once.
+///
+/// Left out are the files of the Zig library, which its identity stands for,
+/// and the files in the caches, which the compilation or its embedder has
+/// written there.
+fn reportInputs(file_system_inputs: []const u8, receive: ZapForkInputFn, context: ?*anyopaque) void {
+    var inputs = mem.splitScalar(u8, file_system_inputs, 0);
+    while (inputs.next()) |input| {
+        if (input.len == 0) continue; // The list is empty.
+        const prefix: std.zig.Server.Message.PathPrefix = @enumFromInt(input[0] - 1);
+        const path = input[1..];
+        if (prefix == .cwd) receive(context, path.ptr, path.len);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -934,6 +969,7 @@ fn zirCompilationUpdateImpl(ctx: *ZirContext, prog_node: std.Progress.Node) i32 
         return -1;
     };
 
+    ctx.file_system_inputs.clearRetainingCapacity();
     ctx.compilation.update(prog_node) catch |err| {
         logErr("update failed: {s}", .{@errorName(err)});
         // Print detailed errors
@@ -1253,6 +1289,15 @@ pub export fn zir_compilation_add_link_object_file(
     return 0;
 }
 
+/// Hands the files that the last update has read to `receive`, also when that
+/// update failed. See `reportInputs` for which files those are.
+///
+/// An update that takes over what an earlier one has analysed names the files
+/// of that as well.
+pub export fn zir_compilation_report_inputs(ctx: *ZirContext, receive: ZapForkInputFn, context: ?*anyopaque) void {
+    reportInputs(ctx.file_system_inputs.items, receive, context);
+}
+
 /// Destroy the compilation context and free all resources.
 pub export fn zir_compilation_destroy(ctx: *ZirContext) void {
     const gpa = ctx.gpa;
@@ -1268,6 +1313,7 @@ pub export fn zir_compilation_destroy(ctx: *ZirContext) void {
     // cache_parent.manifest_dir). It also handles `zcu.deinit()` for
     // us, so we don't call it manually.
     ctx.compilation.destroy();
+    ctx.file_system_inputs.deinit(gpa);
     ctx.dirs.deinit(io);
     ctx.io_impl.deinit();
     ctx.arena_state.deinit();
@@ -1978,6 +2024,11 @@ pub export fn zap_fork_compile_zig_to_object(
     /// (the historical behaviour, which is what callers predating this
     /// parameter observed).
     stack_check: StackCheckPolicy,
+    /// Receives the files that the compile has read, also when it fails; see
+    /// `reportInputs` for which files those are. Null to do without.
+    receive_input: ?ZapForkInputFn,
+    /// Goes to `receive_input` with each file.
+    input_context: ?*anyopaque,
 ) callconv(.c) ZapForkResult {
     const diag = ZapForkDiag{
         .buf = out_diagnostic_buffer,
@@ -2111,6 +2162,10 @@ pub export fn zap_fork_compile_zig_to_object(
     const local_cache_dir_slice: ?[]const u8 = if (local_cache_dir_opt) |p| mem.sliceTo(p, 0) else null;
     const global_cache_dir_slice: ?[]const u8 = if (global_cache_dir_opt) |p| mem.sliceTo(p, 0) else null;
 
+    var file_system_inputs: std.ArrayList(u8) = .empty;
+    defer file_system_inputs.deinit(std.heap.c_allocator);
+    defer if (receive_input) |receive| reportInputs(file_system_inputs.items, receive, input_context);
+
     compileToObjectImpl(
         source_path_slice,
         out_object_path_slice,
@@ -2122,6 +2177,7 @@ pub export fn zap_fork_compile_zig_to_object(
         local_cache_dir_slice,
         global_cache_dir_slice,
         diag,
+        &file_system_inputs,
     ) catch |err| switch (err) {
         error.SourceNotFound => {
             diag.write("zap_fork: source not found: {s}", .{source_path_slice});
@@ -2364,6 +2420,9 @@ fn compileToObjectImpl(
     local_cache_dir_opt: ?[]const u8,
     global_cache_dir_opt: ?[]const u8,
     diag: ZapForkDiag,
+    /// Gets what the compile has read (`Compilation.appendFileSystemInput`).
+    /// Its memory comes from `std.heap.c_allocator`.
+    file_system_inputs: *std.ArrayList(u8),
 ) CompileToObjectError!void {
     const gpa = std.heap.c_allocator;
 
@@ -2506,14 +2565,18 @@ fn compileToObjectImpl(
             return error.OutputDirInaccessible;
         };
 
+    const cwd_path = introspect.getResolvedCwd(io, ar) catch |err| {
+        logErr("zap_fork: getResolvedCwd failed: {s}", .{@errorName(err)});
+        return error.OutOfMemory;
+    };
     var dirs: Compilation.Directories = .{
-        .cwd = introspect.getResolvedCwd(io, ar) catch |err| {
-            logErr("zap_fork: getResolvedCwd failed: {s}", .{@errorName(err)});
-            return error.OutOfMemory;
+        .cwd = cwd_path,
+        .zig_lib = .{
+            .handle = zig_lib_dir.handle,
+            .path = if (zig_lib_dir.path) |path| try resolvedDirectoryPath(ar, cwd_path, path) else null,
         },
-        .zig_lib = zig_lib_dir,
-        .local_cache = .{ .handle = local_cache_handle, .path = try ar.dupe(u8, local_cache_path) },
-        .global_cache = .{ .handle = global_cache_handle, .path = try ar.dupe(u8, global_cache_path) },
+        .local_cache = .{ .handle = local_cache_handle, .path = try resolvedDirectoryPath(ar, cwd_path, local_cache_path) },
+        .global_cache = .{ .handle = global_cache_handle, .path = try resolvedDirectoryPath(ar, cwd_path, global_cache_path) },
     };
     defer dirs.deinit(io);
 
@@ -2688,6 +2751,7 @@ fn compileToObjectImpl(
         .root_name = root_name_z,
         .cache_mode = .none,
         .emit_bin = .{ .yes_path = output_path_duped },
+        .file_system_inputs = file_system_inputs,
         // Object output produces nothing that needs compiler_rt / ubsan_rt
         // / libc startup — Zap's final link adds them once across all
         // objects.
@@ -3255,11 +3319,12 @@ fn createImpl(
         return error.OutOfMemory;
     };
 
+    const cwd_path = try introspect.getResolvedCwd(io, ar);
     ctx.dirs = .{
-        .cwd = try introspect.getResolvedCwd(io, ar),
-        .zig_lib = .{ .handle = zig_lib_handle, .path = try ar.dupe(u8, zig_lib_dir_path) },
-        .local_cache = .{ .handle = local_cache_handle, .path = try ar.dupe(u8, local_cache_dir_path) },
-        .global_cache = .{ .handle = global_cache_handle, .path = try ar.dupe(u8, global_cache_dir_path) },
+        .cwd = cwd_path,
+        .zig_lib = .{ .handle = zig_lib_handle, .path = try resolvedDirectoryPath(ar, cwd_path, zig_lib_dir_path) },
+        .local_cache = .{ .handle = local_cache_handle, .path = try resolvedDirectoryPath(ar, cwd_path, local_cache_dir_path) },
+        .global_cache = .{ .handle = global_cache_handle, .path = try resolvedDirectoryPath(ar, cwd_path, global_cache_dir_path) },
     };
 
     // Target resolution — use explicit triple if provided, otherwise native.
@@ -3507,6 +3572,7 @@ fn createImpl(
         .root_name = root_name_z,
         .cache_mode = if (incremental) .incremental else .none,
         .emit_bin = if (incremental) .yes_cache else .{ .yes_path = try ar.dupe(u8, output_path) },
+        .file_system_inputs = &ctx.file_system_inputs,
         .skip_linker_dependencies = !build_options.have_llvm,
         .entry = entry,
     }) catch |err| {
@@ -7248,6 +7314,198 @@ test "zir_api: object link_libc decision honors explicit caller choice and defau
     try std.testing.expect(!objectLinkLibcDecision(.off, &macos_none));
 }
 
+/// A directory with files, and what a compile says that it has read there.
+const InputsForTest = struct {
+    tmp: std.testing.TmpDir,
+    arena_state: std.heap.ArenaAllocator,
+    /// By their names in the directory.
+    read_files: std.StringArrayHashMapUnmanaged(void) = .empty,
+
+    fn init(files: []const [2][]const u8) !InputsForTest {
+        const io = std.testing.io;
+        var inputs: InputsForTest = .{ .tmp = std.testing.tmpDir(.{}), .arena_state = .init(std.testing.allocator) };
+        errdefer inputs.deinit();
+        try inputs.tmp.dir.createDirPath(io, "cache");
+        try inputs.tmp.dir.createDirPath(io, "unit/parts");
+        for (files) |file| try inputs.tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+        return inputs;
+    }
+
+    fn deinit(inputs: *InputsForTest) void {
+        inputs.arena_state.deinit();
+        inputs.tmp.cleanup();
+    }
+
+    fn pathTo(inputs: *InputsForTest, name: []const u8) ![:0]const u8 {
+        const arena = inputs.arena_state.allocator();
+        const directory = try inputs.tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
+        return std.fs.path.joinZ(arena, &.{ directory, name });
+    }
+
+    fn receive(context: ?*anyopaque, path: [*]const u8, path_len: usize) callconv(.c) void {
+        const inputs: *InputsForTest = @ptrCast(@alignCast(context.?));
+        inputs.add(path[0..path_len]) catch @panic("out of memory");
+    }
+
+    fn add(inputs: *InputsForTest, path: []const u8) !void {
+        const arena = inputs.arena_state.allocator();
+        const directory = try inputs.tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
+        // The file need not exist, but its directory does.
+        const real_directory = try Dir.cwd().realPathFileAlloc(std.testing.io, std.fs.path.dirname(path) orelse ".", arena);
+        const real_path = try std.fs.path.join(arena, &.{ real_directory, std.fs.path.basename(path) });
+        const name = try std.fs.path.relative(arena, "/", null, directory, real_path);
+        try inputs.read_files.put(arena, name, {});
+    }
+
+    fn compileObject(inputs: *InputsForTest) !ZapForkResult {
+        const arena = inputs.arena_state.allocator();
+        inputs.read_files.clearRetainingCapacity();
+        const zig_lib_dir = try testRepoLibDir(arena, std.testing.io);
+        const cache_dir = try inputs.pathTo("cache");
+        const target: ZapForkTarget = .{ .arch_tag = ZAP_FORK_ARCH_NATIVE, .os_tag = 0, .abi_tag = 0, ._reserved = 0 };
+        return zap_fork_compile_zig_to_object(
+            try inputs.pathTo("unit/unit.zig"),
+            &target,
+            .Debug,
+            try inputs.pathTo("unit.o"),
+            null,
+            0,
+            zig_lib_dir,
+            cache_dir,
+            cache_dir,
+            null,
+            .default,
+            .default,
+            receive,
+            inputs,
+        );
+    }
+
+    fn expectRead(inputs: *InputsForTest, expected: []const []const u8) !void {
+        const Order = struct {
+            fn lessThan(_: void, left: []const u8, right: []const u8) bool {
+                return std.mem.lessThan(u8, left, right);
+            }
+        };
+        const read_files = try inputs.arena_state.allocator().dupe([]const u8, inputs.read_files.keys());
+        std.mem.sort([]const u8, read_files, {}, Order.lessThan);
+        try std.testing.expectEqualDeep(expected, read_files);
+    }
+};
+
+test "zir_api: an object compile reports each file that it has read, and no other" {
+    var inputs: InputsForTest = try .init(&.{
+        .{
+            "unit/unit.zig",
+            \\const std = @import("std");
+            \\const part = @import("parts/part.zig");
+            \\const settings: struct { count: u8 } = @import("settings.zon");
+            \\export fn unit() u8 {
+            \\    // The name is computed: nobody finds it by reading this file.
+            \\    const table = @embedFile("ta" ++ std.fmt.comptimePrint("{s}", .{"ble"}) ++ ".bin");
+            \\    return table[0] + part.label[0] + settings.count;
+            \\}
+        },
+        .{ "unit/parts/part.zig", "pub const label = @embedFile(\"label.txt\");\nconst unused = @embedFile(\"unused.txt\");\n" },
+        .{ "unit/parts/label.txt", "label" },
+        .{ "unit/parts/unused.txt", "unused" },
+        .{ "unit/settings.zon", ".{ .count = 1 }" },
+        .{ "unit/table.bin", "table" },
+        .{ "unit/.unit.zig.swp", "an editor's" },
+    });
+    defer inputs.deinit();
+    try std.testing.expectEqual(ZapForkResult.Ok, try inputs.compileObject());
+    try inputs.expectRead(&.{ "unit/parts/label.txt", "unit/parts/part.zig", "unit/settings.zon", "unit/table.bin", "unit/unit.zig" });
+}
+
+test "zir_api: an object compile that fails reports the files that have to be corrected" {
+    const Case = struct { source: []const u8, part: ?[]const u8 = null, label: ?[]const u8 = null };
+    for ([_]Case{
+        // The source does not parse, so nobody looks at what it imports.
+        .{ .source = "export const unit = 1" },
+        // An imported file does not parse, or is not there.
+        .{ .source = "export const unit = @import(\"part.zig\").value;", .part = "pub const value u8 = 1;" },
+        .{ .source = "export const unit = @import(\"part.zig\").value;" },
+        // An imported file is wrong.
+        .{ .source = "export const unit = @import(\"part.zig\").value;", .part = "pub const value: u8 = true;" },
+        // An embedded file has the wrong content, or is not there.
+        .{ .source = "comptime { if (@embedFile(\"label.txt\").len != 5) @compileError(\"no label\"); }", .label = "" },
+        .{ .source = "comptime { _ = @embedFile(\"label.txt\"); }" },
+    }) |case| {
+        var inputs: InputsForTest = try .init(&.{.{ "unit/unit.zig", case.source }});
+        defer inputs.deinit();
+        if (case.part) |part| try inputs.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "unit/part.zig", .data = part });
+        if (case.label) |label| try inputs.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "unit/label.txt", .data = label });
+        errdefer std.debug.print("source: {s}\npart: {?s}\n", .{ case.source, case.part });
+        try std.testing.expectEqual(ZapForkResult.CompilationFailed, try inputs.compileObject());
+        const other_file: ?[]const u8 = for ([_][]const u8{ "part.zig", "label.txt" }) |name| {
+            if (mem.find(u8, case.source, name) != null) break name;
+        } else null;
+        if (other_file) |name| {
+            const path = try std.fs.path.join(inputs.arena_state.allocator(), &.{ "unit", name });
+            try inputs.expectRead(&.{ path, "unit/unit.zig" });
+        } else {
+            try inputs.expectRead(&.{"unit/unit.zig"});
+        }
+    }
+}
+
+test "zir_api: every update of a context reports the files that its program is made from" {
+    const io = std.testing.io;
+    var inputs: InputsForTest = try .init(&.{
+        .{ "unit/unit.zig", "pub fn first() i64 {\n    return @embedFile(\"label.txt\")[0];\n}\n" },
+        .{ "unit/label.txt", "label" },
+    });
+    defer inputs.deinit();
+    const arena = inputs.arena_state.allocator();
+
+    const cache_dir = try inputs.pathTo("cache");
+    const ctx = try createImpl(
+        try testRepoLibDir(arena, io),
+        cache_dir,
+        cache_dir,
+        try inputs.pathTo("app"),
+        "app",
+        0,
+        0,
+        false,
+        true,
+        null,
+        null,
+        true,
+        .default,
+        .default,
+        .default,
+    );
+    defer zir_compilation_destroy(ctx);
+    // The embedder has written this one into the cache by itself.
+    try stageTrustedStructSource(ctx, "zap_runtime", "pub fn noop() void {}\n");
+    try std.testing.expectEqual(@as(i32, 0), zir_compilation_add_struct(ctx, "unit", try inputs.pathTo("unit/unit.zig")));
+
+    // The second update compiles only `main` again, which names no file.
+    for (0..2) |round| {
+        if (round > 0) {
+            try std.testing.expectEqual(@as(i32, 0), zir_compilation_prepare_update(ctx));
+            try std.testing.expectEqual(@as(i32, 0), zir_compilation_invalidate_root(ctx));
+        }
+        var builder = try zir_builder.Builder.init(std.testing.allocator);
+        defer builder.deinit();
+        const body = try builder.beginFunction("main", .void);
+        const first = try body.addFieldPtrLoad(try body.addImport("unit"), "first");
+        _ = try body.addCallRef(first, &.{});
+        try body.addRetImplicit();
+        try builder.endFunction(body);
+        try addZirFromFinalized(ctx, try builder.finalize());
+
+        const outcome = zir_compilation_update(ctx);
+        if (outcome != 0) zir_compilation_print_errors(ctx);
+        try std.testing.expectEqual(@as(i32, 0), outcome);
+        inputs.read_files.clearRetainingCapacity();
+        zir_compilation_report_inputs(ctx, InputsForTest.receive, &inputs);
+        try inputs.expectRead(&.{ "unit/label.txt", "unit/unit.zig" });
+    }
+}
+
 test "zir_api: incremental create uses cache artifact output contract" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -7339,9 +7597,8 @@ test "zir_api: incremental create uses cache artifact output contract" {
     defer allocator.free(incremental_artifact_path);
     try std.testing.expect(!std.mem.eql(u8, incremental_requested_output_path, incremental_artifact_path));
 
-    const incremental_cache_prefix = try std.fs.path.join(allocator, &.{ local_cache_dir, "o" });
-    defer allocator.free(incremental_cache_prefix);
-    try std.testing.expect(std.mem.startsWith(u8, incremental_artifact_path, incremental_cache_prefix));
+    // Below the working directory, a path starts there.
+    try std.testing.expect(std.mem.startsWith(u8, incremental_artifact_path, "local-cache" ++ std.fs.path.sep_str ++ "o"));
 }
 
 test "zir_api: add_struct_source reuses existing module registration" {
