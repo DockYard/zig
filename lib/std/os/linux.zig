@@ -1837,7 +1837,7 @@ pub const F = struct {
     pub const SETLK = GET_SET_LK.SETLK;
     pub const SETLKW = GET_SET_LK.SETLKW;
 
-    const GET_SET_LK = if (@sizeOf(usize) == 64) extern struct {
+    const GET_SET_LK = if (@bitSizeOf(usize) == 64) extern struct {
         pub const GETLK = if (is_mips) 14 else if (is_sparc) 7 else 5;
         pub const SETLK = if (is_mips) 6 else if (is_sparc) 8 else 6;
         pub const SETLKW = if (is_mips) 7 else if (is_sparc) 9 else 7;
