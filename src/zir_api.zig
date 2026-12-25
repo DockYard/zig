@@ -3824,9 +3824,19 @@ fn getBuilder(handle: ?*ZirBuilderHandle) ?*zir_builder.Builder {
     return @ptrCast(@alignCast(h));
 }
 
+/// Free a builder that `zir_builder_create` made.
+fn destroyBuilder(b: *zir_builder.Builder) void {
+    const gpa = b.gpa;
+    b.deinit();
+    gpa.destroy(b);
+}
+
 /// Create a new ZIR builder. Returns null on failure.
 pub export fn zir_builder_create() callconv(.c) ?*ZirBuilderHandle {
-    const gpa = std.heap.page_allocator;
+    // A builder makes and frees many small lists for each function. The
+    // page_allocator would map and unmap pages for each of them, which takes
+    // ten times as long as everything else the builder does.
+    const gpa = std.heap.c_allocator;
     const b = gpa.create(zir_builder.Builder) catch return null;
     b.* = zir_builder.Builder.init(gpa) catch {
         gpa.destroy(b);
@@ -3838,8 +3848,7 @@ pub export fn zir_builder_create() callconv(.c) ?*ZirBuilderHandle {
 /// Destroy a ZIR builder and free all resources.
 pub export fn zir_builder_destroy(handle: ?*ZirBuilderHandle) callconv(.c) void {
     const b = getBuilder(handle) orelse return;
-    b.deinit();
-    std.heap.page_allocator.destroy(b);
+    destroyBuilder(b);
 }
 
 /// Configure fields on the file's root struct_decl.
@@ -5877,8 +5886,7 @@ pub export fn zir_builder_inject(
     addZirFromFinalized(ctx, fzir) catch return -1;
 
     // Clean up the builder — it has been consumed.
-    b.deinit();
-    std.heap.page_allocator.destroy(b);
+    destroyBuilder(b);
 
     return 0;
 }
@@ -5906,8 +5914,7 @@ pub export fn zir_builder_inject_struct(
     };
     addZirToStructImpl(ctx, std.mem.sliceTo(struct_name, 0), &zir_data) catch return -1;
 
-    b.deinit();
-    std.heap.page_allocator.destroy(b);
+    destroyBuilder(b);
 
     return 0;
 }
